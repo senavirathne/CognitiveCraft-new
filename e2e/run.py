@@ -90,6 +90,21 @@ def hosted(base,plan,mode):
         send('second','/cc status '+run,'run unavailable')
         oracle.compare(plan,rows)
         return rows
+    except Exception:
+        markers=['INITIALIZED','CONNECTED','accepted run','done (simulated)','not available yet','run unavailable',
+                 'joined the game','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
+                 'UnsatisfiedLinkError','OutOfMemoryError','ClassNotFoundException','ExceptionInInitializerError',
+                 'NoClassDefFoundError','Failed to initialize','Could not initialize','Failed to connect','Connection refused',
+                 'Authentication failed','UnknownHostException','connect timed out','display','Invalid session','failed to load',
+                 'Shader compilation','GLFW error','Timed out','Resource reload','Failed to create window','Unknown command']
+        for who in ['server','first','second']:
+            log=sp.run(['docker','compose','-f',ROOT/'e2e/compose.yml','logs','--no-color',who],env=env,
+                       capture_output=True,text=True,errors='replace').stdout
+            log+='\n'+read(private/who/'output')
+            print('probe',who,{m:log.count(m) for m in markers if m in log},flush=True)
+            failures=re.findall(r'\b(?:java|org|net|com)\.[a-zA-Z0-9.]{1,90}(?:Exception|Error)\b',log)
+            print('categories',sorted(set(failures))[:12],flush=True)
+        raise
     finally:docker('down','-t','40')
 
 if __name__=='__main__':
@@ -111,7 +126,7 @@ if __name__=='__main__':
     else:
         clients()
         jar('client')
-        sp.run(['docker','build','-t','cc-test','-'],input=b'FROM ubuntu:24.04\nRUN apt-get update && apt-get install -y python3 libgl1 libgl1-mesa-dri libx11-6 libxext6 libxrender1 libxi6 libxtst6 libasound2t64 libfreetype6 fonts-dejavu-core\n',check=True)
+        sp.run(['docker','build','-t','cc-test','-'],input=b'FROM ubuntu:24.04\nRUN apt-get update && apt-get install -y python3 xvfb libegl1 libgl1 libgl1-mesa-dri libxrandr2 libxfixes3 libxcursor1 libxkbcommon0 libxxf86vm1 libxinerama1 libpulse0 libdbus-1-3 libx11-6 libxext6 libxrender1 libxi6 libxtst6 libasound2t64 libfreetype6 fonts-dejavu-core\n',check=True)
         results=[]
         for mode in sorted({r['mode'] for r in plan}):
             results.extend(hosted(base,[r for r in plan if r['mode']==mode],mode))
