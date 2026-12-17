@@ -92,7 +92,7 @@ def hosted(base,plan,mode):
         return rows
     except Exception:
         markers=['INITIALIZED','CONNECTED','accepted run','done (simulated)','not available yet','run unavailable',
-                 'joined the game','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
+                 'joined the game','not white-listed','not whitelisted','not on the whitelist','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
                  'UnsatisfiedLinkError','OutOfMemoryError','ClassNotFoundException','ExceptionInInitializerError',
                  'NoClassDefFoundError','Failed to initialize','Could not initialize','Failed to connect','Connection refused',
                  'Authentication failed','UnknownHostException','connect timed out','display','Invalid session','failed to load',

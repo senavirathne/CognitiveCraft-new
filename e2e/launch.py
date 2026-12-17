@@ -40,8 +40,14 @@ def launch(kind,base,mode,port=25565,player='ProbeA'):
     else:
         shutil.copy(ROOT/'fabric/build/libs/cognitivecraft.jar',mods)
         (game/'eula.txt').write_text('eula=true\n')
+        if os.environ.get('CC_ISOLATED')=='1':
+            profiles=[]
+            for name in ('ProbeA','ProbeB'):
+                raw=__import__('hashlib').md5(('OfflinePlayer:'+name).encode()).digest()
+                profiles.append(dict(name=name,uuid=str(uuid.UUID(bytes=raw,version=3))))
+            (game/'whitelist.json').write_text(json.dumps(profiles))
         ip='0.0.0.0' if os.environ.get('CC_ISOLATED')=='1' else '127.0.0.1'
-        (game/'server.properties').write_text(f'server-ip={ip}\nserver-port={port}\nonline-mode=false\nenforce-secure-profile=false\nspawn-protection=0\nview-distance=3\nsimulation-distance=3\ngenerate-structures=false\nlevel-type=minecraft:flat\ndifficulty=peaceful\nmax-players=2\n')
+        (game/'server.properties').write_text(f'server-ip={ip}\nserver-port={port}\nonline-mode=false\nwhite-list=true\nenforce-secure-profile=false\nspawn-protection=0\nview-distance=3\nsimulation-distance=3\ngenerate-structures=false\nlevel-type=minecraft:flat\ndifficulty=peaceful\nmax-players=2\n')
         if kind=='native':
             for item in (SDK/'gametest.jar',ROOT/'build/native.jar'):shutil.copy(item,mods)
             java+=['-Dfabric-api.gametest','-Dfabric-api.gametest.report-file='+str(base/'native.xml')]
