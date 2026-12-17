@@ -1,0 +1,40 @@
+x-process: &process
+  image: ubuntu:24.04
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  mem_limit: 2g
+  tmpfs: [/tmp]
+  networks: [isolated]
+  command: [/usr/bin/python3, /app/e2e/launch.py]
+  user: "${CC_UID}:${CC_GID}"
+x-env: &env
+  JAVA_HOME: /jdk
+  PATH: /jdk/bin:/usr/bin:/bin
+  CC_ISOLATED: '1'
+  CC_MODE: ${CC_MODE}
+  CC_ADDRESS: server:25565
+  CC_BOX: /run/cc
+  HOME: /run/cc
+  LIBGL_ALWAYS_SOFTWARE: '1'
+  SDL_VIDEO_DRIVER: offscreen
+  LP_NUM_THREADS: '2'
+services:
+  server:
+    <<: *process
+    image: cc-test
+    environment: {<<: *env, CC_KIND: server}
+    volumes: ["${JAVA_HOME}:/jdk:ro","${CC_DIR}/server:/run/cc","${CC_DIR}/app:/app:ro"]
+  first:
+    <<: *process
+    image: cc-test
+    environment: {<<: *env, CC_KIND: client, CC_PLAYER: ProbeA}
+    volumes: ["${JAVA_HOME}:/jdk:ro","${CC_DIR}/first:/run/cc","${CC_DIR}/app:/app:ro"]
+  second:
+    <<: *process
+    image: cc-test
+    environment: {<<: *env, CC_KIND: client, CC_PLAYER: ProbeB}
+    volumes: ["${JAVA_HOME}:/jdk:ro","${CC_DIR}/second:/run/cc","${CC_DIR}/app:/app:ro"]
+networks:
+  isolated:
+    internal: true

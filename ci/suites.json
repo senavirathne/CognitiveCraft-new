@@ -1,0 +1,29 @@
+{
+  "caseHash": "316d8ca933f589f45d6924b6701f9ce2b6f64e08eb1455e1482602f0643e912b",
+  "count": 54,
+  "modes": [
+    "simulation",
+    "production"
+  ],
+  "repetition": 1,
+  "seed": [
+    17
+  ],
+  "suites": {
+    "e2e": [
+      "matrix"
+    ],
+    "fast": [
+      "tier1",
+      "limits",
+      "records-shape"
+    ],
+    "gameplay": [
+      "clients"
+    ],
+    "native": [
+      "gametest"
+    ]
+  },
+  "version": 1
+}

@@ -1,0 +1,796 @@
+[
+  {
+    "id": "EK-W00",
+    "operation": "teach",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": [
+      "RESOLVED",
+      "BLOCKED",
+      "UNAUTHORIZED"
+    ]
+  },
+  {
+    "id": "EK-W01",
+    "operation": "teach",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Execution"
+    ],
+    "pair": [
+      1
+    ],
+    "physical": "OPEN",
+    "resolver": [
+      "RESOLVED",
+      "BLOCKED",
+      "UNAUTHORIZED",
+      "MISSING_IMPLEMENTATION",
+      "INCOMPATIBLE"
+    ]
+  },
+  {
+    "id": "EK-W02",
+    "operation": "address",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-W03",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-W04",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [
+      2
+    ],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-W05",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [
+      3
+    ],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-W06",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [
+      4
+    ],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-W07",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [
+      4
+    ],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-W08",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-W09",
+    "operation": "strategy",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [
+      5
+    ],
+    "physical": "OPEN",
+    "resolver": [
+      "RESOLVED",
+      "BLOCKED",
+      "UNAUTHORIZED",
+      "MISSING_IMPLEMENTATION",
+      "INCOMPATIBLE",
+      "UNSUPPORTED_RUNTIME",
+      "NEEDS_PLANNING"
+    ]
+  },
+  {
+    "id": "EK-W10",
+    "operation": "history",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Coordination"
+    ],
+    "pair": [
+      5
+    ],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F01",
+    "operation": "identity",
+    "owners": [
+      "Domain"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F02",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F03",
+    "operation": "organize",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F04",
+    "operation": "organize",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F05",
+    "operation": "teach",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F06",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F07",
+    "operation": "organize",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F08",
+    "operation": "organize",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F09",
+    "operation": "strategy",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F10",
+    "operation": "strategy",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F11",
+    "operation": "history",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Coordination"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F12",
+    "operation": "address",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F13",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F14",
+    "operation": "strategy",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "EK-F15",
+    "operation": "share",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Coordination"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E01",
+    "operation": "teach",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E02",
+    "operation": "address",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E03",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E04",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E05",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E06",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E07",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E08",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E09",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E10",
+    "operation": "teach",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E11",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E12",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": [
+      "RESOLVED",
+      "BLOCKED",
+      "UNAUTHORIZED",
+      "MISSING_IMPLEMENTATION",
+      "INCOMPATIBLE",
+      "UNSUPPORTED_RUNTIME",
+      "NEEDS_PLANNING"
+    ]
+  },
+  {
+    "id": "VR-E13",
+    "operation": "organize",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E14",
+    "operation": "address",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E15",
+    "operation": "history",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Coordination"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E16",
+    "operation": "history",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Coordination"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E17",
+    "operation": "share",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Coordination"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E18",
+    "operation": "identity",
+    "owners": [
+      "Domain"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E19",
+    "operation": "teach",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E20",
+    "operation": "organize",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-E21",
+    "operation": "strategy",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-F01",
+    "operation": "work",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-F02",
+    "operation": "organize",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-F03",
+    "operation": "organize",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-F04",
+    "operation": "organize",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-F05",
+    "operation": "strategy",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-F06",
+    "operation": "strategy",
+    "owners": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Coordination",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  },
+  {
+    "id": "VR-F07",
+    "operation": "teach",
+    "owners": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Execution"
+    ],
+    "pair": [],
+    "physical": "OPEN",
+    "resolver": []
+  }
+]

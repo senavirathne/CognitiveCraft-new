@@ -1,0 +1,9 @@
+dependencies {
+    implementation project(':core')
+    compileOnly fileTree(rootProject.file('build/sdk')) { include '**/*.jar'; exclude 'server26.jar','junit*','client*' }
+    testRuntimeOnly files(sourceSets.main.compileClasspath)
+}
+jar {
+    archiveFileName='cognitivecraft.jar'
+    from project(':core').sourceSets.main.output
+}

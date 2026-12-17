@@ -1,0 +1,12 @@
+{
+  "production": false,
+  "public": [
+    "case",
+    "mode",
+    "result",
+    "duration",
+    "digest"
+  ],
+  "retainRaw": false,
+  "version": 1
+}

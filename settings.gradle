@@ -1,0 +1,2 @@
+rootProject.name = 'cognitivecraft'
+include 'core','fabric'

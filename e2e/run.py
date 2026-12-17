@@ -1,0 +1,119 @@
+import argparse,hashlib,json,os,re,shutil,socket,subprocess as sp,sys,tempfile,time,uuid
+from pathlib import Path
+from runtime import ROOT,SDK,clients
+from launch import jar
+sys.path.insert(0,str(ROOT))
+from e2e import draw,oracle
+def wait(read,seconds):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        result=read()
+        if result:return result
+        time.sleep(.2)
+    raise TimeoutError('observation missing')
+def local(kind,base,mode):
+    if kind=='native':jar(kind)
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0))
+        port=sock.getsockname()[1]
+    cmd=['python3','-c','from launch import launch; from pathlib import Path; launch(*__import__("sys").argv[1:2],Path(__import__("sys").argv[2]),__import__("sys").argv[3],int(__import__("sys").argv[4]))',kind,str(base),mode,str(port)]
+    with (base/'server.log').open('w') as log:
+        proc=sp.Popen(cmd,cwd=ROOT/'e2e',stdin=sp.PIPE,stdout=log,stderr=sp.STDOUT,text=True)
+        try:
+            if kind=='native':
+                if proc.wait(timeout=240)!=0:raise ValueError('native execution')
+                import xml.etree.ElementTree as xml
+                cases=xml.parse(base/'native.xml').findall('.//testcase')
+                if not cases or any(list(c) for c in cases):raise ValueError('native verdict')
+            else:
+                def ready():
+                    if proc.poll() is not None:raise ValueError('server exited')
+                    return 'Done (' in (base/'server.log').read_text(errors='replace')
+                wait(ready,180)
+                proc.communicate('stop\n',timeout=60)
+                if proc.returncode:raise ValueError('shutdown')
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+def read(path):
+    return path.read_text(errors='replace') if path.is_file() else ''
+def hosted(base,plan,mode):
+    private=base/mode
+    app=private/'app'
+    for part in ['first','second','server','app/e2e','app/build','app/ci','app/fabric/build/libs']:
+        (private/part).mkdir(parents=True,exist_ok=True)
+    for name in ['e2e/launch.py','e2e/runtime.py','ci/requirements.json','fabric/build/libs/cognitivecraft.jar','build/client.jar']:
+        shutil.copy(ROOT/name,app/name)
+    shutil.copytree(SDK,app/'build/sdk',copy_function=os.link)
+    env=os.environ|dict(CC_MODE=mode,CC_UID=str(os.getuid()),CC_GID=str(os.getgid()),CC_DIR=str(private))
+    def docker(*args):
+        sp.run(['docker','compose','-f',ROOT/'e2e/compose.yml',*args],check=True,env=env,stdout=sp.DEVNULL)
+    def lines(who):
+        return read(private/who/'output').splitlines()
+    def send(who,command,expected):
+        start=len(lines(who))
+        folder=private/who
+        temp=folder/'pending'
+        temp.write_text(str(uuid.uuid4())+' '+command)
+        temp.replace(folder/'input')
+        return wait(lambda:next((x for x in lines(who)[start:] if expected in x),None),30)
+    def start():
+        docker('up','-d','server')
+        wait(lambda:'Done (' in read(private/'server/game/logs/latest.log'),180)
+        docker('up','-d','first','second')
+        for who in ('first','second'):wait(lambda:'CONNECTED' in lines(who),240)
+    rows=[]
+    try:
+        start()
+        for r in plan:
+            accepted=send('first','/cc request '+r['operation']+' example:probe','accepted run ')
+            run=accepted.split('accepted run ')[1].split()[0]
+            message=wait(lambda:next((x for x in lines('first') if run in x and r['result'] in x),None),30)
+            oracle.private(run,lines('second'))
+            if not re.fullmatch(r'[0-9a-f-]{36}',run):raise ValueError('run')
+            trace=re.search(r'trace=([0-9a-f-]{36})',message).group(1)
+            owners=re.findall(r'([A-Z][a-z]+)\[(?:SIMULATED|UNAVAILABLE)\]',message)
+            rows.append(dict(key=r['key'],run=run,trace=trace,owners=owners,mode=mode,result=r['result'],source='client'))
+        send('second','/cc status '+run,'run unavailable')
+        send('first','ordinary message','ordinary message')
+        send('first','@cc test','accepted run ')
+        wait(lambda:any('Understanding[' in x for x in lines('first')),15)
+        if mode=='simulation':
+            rid=send('first','/cc request strategy example:probe','accepted run ').split('accepted run ')[1].split()[0]
+            send('first','/cc cancel '+rid,'cancelled')
+        docker('down','-t','40')
+        for who in ('first','second'):
+            (private/who/'input').unlink(missing_ok=True)
+            (private/who/'output').rename(private/who/'before')
+        (private/'server/game/logs/latest.log').rename(private/'server/before.log')
+        start()
+        send('first','/cc status '+run,plan[-1]['result'])
+        send('second','/cc status '+run,'run unavailable')
+        oracle.compare(plan,rows)
+        return rows
+    finally:docker('down','-t','40')
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser()
+    p.add_argument('--seed',type=int,default=17)
+    p.add_argument('--mode',choices=['simulation','production'])
+    p.add_argument('--case')
+    p.add_argument('--quick',action='store_true')
+    p.add_argument('--native',action='store_true')
+    p.add_argument('--replay',type=Path)
+    a=p.parse_args()
+    plan=[r for r in draw.plan(a.seed) if (not a.case or r['case']==a.case) and (not a.mode or r['mode']==a.mode)]
+    if not plan:raise ValueError('unknown member')
+    if a.replay and json.loads(a.replay.read_bytes()) not in plan:raise ValueError('replay mismatch')
+    base=Path(tempfile.mkdtemp(dir=ROOT/'build'))
+    if a.quick or a.native:
+        local('native' if a.native else 'server',base,a.mode or 'simulation')
+        print('isolated server check only')
+    else:
+        clients()
+        jar('client')
+        sp.run(['docker','build','-t','cc-test','-'],input=b'FROM ubuntu:24.04\nRUN apt-get update && apt-get install -y python3 libgl1 libgl1-mesa-dri libx11-6 libxext6 libxrender1 libxi6 libxtst6 libasound2t64 libfreetype6 fonts-dejavu-core\n',check=True)
+        results=[]
+        for mode in sorted({r['mode'] for r in plan}):
+            results.extend(hosted(base,[r for r in plan if r['mode']==mode],mode))
+        oracle.compare(plan,results)
+        (ROOT/'build/observations.json').write_text(json.dumps(results))
