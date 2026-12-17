@@ -1,0 +1,27 @@
+plugins { id 'base' }
+subprojects {
+    apply plugin:'java-library'
+    group='cc'
+    version='0.1.0'
+    java {
+        toolchain.languageVersion=JavaLanguageVersion.of(25)
+        withSourcesJar()
+    }
+    tasks.withType(JavaCompile).configureEach {
+        options.release=25
+        options.encoding='UTF-8'
+    }
+    dependencies {
+        testImplementation files(rootProject.file('build/sdk/junit-platform-console-standalone-1.11.4.jar'))
+    }
+    test {
+        useJUnitPlatform()
+        workingDir rootProject.projectDir
+        testLogging { events 'failed','skipped' }
+    }
+}
+tasks.register('tier1', Exec) {
+    dependsOn ':core:test', ':fabric:test'
+    commandLine 'python3','ci/limits.py'
+}
+check.dependsOn 'tier1'
