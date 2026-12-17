@@ -1,0 +1,1 @@
+{"schemaVersion":1,"id":"cc_tests","version":"1.0.0","entrypoints":{"fabric-gametest":["cc.ShellGameTests"]},"depends":{"cognitivecraft":"*","fabric-gametest-api-v1":"*"}}

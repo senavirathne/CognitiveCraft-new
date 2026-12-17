@@ -1,0 +1,475 @@
+{
+  "entries": [
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "non-leaf",
+      "decision_points": [
+        "operation",
+        "finish"
+      ],
+      "id": "CognitiveCraft",
+      "kind": "root",
+      "level": 0,
+      "operations": [
+        "submit",
+        "status",
+        "cancel"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "unavailable",
+        "simulation": "simulated"
+      },
+      "classification": "non-leaf",
+      "decision_points": [
+        "identity",
+        "policy",
+        "eligibility"
+      ],
+      "id": "Domain",
+      "kind": "component",
+      "level": 1,
+      "operations": [
+        "scope",
+        "pollWork",
+        "stop",
+        "pollCleanup"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "unavailable",
+        "simulation": "simulated"
+      },
+      "classification": "non-leaf",
+      "decision_points": [
+        "interpretation",
+        "grounding",
+        "clarification"
+      ],
+      "id": "Understanding",
+      "kind": "component",
+      "level": 1,
+      "operations": [
+        "interpret",
+        "pollWork",
+        "stop",
+        "pollCleanup"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "unavailable",
+        "simulation": "simulated"
+      },
+      "classification": "non-leaf",
+      "decision_points": [
+        "visibility",
+        "completeness",
+        "compatibility",
+        "publication"
+      ],
+      "id": "Knowledge",
+      "kind": "component",
+      "level": 1,
+      "operations": [
+        "lookup",
+        "publish",
+        "pollWork",
+        "stop",
+        "pollCleanup"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "unavailable",
+        "simulation": "simulated"
+      },
+      "classification": "non-leaf",
+      "decision_points": [
+        "alternatives",
+        "route"
+      ],
+      "id": "Resolver",
+      "kind": "component",
+      "level": 1,
+      "operations": [
+        "resolve"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "unavailable",
+        "simulation": "simulated"
+      },
+      "classification": "non-leaf",
+      "decision_points": [
+        "gap",
+        "validation",
+        "admission"
+      ],
+      "id": "Research",
+      "kind": "component",
+      "level": 1,
+      "operations": [
+        "evaluate",
+        "pollWork",
+        "stop",
+        "pollCleanup"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "unavailable",
+        "simulation": "simulated"
+      },
+      "classification": "non-leaf",
+      "decision_points": [
+        "dependencies",
+        "assignment",
+        "claim",
+        "settlement"
+      ],
+      "id": "Coordination",
+      "kind": "component",
+      "level": 1,
+      "operations": [
+        "assign",
+        "pollWork",
+        "stop",
+        "pollCleanup"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "unavailable",
+        "simulation": "simulated"
+      },
+      "classification": "non-leaf",
+      "decision_points": [
+        "pin",
+        "movement",
+        "authority",
+        "effect",
+        "completion"
+      ],
+      "id": "Execution",
+      "kind": "component",
+      "level": 1,
+      "operations": [
+        "execute",
+        "pollWork",
+        "stop",
+        "pollCleanup"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "schedule",
+        "deadline"
+      ],
+      "id": "Scheduler",
+      "kind": "platform",
+      "level": null,
+      "operations": [
+        "slice"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "fence"
+      ],
+      "id": "Context",
+      "kind": "platform",
+      "level": null,
+      "operations": [
+        "match"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "admission",
+        "cancel",
+        "recover",
+        "terminal"
+      ],
+      "id": "Lifecycle",
+      "kind": "platform",
+      "level": null,
+      "operations": [
+        "transition"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "selection"
+      ],
+      "id": "Recorder",
+      "kind": "platform",
+      "level": null,
+      "operations": [
+        "record"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "binding",
+        "modeGuard"
+      ],
+      "id": "Composition",
+      "kind": "platform",
+      "level": null,
+      "operations": [
+        "bind"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "queue",
+        "ack"
+      ],
+      "id": "StorageWorker",
+      "kind": "platform",
+      "level": null,
+      "operations": [
+        "enqueue"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "availability"
+      ],
+      "id": "FabricPlayer",
+      "kind": "adapter",
+      "level": null,
+      "operations": [
+        "receive",
+        "suggest",
+        "reply"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "availability"
+      ],
+      "id": "Driver",
+      "kind": "adapter",
+      "level": null,
+      "operations": [
+        "receive",
+        "suggest",
+        "reply"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "availability"
+      ],
+      "id": "FileStore",
+      "kind": "adapter",
+      "level": null,
+      "operations": [
+        "read",
+        "compareAndSet"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "availability"
+      ],
+      "id": "ServerClock",
+      "kind": "adapter",
+      "level": null,
+      "operations": [
+        "tick"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "real",
+        "simulation": "real"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "availability"
+      ],
+      "id": "HostClock",
+      "kind": "adapter",
+      "level": null,
+      "operations": [
+        "tick"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "unavailable",
+        "simulation": "unavailable"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "availability"
+      ],
+      "id": "World",
+      "kind": "adapter",
+      "level": null,
+      "operations": [
+        "read",
+        "apply"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "unavailable",
+        "simulation": "unavailable"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "availability"
+      ],
+      "id": "Providers",
+      "kind": "adapter",
+      "level": null,
+      "operations": [
+        "propose"
+      ]
+    },
+    {
+      "bindings": {
+        "production": "unavailable",
+        "simulation": "unavailable"
+      },
+      "classification": "n/a",
+      "decision_points": [
+        "availability"
+      ],
+      "id": "Gestures",
+      "kind": "adapter",
+      "level": null,
+      "operations": [
+        "receive",
+        "suggest",
+        "reply"
+      ]
+    }
+  ],
+  "operations": {
+    "address": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "catalog": [
+      "Domain",
+      "Knowledge"
+    ],
+    "history": [
+      "Domain",
+      "Knowledge",
+      "Coordination"
+    ],
+    "identity": [
+      "Domain"
+    ],
+    "organize": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ],
+    "plan": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Coordination",
+      "Execution"
+    ],
+    "share": [
+      "Domain",
+      "Knowledge",
+      "Coordination"
+    ],
+    "strategy": [
+      "Understanding",
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Coordination",
+      "Execution"
+    ],
+    "teach": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Research",
+      "Execution"
+    ],
+    "work": [
+      "Domain",
+      "Knowledge",
+      "Resolver",
+      "Coordination",
+      "Execution"
+    ]
+  },
+  "version": 1
+}

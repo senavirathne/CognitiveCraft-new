@@ -1,0 +1,15 @@
+{
+  "capacity": 64,
+  "enabled": false,
+  "fields": [
+    "component",
+    "binding",
+    "tick",
+    "span",
+    "parent",
+    "simulated",
+    "outcome",
+    "operation"
+  ],
+  "version": 1
+}
