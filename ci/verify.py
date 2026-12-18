@@ -45,12 +45,13 @@ def rehearse(data,frozen,key,signature,used):
 def request(url):
     return urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],
                                                'Accept':'application/vnd.github+json'})
-def get(path):
-    with urllib.request.urlopen(request(API+path),timeout=20) as r:raw=r.read(LIMIT+1)
-    need(len(raw)<=LIMIT)
-    return parse(raw)
 class Direct(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args):return None
+def get(path):
+    # Never follow a redirect with the token, which would send it to another host.
+    with urllib.request.build_opener(Direct).open(request(API+path),timeout=20) as r:raw=r.read(LIMIT+1)
+    need(len(raw)<=LIMIT)
+    return parse(raw)
 def download(artifact):
     # The archive lives behind a signed redirect. Follow it without the API token.
     try:

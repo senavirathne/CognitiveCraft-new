@@ -300,3 +300,48 @@ class Verdict(unittest.TestCase):
             self.assertRaises(ValueError,verify.entries,buf.getvalue(),['jar.sha256'])
         self.assertRaises(ValueError,verify.parse,b'{"a":NaN}')
         self.assertRaises(ValueError,verify.parse,b'\xff')
+
+class Fetch(unittest.TestCase):
+    """HTTP handling, with the network replaced by recorders."""
+    def network(self,answer):
+        import http.client,urllib.error
+        from unittest.mock import patch
+        sent,opened=[],[]
+        class Opener:
+            def open(self,request,timeout):
+                sent.append(request)
+                code,location,body=answer(request.full_url)
+                if code==302:
+                    headers=http.client.HTTPMessage();headers['Location']=location
+                    raise urllib.error.HTTPError(request.full_url,302,'Found',headers,None)
+                return io.BytesIO(body)
+        def urlopen(target,timeout):
+            opened.append(target)
+            return io.BytesIO(answer(target if isinstance(target,str) else target.full_url)[2])
+        patches=[patch.object(verify.urllib.request,'build_opener',lambda *handlers:Opener()),
+                 patch.object(verify.urllib.request,'urlopen',urlopen),patch.dict('os.environ',GH_TOKEN='secret')]
+        for p in patches:p.start();self.addCleanup(p.stop)
+        return sent,opened
+    def test_get_refuses_redirects(self):
+        sent,opened=self.network(lambda url:(302,'https://elsewhere.example/x',b'{}'))
+        self.assertRaises(Exception,verify.get,'actions/runs/1')
+        self.assertEqual(opened,[])
+        self.assertEqual(sent[0].get_header('Authorization'),'Bearer secret')
+    def test_get_limits_size(self):
+        from unittest.mock import patch
+        self.network(lambda url:(200,None,b'{"a":"'+b'x'*64+b'"}'))
+        with patch.object(verify,'LIMIT',16):self.assertRaises(ValueError,verify.get,'actions/runs/1')
+    def test_download_drops_token(self):
+        sent,opened=self.network(lambda url:(302,'https://objects.example/zip',b'zip') if 'api.github.com' in url else (200,None,b'zip'))
+        self.assertEqual(verify.download(7),b'zip')
+        self.assertEqual(sent[0].full_url,verify.API+'actions/artifacts/7/zip')
+        self.assertEqual(opened,['https://objects.example/zip'])
+    def test_download_rejections(self):
+        from unittest.mock import patch
+        for label,answer in [('plain http',lambda url:(302,'http://objects.example/zip',b'zip')),
+                             ('no redirect',lambda url:(200,None,b'zip'))]:
+            with self.subTest(label):
+                self.network(answer)
+                self.assertRaises(ValueError,verify.download,7)
+        self.network(lambda url:(302,'https://objects.example/zip',b'z'*32) if 'api.github.com' in url else (200,None,b'z'*32))
+        with patch.object(verify,'LIMIT',16):self.assertRaises(ValueError,verify.download,7)
