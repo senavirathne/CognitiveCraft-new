@@ -16,7 +16,7 @@ import static cc.platform.Lifecycle.*;
 
 final class Root implements App {
     private record Request(List<Component> route,Object input){}
-    private record Closed(Scope scope,Status status){}
+    private record Entry(Scope scope,Status status){}
     private final UUID world;
     private final Host host;
     private final Mode mode;
@@ -26,7 +26,8 @@ final class Root implements App {
     private final Composition.Graph graph;
     private final Recorder recorder=new Recorder(false);
     private final Map<UUID,PrincipalSource> connected=new HashMap<>();
-    private final Map<UUID,Closed> history=new LinkedHashMap<>();
+    // Closed and fenced runs, oldest first.
+    private final Map<UUID,Entry> history=new LinkedHashMap<>();
     private final Scheduler<Run> scheduler=new Scheduler<>();
     private final Thread thread=Thread.currentThread();
     private final Queue<Snapshot> recovery=new ArrayDeque<>();
@@ -49,8 +50,12 @@ final class Root implements App {
         if(Thread.currentThread()!=thread||stopped)throw new IllegalStateException();
     }
     private void remember(Scope scope,Status status){
-        history.put(status.run(),new Closed(scope,status));
-        if(history.size()>64)history.remove(history.keySet().iterator().next());
+        history.put(status.run(),new Entry(scope,status));
+        if(history.size()<=64)return;
+        // A fence is an unresolved fact, so only closed runs are evicted.
+        for(var it=history.values().iterator();it.hasNext();){
+            if(it.next().status().phase()==Phase.CLOSED){it.remove();return;}
+        }
     }
     private void recover(){
         if(broken)return;
@@ -192,7 +197,7 @@ final class Root implements App {
         Run run=new Run(source,request);
         if(!scheduler.admit(source.principal(),run))return reject(source,Reason.BUDGET_EXHAUSTED);
         try{run.write(transition(run.id,run.trace,Phase.ACTIVE,List.of(),400,null),0);}
-        catch(RuntimeException ex){run.fail();}
+        catch(RuntimeException ex){run.fail(Fence.STORAGE);}
         return run.submission;
     }
     public boolean receive(PrincipalSource who,Envelope input){
@@ -259,6 +264,7 @@ final class Root implements App {
         long readRevision=-1;
         Handle<?> waiting;
         Stage pendingStage;
+        Fence fence;
         CleanupToken cleanup;
         Reason stopReason;
         boolean stopIssued;
@@ -266,7 +272,9 @@ final class Root implements App {
             this.source=source;scope=scope(source,mode);
             route=request.route();value=request.input();
         }
-        Status current(){return transition(id,trace,phase,stages,deadline-tick,null);}
+        Status current(){
+            return phase==Phase.FENCED?fenced(id,trace,stages,deadline-tick,fence):transition(id,trace,phase,stages,deadline-tick,null);
+        }
         void write(Status status,long revision){
             expected=new Snapshot(scope,source.epoch(),generation,revision+1,status);
             publication=Math.min(tick+100,deadline);
@@ -280,7 +288,7 @@ final class Root implements App {
             value=null;
             waiting=null;
             try{write(transition(id,trace,Phase.CLOSED,stages,deadline-tick,terminal),1);}
-            catch(RuntimeException ex){fail();}
+            catch(RuntimeException ex){fail(Fence.STORAGE);}
         }
         void cancel(Reason why){
             generation++;
@@ -297,26 +305,26 @@ final class Root implements App {
             due=tick+1;
         }
         void clean(){
-            if(tick>cleanup.deadline()){fail();return;}
+            if(tick>cleanup.deadline()){fail(Fence.CLEANUP);return;}
             if(tick<due)return;
             var port=graph.continuation(waiting);
             Step<?> result=stopIssued ? port.pollCleanup(cleanup,waiting) : port.stop(cleanup,waiting);
             stopIssued=true;
             if(result instanceof Waiting<?> pending){
-                if(!waiting.equals(pending.handle()) || tick>=cleanup.deadline()){fail();return;}
+                if(!waiting.equals(pending.handle()) || tick>=cleanup.deadline()){fail(Fence.CLEANUP);return;}
                 due=Math.min(cleanup.deadline(),Math.max(tick+1,pending.nextTick()));
                 return;
             }
             if(result.stage()==null || result.stage().owner()!=waiting.owner() ||
                     result.stage().sequence()!=waiting.sequence() || result.stage().binding()!=Binding.SIMULATED ||
                     !pendingStage.predecessor().equals(result.stage().predecessor())){
-                fail();
+                fail(Fence.CLEANUP);
                 return;
             }
             // A Ready work result carries no cleanup generation and may predate cancellation.
-            if(!(result instanceof Halt<?> halt)){fail();return;}
+            if(!(result instanceof Halt<?> halt)){fail(Fence.CLEANUP);return;}
             Effects effects=halt.failure().effects();
-            if(effects.certainty()==Certainty.UNCERTAIN){fail();return;}
+            if(effects.certainty()==Certainty.UNCERTAIN){fail(Fence.UNCERTAIN);return;}
             var receipts=List.copyOf(new LinkedHashSet<>(effects.receipts()));
             if(receipts.size()!=effects.receipts().size())
                 effects=new Effects(effects.certainty(),Math.min(effects.confirmed(),receipts.size()),
@@ -330,44 +338,48 @@ final class Root implements App {
             scheduler.release(source.principal(),this);
             reply(source,status.message());
         }
-        void fail(){
+        void fail(Fence cause){
+            if(phase==Phase.FENCED)return;
+            scheduler.release(source.principal(),this);
             if(!accepted){
                 submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
-                scheduler.release(source.principal(),this);
                 reply(source,"request rejected: storage unavailable");
-            }else{
-                phase=Phase.FENCED;
-                reply(source,current().message());
+                return;
             }
+            // The fence frees the slot and stays queryable until restart recovery resolves the stored row.
+            phase=Phase.FENCED;
+            fence=cause;
+            var status=current();
+            remember(scope,status);
+            reply(source,status.message());
         }
         void reconcile(long cursor){
             phase=Phase.RECONCILING;
             reread=store.read(Optional.of(scope),cursor,64).toCompletableFuture();
         }
         void advance(){
-            if(phase==Phase.FENCED)return;
             try{
                 if(phase==Phase.CLEANUP){clean();return;}
                 if(phase==Phase.RECONCILING){
-                    if(tick>=deadline){fail();return;}
+                    if(tick>=deadline){fail(Fence.STORAGE);return;}
                     if(!reread.isDone())return;
                     var batch=reread.join();
                     if(batch.state()==ReadState.CONFLICT){readRevision=-1;reconcile(0);return;}
-                    if(!readable(batch) || readRevision>=0 && readRevision!=batch.revision()){fail();return;}
+                    if(!readable(batch) || readRevision>=0 && readRevision!=batch.revision()){fail(Fence.STORAGE);return;}
                     readRevision=batch.revision();
                     for(var snap:batch.rows()){
                         if(snap.scope().equals(scope)&&snap.status().run().equals(id)){
                             if(snap.equals(expected))publish(snap.status());
-                            else fail();
+                            else fail(Fence.STORAGE);
                             return;
                         }
                     }
-                    if(batch.cursor()>=0)reconcile(batch.cursor());else fail();
+                    if(batch.cursor()>=0)reconcile(batch.cursor());else fail(Fence.STORAGE);
                     return;
                 }
                 if(phase==Phase.PENDING||phase==Phase.CLOSING){
                     if(tick>publication||ack.isCompletedExceptionally()){
-                        if(accepted)reconcile(0);else fail();
+                        if(accepted)reconcile(0);else fail(Fence.STORAGE);
                         return;
                     }
                     if(!ack.isDone())return;
@@ -375,7 +387,7 @@ final class Root implements App {
                     if(!match(expected,answer))return;
                     if(!answer.committed()){
                         if(accepted && answer.state()==WriteState.UNCERTAIN)reconcile(0);
-                        else fail();
+                        else fail(Fence.STORAGE);
                         return;
                     }
                     if(phase==Phase.CLOSING){publish(expected.status());return;}
@@ -420,7 +432,7 @@ final class Root implements App {
                 if(step instanceof Halt<?> halt){
                     var failure=halt.failure();
                     if(failure.effects().certainty()==Certainty.UNCERTAIN){
-                        fail();
+                        fail(Fence.UNCERTAIN);
                     }else if(binding==Binding.UNAVAILABLE){
                         finish(Shell.UNAVAILABLE,failure.reason());
                     }else{
@@ -433,7 +445,7 @@ final class Root implements App {
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);
             }catch(RuntimeException ex){
                 if(phase==Phase.ACTIVE)finish(Shell.FAILED,Reason.ACTION_FAILED);
-                else fail();
+                else fail(phase==Phase.CLEANUP?Fence.CLEANUP:Fence.STORAGE);
             }
         }
     }
