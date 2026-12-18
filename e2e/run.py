@@ -36,6 +36,8 @@ def local(kind,base,mode):
             if proc.poll() is None:proc.kill();proc.wait()
 def read(path):
     return path.read_text(errors='replace') if path.is_file() else ''
+def owners(message):
+    return re.findall(r'([A-Z][a-z]+)\[(?:SIMULATED|UNAVAILABLE)\]',message)
 def hosted(base,plan,mode):
     private=base/mode
     app=private/'app'
@@ -78,12 +80,13 @@ def hosted(base,plan,mode):
             oracle.private(run,lines('second'))
             if not re.fullmatch(r'[0-9a-f-]{36}',run):raise ValueError('run')
             trace=re.search(r'trace=([0-9a-f-]{36})',message).group(1)
-            owners=re.findall(r'([A-Z][a-z]+)\[(?:SIMULATED|UNAVAILABLE)\]',message)
-            rows.append(dict(key=r['key'],run=run,trace=trace,owners=owners,mode=mode,result=r['result'],source='client'))
+            rows.append(dict(key=r['key'],run=run,trace=trace,owners=owners(message),mode=mode,result=r['result'],source='client'))
         send('second','/cc status '+run,'run unavailable')
         send('first','ordinary message','ordinary message')
         ask=send('first','@cc test','accepted run ').split('accepted run ')[1].split()[0]
-        wait(lambda:any(ask in x and 'Understanding[' in x for x in lines('first')),15)
+        result='done (simulated)' if mode=='simulation' else 'not available yet: Understanding'
+        reply=wait(lambda:next((x for x in lines('first') if ask in x and result in x),None),15)
+        if owners(reply)!=['Understanding']:raise ValueError('chat route')
         if mode=='simulation':
             rid=send('first','/cc request strategy example:probe','accepted run ').split('accepted run ')[1].split()[0]
             send('first','/cc cancel '+rid,'cancelled')
@@ -92,6 +95,9 @@ def hosted(base,plan,mode):
             (private/who/'input').unlink(missing_ok=True)
             (private/who/'output').rename(private/who/'before')
         (private/'server/game/logs/latest.log').rename(private/'server/before.log')
+        public=read(private/'second/before')
+        if 'ordinary message' not in public:raise ValueError('public chat missing')
+        oracle.private('@cc test',public.splitlines())
         start()
         send('first','/cc status '+run,plan[-1]['result'])
         send('second','/cc status '+run,'run unavailable')
