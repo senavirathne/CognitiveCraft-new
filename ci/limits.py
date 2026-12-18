@@ -18,10 +18,30 @@ def source(path,text):
     for name in owners:
         if '/'+name+'/' in path and any('cc.'+peer+'.' in text for peer in owners-{name}):
             raise ValueError('sibling dependency')
+HANDOFF = '2954dc6d63aa393db4d7771d1dde7b885befc196'
+
+def frozen_contracts(root, head, contracts):
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root)
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', HANDOFF, head], cwd=root).returncode:
+        raise ValueError('missing contract handoff ancestor')
+    frozen = set(git('diff', '--name-only', HANDOFF+'~2', HANDOFF).decode().splitlines())
+    if frozen != set(contracts) or len(contracts) != len(frozen):
+        raise ValueError('contract manifest changed')
+    if git('diff', '--no-ext-diff', '--name-only', HANDOFF, head, '--', *contracts):
+        raise ValueError('committed contract changed')
+    for path in contracts:
+        file = root / path
+        if file.is_symlink() or not file.is_file() or file.read_bytes() != git('show', HANDOFF+':'+path):
+            raise ValueError('contract bytes changed: '+path)
+
+
 def check():
     actual=set(subprocess.check_output(['git','ls-files'],text=True,cwd=ROOT).splitlines())
     state='implementation' if any(p in actual for p in spec()['implementation']) else 'contracts' if any(p in actual for p in spec()['contracts']) else 'setup'
     paths(actual,state)
+    if state == 'implementation':
+        frozen_contracts(ROOT, 'HEAD', spec()['contracts'])
     for path in actual:
         if '/src/main/' in path:source(path,(ROOT/path).read_text())
     if state!='setup':
