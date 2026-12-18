@@ -17,7 +17,10 @@ x-env: &env
   CC_BOX: /run/cc
   HOME: /run/cc
   LIBGL_ALWAYS_SOFTWARE: '1'
-  SDL_VIDEO_DRIVER: offscreen
+  SDL_VIDEO_DRIVER: x11
+  MALLOC_ARENA_MAX: '2'
+  XDG_CACHE_HOME: /run/cc/cache
+  XDG_RUNTIME_DIR: /run/cc
   LP_NUM_THREADS: '2'
 services:
   server:
