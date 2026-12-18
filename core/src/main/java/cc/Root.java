@@ -313,11 +313,9 @@ final class Root implements App {
                 fail();
                 return;
             }
-            Effects effects;
-            if(result instanceof Halt<?> halt)effects=halt.failure().effects();
-            else if(result instanceof Ready<?> ready && ready.value() instanceof Progress progress)
-                effects=progress.effects();
-            else {fail();return;}
+            // A Ready work result carries no cleanup generation and may predate cancellation.
+            if(!(result instanceof Halt<?> halt)){fail();return;}
+            Effects effects=halt.failure().effects();
             if(effects.certainty()==Certainty.UNCERTAIN){fail();return;}
             var receipts=List.copyOf(new LinkedHashSet<>(effects.receipts()));
             if(receipts.size()!=effects.receipts().size())

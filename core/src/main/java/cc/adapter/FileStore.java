@@ -23,6 +23,8 @@ public final class FileStore implements Storage {
     private long generation=-1;
     private long nextCursor;
     private static final int MAX_BYTES=65536;
+    private static final int MAX_RUNS=8192;
+    private static boolean runFile(Path path){return path.getFileName().toString().endsWith(".run");}
     public FileStore(Path root){this.root=root.toAbsolutePath().normalize();}
     private static void uuid(DataOutputStream out,UUID id)throws IOException{
         out.writeLong(id.getMostSignificantBits());out.writeLong(id.getLeastSignificantBits());
@@ -123,10 +125,10 @@ public final class FileStore implements Storage {
             return failed(ReadState.CONFLICT,Reason.STALE_OBSERVATION);
         if(offset==0 || page==null){
             try(var stream=Files.list(root)){
-                page=stream.filter(p->p.toString().endsWith(".run")).sorted().limit(8193).toList();
+                page=stream.filter(FileStore::runFile).limit(MAX_RUNS+1).sorted().toList();
             }
         }
-        if(page.size()>8192)return failed(ReadState.UNAVAILABLE,Reason.STORAGE_LIMIT_REACHED);
+        if(page.size()>MAX_RUNS)return failed(ReadState.UNAVAILABLE,Reason.STORAGE_LIMIT_REACHED);
         int index=cursor.offset();
         List<Snapshot> rows=new ArrayList<>();
         for(int i=0;i<limit && index<page.size();i++){
@@ -205,7 +207,13 @@ public final class FileStore implements Storage {
                     if(old.revision()!=expected || !old.scope().equals(scope) || old.status().terminal().isPresent()
                         || old.generation()>s.generation() || old.epoch()>s.epoch()
                         || !old.status().trace().equals(s.status().trace()))return conflict;
-                }else if(expected!=0)return conflict;
+                }else{
+                    if(expected!=0)return conflict;
+                    try(var stream=Files.list(root)){
+                        if(stream.filter(FileStore::runFile).limit(MAX_RUNS).count()>=MAX_RUNS)
+                            return ack(s,expected,WriteState.FAILED);
+                    }
+                }
                 if(s.status().terminal().isPresent()){
                     var end=s.status().terminal().get();
                     if(end.shell()==Shell.REAL_COMPLETE || end.effects().certainty()==Certainty.UNCERTAIN ||
