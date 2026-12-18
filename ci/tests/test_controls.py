@@ -1,4 +1,4 @@
-import copy, io, json, pathlib, secrets, sys, unittest, zipfile
+import copy, io, json, pathlib, secrets, sys, unittest, urllib.parse, zipfile
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[2]))
 from ci import derive, limits, verify
 
@@ -98,11 +98,13 @@ class Hub:
         self.trees={'1'*40:{p:files[p] for p in spec['setup']+['readme.md']},
                     '2'*40:{p:files[p] for p in spec['contracts']},'3'*40:dict(files)}
         self.ref,self.status='c'*40,'ahead'
-        self.runs,self.jobs,self.artifacts,self.zips={},{},{},{}
+        self.runs,self.jobs,self.artifacts,self.zips,self.deleted={},{},{},{},{}
+        self.loose=False
         suites=json.loads((pathlib.Path(verify.ROOT)/'ci/suites.json').read_text())['suites']
         for i,(name,jobs) in enumerate(sorted(suites.items())):
             run=100+i
-            self.runs[name]=[self.run(run,name)]
+            # Another branch's run, which the listing filters must keep out.
+            self.runs[name]=[dict(self.run(run-50,name),head_sha='b'*40,head_branch='main'),self.run(run,name)]
             self.jobs[run]=[dict(id=run*10+j,name=n,conclusion='success',head_sha=self.sha,run_id=run,
                                  started_at='2026-12-18T00:00:00Z',completed_at='2026-12-18T00:01:00Z')
                             for j,n in enumerate(jobs)]
@@ -126,7 +128,9 @@ class Hub:
                                   workflow_run=dict(id=run,head_sha=self.sha,repository_id=verify.REPO,
                                                     head_repository_id=verify.REPO))]
     def rows(self,name):
-        return json.loads(verify.entries(self.zips[5000+self.runs[name][0]['id']],verify.EVIDENCE[name])['observations.json'])
+        return json.loads(verify.entries(self.zips[5000+self.mine(name)[0]['id']],verify.EVIDENCE[name])['observations.json'])
+    def mine(self,name):
+        return [r for r in self.runs[name] if r['head_branch']==verify.CANDIDATE]
     def get(self,path):
         if path=='git/ref/heads/'+verify.CANDIDATE:return {'object':{'sha':self.ref}}
         if path.startswith('compare/'):return {'status':self.status}
@@ -138,8 +142,13 @@ class Hub:
                     'tree':[dict(path=p,mode=m,sha=s,type='blob') for p,(m,s) in entries.items()]}
         parts=path.split('?')[0].split('/')
         if parts[:2]==['actions','workflows']:
-            runs=self.runs[parts[2][:-4]]
-            return {'total_count':len(runs),'workflow_runs':runs}
+            query={k:v[0] for k,v in urllib.parse.parse_qs(path.partition('?')[2]).items()}
+            numbered=[dict(r,run_number=n+1) for n,r in enumerate(sorted(self.runs[parts[2][:-4]],key=lambda r:r['id']))]
+            runs=[r for r in numbered if r['run_number'] not in self.deleted.get(parts[2][:-4],())
+                  and (self.loose or r['head_branch']==query.get('branch',r['head_branch'])
+                       and r['head_sha']==query.get('head_sha',r['head_sha']))]
+            size,page=int(query.get('per_page',30)),int(query.get('page',1))
+            return {'total_count':len(runs),'workflow_runs':runs[(page-1)*size:page*size]}
         if parts[-1]=='jobs':return {'total_count':len(self.jobs[int(parts[2])]),'jobs':self.jobs[int(parts[2])]}
         if parts[-1]=='artifacts':
             items=self.artifacts.get(int(parts[2]),[])
@@ -163,7 +172,7 @@ class Verdict(unittest.TestCase):
         self.assertEqual(content,hub.verify())
     def test_pending(self):
         for change in [lambda h:h.runs['e2e'].clear(),
-                       lambda h:h.runs['e2e'][0].update(status='in_progress'),
+                       lambda h:h.mine('e2e')[0].update(status='in_progress'),
                        lambda h:h.runs['e2e'].append(dict(h.run(999,'e2e'),status='queued',conclusion=None))]:
             hub=Hub();change(hub)
             self.assertIsNone(hub.verify())
@@ -176,10 +185,10 @@ class Verdict(unittest.TestCase):
         spec=limits.spec()
         def rows(h,name,edit):
             data=h.rows(name);edit(data)
-            h.pack(h.runs[name][0]['id'],{'jar.sha256':(Hub.JAR+'  fabric/build/libs/cognitivecraft.jar\n').encode(),
+            h.pack(h.mine(name)[0]['id'],{'jar.sha256':(Hub.JAR+'  fabric/build/libs/cognitivecraft.jar\n').encode(),
                                          'observations.json':json.dumps(data).encode()})
         def replay(h):
-            h.zips[5000+h.runs['gameplay'][0]['id']]=h.zips[5000+h.runs['e2e'][0]['id']]
+            h.zips[5000+h.mine('gameplay')[0]['id']]=h.zips[5000+h.mine('e2e')[0]['id']]
         def share(h):
             first={r['key']:r['run'] for r in h.rows('e2e')}
             rows(h,'gameplay',lambda d:[r.update(run=first[r['key']]) for r in d])
@@ -191,30 +200,32 @@ class Verdict(unittest.TestCase):
             setup_drift=lambda h:tree(h,'e2e/run.py',('100644','e'*40)),
             contract_drift=lambda h:tree(h,spec['contracts'][0],('100644','e'*40)),
             symlink=lambda h:tree(h,spec['implementation'][0],('120000',h.trees[h.commits[h.sha]][spec['implementation'][0]][1])),
-            fork=lambda h:h.runs['e2e'][0]['head_repository'].update(id=2),
-            other_branch=lambda h:h.runs['native'][0].update(head_branch='main'),
-            other_workflow=lambda h:h.runs['fast'][0].update(path='.github/workflows/other.yml'),
-            other_trigger=lambda h:h.runs['e2e'][0].update(event='pull_request_target'),
-            failed=lambda h:h.runs['gameplay'][0].update(conclusion='failure'),
-            rerun=lambda h:h.runs['native'][0].update(run_attempt=2),
+            fork=lambda h:h.mine('e2e')[0]['head_repository'].update(id=2),
+            unfiltered=lambda h:setattr(h,'loose',True),
+            deleted_run=lambda h:h.deleted.update(e2e={1}),
+            deleted_failure=lambda h:(h.runs['native'].append(h.run(90,'native','failure')),h.deleted.update(native={2})),
+            other_workflow=lambda h:h.mine('fast')[0].update(path='.github/workflows/other.yml'),
+            other_trigger=lambda h:h.mine('e2e')[0].update(event='pull_request_target'),
+            failed=lambda h:h.mine('gameplay')[0].update(conclusion='failure'),
+            rerun=lambda h:h.mine('native')[0].update(run_attempt=2),
             earlier_rerun=lambda h:h.runs['native'].insert(0,dict(h.run(90,'native','failure'),run_attempt=2)),
-            cancelled=lambda h:h.runs['gameplay'][0].update(conclusion='cancelled'),
+            cancelled=lambda h:h.mine('gameplay')[0].update(conclusion='cancelled'),
             hidden_failure=lambda h:h.runs['e2e'].extend([h.run(90,'e2e','cancelled'),h.run(91,'e2e','failure')]),
             second_retry=lambda h:h.runs['e2e'].extend([h.run(90,'e2e','failure'),h.run(91,'e2e','timed_out')]),
             later_failure=lambda h:h.runs['fast'].append(h.run(999,'fast','failure')),
-            failed_job=lambda h:h.jobs[h.runs['fast'][0]['id']][0].update(conclusion='skipped'),
-            job_sha=lambda h:h.jobs[h.runs['fast'][0]['id']][1].update(head_sha='d'*40),
-            missing_job=lambda h:h.jobs[h.runs['fast'][0]['id']].pop(),
-            renamed_job=lambda h:h.jobs[h.runs['native'][0]['id']][0].update(name='other'),
-            no_artifact=lambda h:h.artifacts.pop(h.runs['native'][0]['id']),
-            two_artifacts=lambda h:h.artifacts[h.runs['e2e'][0]['id']].append(dict(h.artifacts[h.runs['e2e'][0]['id']][0])),
-            artifact_name=lambda h:h.artifacts[h.runs['e2e'][0]['id']][0].update(name='evidence-2'),
-            artifact_expired=lambda h:h.artifacts[h.runs['e2e'][0]['id']][0].update(expired=True),
-            artifact_origin=lambda h:h.artifacts[h.runs['e2e'][0]['id']][0]['workflow_run'].update(id=1),
-            artifact_digest=lambda h:h.artifacts[h.runs['e2e'][0]['id']][0].update(digest='sha256:'+'0'*64),
-            extra_entry=lambda h:h.pack(h.runs['native'][0]['id'],{'jar.sha256':b'x','other':b'y'}),
-            jar_format=lambda h:h.pack(h.runs['native'][0]['id'],{'jar.sha256':(Hub.JAR+' cognitivecraft.jar\n').encode()}),
-            jar_mismatch=lambda h:h.pack(h.runs['native'][0]['id'],{'jar.sha256':('e'*64+'  fabric/build/libs/cognitivecraft.jar\n').encode()}),
+            failed_job=lambda h:h.jobs[h.mine('fast')[0]['id']][0].update(conclusion='skipped'),
+            job_sha=lambda h:h.jobs[h.mine('fast')[0]['id']][1].update(head_sha='d'*40),
+            missing_job=lambda h:h.jobs[h.mine('fast')[0]['id']].pop(),
+            renamed_job=lambda h:h.jobs[h.mine('native')[0]['id']][0].update(name='other'),
+            no_artifact=lambda h:h.artifacts.pop(h.mine('native')[0]['id']),
+            two_artifacts=lambda h:h.artifacts[h.mine('e2e')[0]['id']].append(dict(h.artifacts[h.mine('e2e')[0]['id']][0])),
+            artifact_name=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0].update(name='evidence-2'),
+            artifact_expired=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0].update(expired=True),
+            artifact_origin=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0]['workflow_run'].update(id=1),
+            artifact_digest=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0].update(digest='sha256:'+'0'*64),
+            extra_entry=lambda h:h.pack(h.mine('native')[0]['id'],{'jar.sha256':b'x','other':b'y'}),
+            jar_format=lambda h:h.pack(h.mine('native')[0]['id'],{'jar.sha256':(Hub.JAR+' cognitivecraft.jar\n').encode()}),
+            jar_mismatch=lambda h:h.pack(h.mine('native')[0]['id'],{'jar.sha256':('e'*64+'  fabric/build/libs/cognitivecraft.jar\n').encode()}),
             replayed_evidence=replay,
             shared_runs=share,
             missing_member=lambda h:rows(h,'e2e',lambda d:d.pop()),

@@ -90,8 +90,20 @@ def observations(rows):
             seen.add(row[k])
         cases[row['key']]=[row['run'],row['trace']]
     return cases
+def numbered(name):
+    # Deleting a run needs no more permission than cancelling one, so every run number must still be listed.
+    # This cannot see a deleted newest run.
+    numbers,page=[],1
+    while True:
+        listed=get('actions/workflows/%s.yml/runs?per_page=100&page=%d'%(name,page))
+        numbers+=[r['run_number'] for r in listed['workflow_runs']]
+        if len(numbers)>=listed['total_count'] or not listed['workflow_runs']:break
+        page+=1
+        need(page<=50)
+    need(sorted(numbers)==list(range(1,listed['total_count']+1)))
 def suite(name,sha,jobs):
     path='.github/workflows/%s.yml'%name
+    numbered(name)
     listed=get('actions/workflows/%s.yml/runs?branch=%s&head_sha=%s&per_page=100'%(name,urllib.parse.quote(CANDIDATE,safe=''),sha))
     runs=listed['workflow_runs']
     need(listed['total_count']==len(runs)<=100)
