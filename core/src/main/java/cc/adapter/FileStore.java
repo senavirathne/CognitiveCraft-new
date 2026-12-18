@@ -65,14 +65,17 @@ public final class FileStore implements Storage {
         }
         return buf.toByteArray();
     }
-    private static Snapshot decode(Path path)throws Exception{
+    private static byte[] sealed(Path path)throws Exception{
         if(!Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS)||Files.size(path)>MAX_BYTES)throw new IOException();
         byte[] all=Files.readAllBytes(path);
         if(all.length<=32)throw new IOException();
         byte[] payload=Arrays.copyOf(all,all.length-32);
         if(!MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(payload),
             Arrays.copyOfRange(all,payload.length,all.length)))throw new IOException();
-        try(var in=new DataInputStream(new ByteArrayInputStream(payload))){
+        return payload;
+    }
+    private static Snapshot decode(Path path)throws Exception{
+        try(var in=new DataInputStream(new ByteArrayInputStream(sealed(path)))){
             int version=in.readInt();
             if(version!=1 && version!=2)throw new UnsupportedOperationException();
             var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
@@ -240,6 +243,24 @@ public final class FileStore implements Storage {
         }catch(Exception error){
             return ack(s,expected,publishing?WriteState.UNCERTAIN:WriteState.FAILED);
         }
+    }
+    /** The world identity kept beside the runs, created on first use, so it survives a moved server directory. */
+    public CompletionStage<UUID> world(){
+        return worker.enqueue(()->{
+            Files.createDirectories(root);
+            try(var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
+                    var lock=channel.lock()){
+                Path file=root.resolve("world");
+                if(!Files.exists(file,LinkOption.NOFOLLOW_LINKS)){
+                    var created=new ByteArrayOutputStream();
+                    try(var out=new DataOutputStream(created)){uuid(out,UUID.randomUUID());}
+                    replace(file,created.toByteArray());
+                }
+                byte[] data=sealed(file);
+                if(data.length!=16)throw new IOException("invalid world identity");
+                try(var in=new DataInputStream(new ByteArrayInputStream(data))){return uuid(in);}
+            }
+        });
     }
     public CompletionStage<Ack> compareAndSet(Scope scope,Snapshot s,long expected){
         return worker.enqueue(()->write(scope,s,expected));

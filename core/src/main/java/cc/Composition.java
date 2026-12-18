@@ -13,7 +13,7 @@ import static cc.contract.Types.Component.*;
 public final class Composition {
     private static final UUID SAMPLE=new UUID(0,0);
     private Composition(){}
-    public static Storage files(Path path){return new FileStore(path);}
+    public static FileStore files(Path path){return new FileStore(path);}
     public static void validate(Mode mode,List<String> bindings){
         Objects.requireNonNull(mode);
         Set<String> required=new HashSet<>();

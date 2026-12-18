@@ -10,8 +10,8 @@ import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.commands.Commands;
 import net.minecraft.world.level.storage.LevelResource;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 public final class Initializer implements DedicatedServerModInitializer {
     private FabricPlayer channel;
@@ -21,10 +21,15 @@ public final class Initializer implements DedicatedServerModInitializer {
         if(ticks<1||ticks>20)throw new IllegalArgumentException("invalid stage interval");
         ServerLifecycleEvents.SERVER_STARTING.register(server->{
             var path=server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
-            UUID world=UUID.nameUUIDFromBytes(path.toString().getBytes(StandardCharsets.UTF_8));
+            var store=Composition.files(path.resolve("cognitivecraft").resolve(mode.name().toLowerCase(Locale.ROOT)));
+            UUID world;
+            try{world=store.world().toCompletableFuture().get(30,TimeUnit.SECONDS);}
+            catch(Exception e){
+                store.close();
+                throw new IllegalStateException("world identity unavailable",e);
+            }
             channel=new FabricPlayer(world);
-            channel.app=Composition.bind(world,Host.SERVER,mode,ticks,channel,
-                Composition.files(path.resolve("cognitivecraft").resolve(mode.name().toLowerCase(Locale.ROOT))));
+            channel.app=Composition.bind(world,Host.SERVER,mode,ticks,channel,store);
         });
         ServerPlayConnectionEvents.JOIN.register((handler,sender,server)->channel.join(handler));
         ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->channel.leave(handler));
