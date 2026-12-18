@@ -38,6 +38,13 @@ def clients():
     asset=json.loads(obtain('assets/indexes/'+idx['id']+'.json',idx['url'],idx['sha1'],'sha1').read_bytes())
     hashes={e['hash'] for e in asset['objects'].values()}
     pool([('assets/objects/'+h[:2]+'/'+h,'https://resources.download.minecraft.net/'+h[:2]+'/'+h,h,'sha1') for h in hashes])
+    native=SDK/'natives'
+    native.mkdir(exist_ok=True)
+    for lib in (SDK/'client').glob('*natives-linux*.jar'):
+        with zipfile.ZipFile(lib) as z:
+            for name in z.namelist():
+                if '.so' in Path(name).name:
+                    (native/Path(name).name).write_bytes(z.read(name))
     return idx['id']
 def common():
     return [SDK/k for k in LOCK['downloads'] if k.startswith(('asm-','sponge-','fabric-loader'))]
