@@ -36,6 +36,8 @@ def local(kind,base,mode):
             if proc.poll() is None:proc.kill();proc.wait()
 def read(path):
     return path.read_text(errors='replace') if path.is_file() else ''
+def owners(message):
+    return re.findall(r'([A-Z][a-z]+)\[(?:SIMULATED|UNAVAILABLE)\]',message)
 def hosted(base,plan,mode):
     private=base/mode
     app=private/'app'
@@ -49,7 +51,13 @@ def hosted(base,plan,mode):
         sp.run(['docker','compose','-f',ROOT/'e2e/compose.yml',*args],check=True,env=env,stdout=sp.DEVNULL)
     def lines(who):
         return read(private/who/'output').splitlines()
+    def pause(who,level):
+        # Vanilla adds 20 per chat message or command, removes one per tick and disconnects unprivileged
+        # players at 200. Assuming 20 ticks a second, wait until the estimate is at most level.
+        time.sleep(max(0.0,clear.get(who,0.0)-level/20-time.monotonic()))
     def send(who,command,expected):
+        pause(who,100)
+        clear[who]=max(clear.get(who,0.0),time.monotonic())+1
         start=len(lines(who))
         folder=private/who
         temp=folder/'pending'
@@ -62,6 +70,7 @@ def hosted(base,plan,mode):
         docker('up','-d','first','second')
         for who in ('first','second'):wait(lambda:'CONNECTED' in lines(who),240)
     rows=[]
+    clear={}
     try:
         start()
         for r in plan:
@@ -71,20 +80,26 @@ def hosted(base,plan,mode):
             oracle.private(run,lines('second'))
             if not re.fullmatch(r'[0-9a-f-]{36}',run):raise ValueError('run')
             trace=re.search(r'trace=([0-9a-f-]{36})',message).group(1)
-            owners=re.findall(r'([A-Z][a-z]+)\[(?:SIMULATED|UNAVAILABLE)\]',message)
-            rows.append(dict(key=r['key'],run=run,trace=trace,owners=owners,mode=mode,result=r['result'],source='client'))
+            rows.append(dict(key=r['key'],run=run,trace=trace,owners=owners(message),mode=mode,result=r['result'],source='client'))
         send('second','/cc status '+run,'run unavailable')
         send('first','ordinary message','ordinary message')
-        send('first','@cc test','accepted run ')
-        wait(lambda:any('Understanding[' in x for x in lines('first')),15)
+        ask=send('first','@cc test','accepted run ').split('accepted run ')[1].split()[0]
+        result='done (simulated)' if mode=='simulation' else 'not available yet: Understanding'
+        reply=wait(lambda:next((x for x in lines('first') if ask in x and result in x),None),15)
+        if owners(reply)!=['Understanding']:raise ValueError('chat route')
         if mode=='simulation':
+            # A strategy run lasts about 28 ticks, so the cancel must follow without a pacing pause.
+            pause('first',0)
             rid=send('first','/cc request strategy example:probe','accepted run ').split('accepted run ')[1].split()[0]
-            send('first','/cc cancel '+rid,'cancelled')
+            send('first','/cc cancel '+rid,'cancelled run '+rid)
         docker('down','-t','40')
         for who in ('first','second'):
             (private/who/'input').unlink(missing_ok=True)
             (private/who/'output').rename(private/who/'before')
         (private/'server/game/logs/latest.log').rename(private/'server/before.log')
+        public=read(private/'second/before')
+        if 'ordinary message' not in public:raise ValueError('public chat missing')
+        oracle.private('@cc test',public.splitlines())
         start()
         send('first','/cc status '+run,plan[-1]['result'])
         send('second','/cc status '+run,'run unavailable')
@@ -92,7 +107,7 @@ def hosted(base,plan,mode):
         return rows
     except Exception:
         markers=['INITIALIZED','CONNECTED','accepted run','done (simulated)','not available yet','run unavailable',
-                 'joined the game','not white-listed','not whitelisted','not on the whitelist','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
+                 'joined the game','Kicked for spamming',"Can't keep up",'not white-listed','not whitelisted','not on the whitelist','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
                  'UnsatisfiedLinkError','OutOfMemoryError','ClassNotFoundException','ExceptionInInitializerError',
                  'NoClassDefFoundError','Failed to initialize','Could not initialize','Failed to connect','Connection refused',
                  'Authentication failed','UnknownHostException','connect timed out','display','Invalid session','failed to load',
