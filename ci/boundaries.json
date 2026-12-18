@@ -58,6 +58,7 @@
     "fabric/src/main/resources/fabric.mod.json"
   ],
   "setup": [
+    "AGENTS.md",
     "settings.gradle",
     "build.gradle",
     "gradle.properties",
