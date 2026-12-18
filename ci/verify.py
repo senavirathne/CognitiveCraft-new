@@ -1,5 +1,16 @@
-import hashlib,hmac,io,json,os,re,stat,urllib.request,zipfile
+import base64,hashlib,hmac,io,json,os,re,stat,subprocess,sys,tempfile,urllib.error,urllib.parse,urllib.request,uuid,zipfile
 from pathlib import Path
+
+ROOT=Path(__file__).resolve().parents[1]
+REPO=1500854954
+API='https://api.github.com/repos/senavirathne/CognitiveCraft-new/'
+CANDIDATE='claude/tender-johnson-cstoom'
+HANDOFF='2954dc6d63aa393db4d7771d1dde7b885befc196'
+VERSION='cc-verdict-1'
+ED25519=bytes.fromhex('302a300506032b6570032100')
+EVIDENCE={'native':['jar.sha256'],'e2e':['jar.sha256','observations.json'],'gameplay':['jar.sha256','observations.json']}
+FIELDS={'key','run','trace','owners','mode','result','source'}
+LIMIT=4_000_000
 
 def need(ok):
     if not ok:raise ValueError('invalid evidence')
@@ -7,13 +18,18 @@ def unique(pairs):
     obj=dict(pairs)
     need(len(pairs)==len(obj))
     return obj
-def unpack(raw):
-    need(len(raw)<=4_000_000)
+def parse(raw):
+    def constant(name):raise ValueError('invalid evidence')
+    return json.loads(raw.decode('utf-8'),object_pairs_hook=unique,parse_constant=constant)
+def entries(raw,names):
+    need(len(raw)<=LIMIT)
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        need(z.namelist()==['evidence.json'])
-        f=z.infolist()[0]
-        need(not stat.S_ISLNK(f.external_attr>>16) and f.file_size<=4_000_000)
-        return json.loads(z.read(f),object_pairs_hook=unique)
+        need(sorted(z.namelist())==sorted(names))
+        for f in z.infolist():
+            need(not stat.S_ISLNK(f.external_attr>>16) and not f.is_dir() and f.file_size<=LIMIT)
+        return {f.filename:z.read(f) for f in z.infolist()}
+def unpack(raw):
+    return parse(entries(raw,['evidence.json'])['evidence.json'])
 def canonical(data):
     return json.dumps(data,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
 def test_mac(data,key):
@@ -25,13 +41,113 @@ def rehearse(data,frozen,key,signature,used):
     need(identity not in used)
     used.add(identity)
     return 'synthetic'
+
+def request(url):
+    return urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],
+                                               'Accept':'application/vnd.github+json'})
 def get(path):
-    url='https://api.github.com/repos/senavirathne/CognitiveCraft-new/'+path
-    req=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN']})
-    with urllib.request.urlopen(req,timeout=20) as r:return json.load(r,object_pairs_hook=unique)
+    with urllib.request.urlopen(request(API+path),timeout=20) as r:raw=r.read(LIMIT+1)
+    need(len(raw)<=LIMIT)
+    return parse(raw)
+class Direct(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args):return None
+def download(artifact):
+    # The archive lives behind a signed redirect. Follow it without the API token.
+    try:
+        urllib.request.build_opener(Direct).open(request(API+'actions/artifacts/%d/zip'%artifact),timeout=20).close()
+        location=None
+    except urllib.error.HTTPError as e:
+        location=e.headers.get('Location') if e.code==302 else None
+    need(location and urllib.parse.urlsplit(location).scheme=='https')
+    with urllib.request.urlopen(location,timeout=60) as r:raw=r.read(LIMIT+1)
+    need(len(raw)<=LIMIT)
+    return raw
+def tree(sha):
+    t=get('git/trees/%s?recursive=1'%sha)
+    need(not t['truncated'])
+    return t['sha'],{p['path']:(p['mode'],p['sha']) for p in t['tree'] if p['type']!='tree'}
+def json_file(path):
+    return json.loads((ROOT/path).read_text())
+
+def observations(rows):
+    sys.path.insert(0,str(ROOT))
+    from e2e import draw
+    need(json_file('ci/suites.json')['seed']==[17])
+    plan={r['key']:r for r in draw.plan(17)}
+    need(isinstance(rows,list) and len(rows)==len(plan))
+    cases,seen={},set()
+    for row in rows:
+        need(isinstance(row,dict) and set(row)==FIELDS and row['source']=='client')
+        expected=plan.get(row['key'])
+        need(expected is not None and row['key'] not in cases)
+        need(all(row[k]==expected[k] for k in ('mode','result','owners')))
+        for k in ('run','trace'):
+            need(isinstance(row[k],str) and str(uuid.UUID(row[k]))==row[k] and row[k] not in seen)
+            seen.add(row[k])
+        cases[row['key']]=[row['run'],row['trace']]
+    return cases
+def suite(name,sha,jobs):
+    path='.github/workflows/%s.yml'%name
+    listed=get('actions/workflows/%s.yml/runs?branch=%s&head_sha=%s&per_page=100'%(name,urllib.parse.quote(CANDIDATE,safe=''),sha))
+    runs=listed['workflow_runs']
+    need(listed['total_count']==len(runs)<=100)
+    for r in runs:
+        need(r['head_sha']==sha and r['head_branch']==CANDIDATE and r['path']==path and r['event'] in ('push','workflow_dispatch'))
+        need(r['repository']['id']==REPO and r['head_repository']['id']==REPO)
+    if not runs or any(r['status']!='completed' for r in runs):return None
+    # One run is one attempt. Cancelled runs count, so a failure cannot be hidden. R04 allows one retry.
+    last=max(runs,key=lambda r:r['id'])
+    failures=sorted(r['id'] for r in runs if r['conclusion']!='success')
+    need(all(r['run_attempt']==1 for r in runs) and last['conclusion']=='success' and len(failures)<=1)
+    found=get('actions/runs/%d/attempts/1/jobs?per_page=100'%last['id'])
+    need(found['total_count']==len(found['jobs'])==len(jobs) and sorted(j['name'] for j in found['jobs'])==sorted(jobs))
+    need(all(j['conclusion']=='success' and j['head_sha']==sha and j['run_id']==last['id'] for j in found['jobs']))
+    result=dict(run=last['id'],event=last['event'],failures=failures,
+                jobs=sorted([j['name'],j['id'],j['started_at'],j['completed_at']] for j in found['jobs']))
+    if name in EVIDENCE:
+        listed=get('actions/runs/%d/artifacts?per_page=100'%last['id'])
+        need(listed['total_count']==len(listed['artifacts'])==1)
+        item=listed['artifacts'][0]
+        need(item['name']=='evidence-1' and item['expired'] is False and item['size_in_bytes']<=LIMIT)
+        origin=item['workflow_run']
+        need(origin['id']==last['id'] and origin['head_sha']==sha and origin['repository_id']==origin['head_repository_id']==REPO)
+        raw=download(item['id'])
+        digest=hashlib.sha256(raw).hexdigest()
+        need(item.get('digest') in (None,'sha256:'+digest))
+        files=entries(raw,EVIDENCE[name])
+        jar=re.fullmatch(rb'([0-9a-f]{64})  fabric/build/libs/cognitivecraft\.jar\n',files['jar.sha256'])
+        need(jar)
+        result.update(evidence=digest,jar=jar.group(1).decode())
+        if 'observations.json' in files:result['cases']=observations(parse(files['observations.json']))
+    return result
+def candidate(sha,approved):
+    need(get('git/ref/heads/'+CANDIDATE)['object']['sha']==sha)
+    need(get('compare/%s...%s?per_page=1'%(HANDOFF,sha))['status'] in ('ahead','identical'))
+    spec=json_file('ci/boundaries.json')
+    _,main=tree(approved)
+    _,frozen=tree(HANDOFF)
+    root,files=tree(sha)
+    need(set(files)==set(spec['setup']+spec['contracts']+spec['implementation']+['readme.md']))
+    need(all(main.get(p)==files[p] for p in spec['setup']+['readme.md']))
+    need(all(frozen.get(p)==files[p] for p in spec['contracts']))
+    need(all(mode in ('100644','100755') for mode,_ in files.values()))
+    suites=json_file('ci/suites.json')
+    results={}
+    for name,jobs in sorted(suites['suites'].items()):
+        results[name]=suite(name,sha,jobs)
+        if results[name] is None:return None
+    jars={results[name]['jar'] for name in EVIDENCE}
+    need(len(jars)==1 and results['e2e']['evidence']!=results['gameplay']['evidence'])
+    runs=[set(x[0] for x in results[name]['cases'].values()) for name in ('e2e','gameplay')]
+    need(results['e2e']['cases'].keys()==results['gameplay']['cases'].keys() and not runs[0]&runs[1])
+    return dict(version=VERSION,repository=REPO,ref=CANDIDATE,commit=sha,tree=root,handoff=HANDOFF,verifier=approved,
+                manifest=hashlib.sha256(canonical({p:b for p,(_,b) in files.items()})).hexdigest(),
+                blobs={p:files[p][1] for p in sorted(files) if p.split('/')[0] in ('.github','ci','e2e')},
+                jar=jars.pop(),cohort={k:suites[k] for k in ('caseHash','count','modes','repetition','seed','version')},
+                suites=results)
 def inspect(event):
     run=event['workflow_run']
-    need(event['repository']['id']==1500854954 and run['head_repository']['id']==1500854954)
+    need(event['repository']['id']==REPO and run['repository']['id']==REPO and run['head_repository']['id']==REPO)
     need(run['conclusion']=='success' and run['status']=='completed')
     need(run['event'] in ('push','workflow_dispatch'))
     sha=run['head_sha']
@@ -40,24 +156,67 @@ def inspect(event):
     for k in ('head_sha','event','workflow_id','run_attempt','path','conclusion','head_branch'):
         need(data[k]==run[k])
     name=Path(data['path']).stem
-    expected=json.loads(Path('ci/suites.json').read_text())['suites'][name]
+    expected=json_file('ci/suites.json')['suites'][name]
     need(data['path']=='.github/workflows/'+name+'.yml')
     jobs=get('actions/runs/%d/attempts/%d/jobs'%(data['id'],data['run_attempt']))
     need(jobs['total_count']==len(expected) and sorted(j['name'] for j in jobs['jobs'])==sorted(expected))
     need(all(j['conclusion']=='success' and j['head_sha']==sha for j in jobs['jobs']))
-    if data['head_branch']!='work/l1-03':
-        return 'bootstrap'
-    need(get('git/ref/heads/work/l1-03')['object']['sha']==sha)
-    def tree(ref):
-        t=get('git/trees/'+ref+'?recursive=1')
-        need(not t['truncated'])
-        return {p['path']:(p['mode'],p['sha']) for p in t['tree'] if p['type']!='tree'}
-    approved=tree('main')
-    candidate=tree(sha)
-    paths=json.loads(Path('ci/boundaries.json').read_text())
-    need(set(candidate)==set(paths['setup']+paths['contracts']+paths['implementation']+['readme.md']))
-    need(all(approved[k]==candidate[k] for k in paths['setup']+['readme.md']))
-    need(all(v[0] in ('100644','100755') for v in candidate.values()))
-    raise SystemExit('Unsigned. A protected verifier identity and independently verified evidence are required.')
+    if data['head_branch']!=CANDIDATE:
+        return 'bootstrap',None
+    approved=os.environ['GITHUB_SHA']
+    need(re.fullmatch('[a-f0-9]{40}',approved) and get('git/ref/heads/main')['object']['sha']==approved)
+    content=candidate(sha,approved)
+    return ('pending',None) if content is None else ('ready',content)
+
+def pinned():
+    value=json_file('ci/requirements.json').get('verdict')
+    if value is None:return None
+    der=base64.b64decode(value,validate=True)
+    need(len(der)==44 and der.startswith(ED25519))
+    return der
+def openssl(*args):
+    return subprocess.run(['openssl',*args],capture_output=True,timeout=30)
+def sign(content,key):
+    with tempfile.TemporaryDirectory() as folder:
+        secret,message=Path(folder,'key.pem'),Path(folder,'content')
+        with os.fdopen(os.open(secret,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:f.write(key)
+        message.write_bytes(canonical(content))
+        signed=openssl('pkeyutl','-sign','-inkey',str(secret),'-rawin','-in',str(message))
+        derived=openssl('pkey','-in',str(secret),'-pubout','-outform','DER')
+    need(signed.returncode==0 and len(signed.stdout)==64 and derived.returncode==0)
+    return signed.stdout,derived.stdout
+def check(content,signature,public):
+    with tempfile.TemporaryDirectory() as folder:
+        key,message,proof=Path(folder,'key.der'),Path(folder,'content'),Path(folder,'signature')
+        key.write_bytes(public);message.write_bytes(canonical(content));proof.write_bytes(signature)
+        verified=openssl('pkeyutl','-verify','-pubin','-keyform','DER','-inkey',str(key),'-rawin',
+                         '-in',str(message),'-sigfile',str(proof))
+    need(verified.returncode==0)
+def seal(content,key,public):
+    content=dict(content,key=hashlib.sha256(public).hexdigest())
+    signature,derived=sign(content,key)
+    need(derived==public)
+    check(content,signature,public)
+    return content,signature
+
 if __name__=='__main__':
-    print(inspect(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())))
+    need(os.environ['GITHUB_EVENT_NAME']=='workflow_run' and os.environ['GITHUB_REF']=='refs/heads/main')
+    need(os.environ['GITHUB_REPOSITORY_ID']==str(REPO) and os.environ['GITHUB_WORKFLOW_SHA']==os.environ['GITHUB_SHA'])
+    state,content=inspect(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text()))
+    public=pinned() if state=='ready' else None
+    if state=='ready' and public is None:
+        raise SystemExit('Unsigned. The evidence verified, but no verdict key is pinned.')
+    if sys.argv[1:]==['--sign']:
+        need(state=='ready')
+        key=os.environ.get('VERDICT_KEY','').encode()
+        if not key:raise SystemExit('Unsigned. The verdict environment holds no key.')
+        content,signature=seal(content,key,public)
+        folder=Path(os.environ['RUNNER_TEMP'],'verdict')
+        folder.mkdir()
+        (folder/'verdict.json').write_bytes(canonical(content))
+        (folder/'verdict.sig').write_text(base64.b64encode(signature).decode()+'\n')
+        print('signed',content['commit'],content['key'],hashlib.sha256(canonical(content)).hexdigest())
+    else:
+        need(not sys.argv[1:])
+        with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('state=%s\n'%state)
+        print(state)

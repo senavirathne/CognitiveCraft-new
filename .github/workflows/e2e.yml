@@ -21,8 +21,11 @@ jobs:
       - run: python3 e2e/runtime.py
       - run: ./gradlew --offline :fabric:jar
       - run: python3 e2e/run.py --seed 17
+      - run: sha256sum fabric/build/libs/cognitivecraft.jar > build/jar.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: observations-${{ github.run_attempt }}
-          path: build/observations.json
+          name: evidence-${{ github.run_attempt }}
+          path: |
+            build/observations.json
+            build/jar.sha256
           if-no-files-found: error
