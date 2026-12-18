@@ -99,7 +99,7 @@ class Hub:
                     '2'*40:{p:files[p] for p in spec['contracts']},'3'*40:dict(files)}
         self.ref,self.status='c'*40,'ahead'
         self.runs,self.jobs,self.artifacts,self.zips,self.deleted={},{},{},{},{}
-        self.loose,self.truncated,self.stuck,self.skew,self.echo=False,False,False,{},None
+        self.loose,self.truncated,self.stuck,self.skew,self.echo=set(),False,False,{},None
         suites=json.loads((pathlib.Path(verify.ROOT)/'ci/suites.json').read_text())['suites']
         for i,(name,jobs) in enumerate(sorted(suites.items())):
             run=100+i
@@ -145,7 +145,7 @@ class Hub:
             query={k:v[0] for k,v in urllib.parse.parse_qs(path.partition('?')[2]).items()}
             numbered=[dict(r,run_number=n+1) for n,r in enumerate(sorted(self.runs[parts[2][:-4]],key=lambda r:r['id']))]
             runs=[r for r in numbered if r['run_number'] not in self.deleted.get(parts[2][:-4],())
-                  and (self.loose or r['head_branch']==query.get('branch',r['head_branch'])
+                  and (parts[2][:-4] in self.loose or r['head_branch']==query.get('branch',r['head_branch'])
                        and r['head_sha']==query.get('head_sha',r['head_sha']))]
             size,page=int(query.get('per_page',30)),int(query.get('page',1))
             if page>60:raise AssertionError('unbounded paging')
@@ -175,6 +175,13 @@ class Verdict(unittest.TestCase):
         self.assertEqual(sorted(content['suites']),['e2e','fast','gameplay','native'])
         self.assertEqual(len(content['suites']['e2e']['cases']),108)
         self.assertEqual(content,hub.verify())
+    def test_paging(self):
+        def crowd(h):
+            h.runs['fast'].extend(dict(h.run(1000+i,'fast'),head_sha='b'*40,head_branch='main') for i in range(150))
+            return h
+        self.assertEqual(crowd(Hub()).verify()['suites']['fast']['run'],101)
+        hub=crowd(Hub());hub.deleted.update(fast={140})
+        self.assertRaises(ValueError,hub.verify)
     def test_pending(self):
         for change in [lambda h:h.runs['e2e'].clear(),
                        lambda h:h.mine('e2e')[0].update(status='in_progress'),
@@ -211,9 +218,9 @@ class Verdict(unittest.TestCase):
             other_tree=lambda h:setattr(h,'echo','4'*40),
             fork=lambda h:h.mine('e2e')[0]['head_repository'].update(id=2),
             other_repository=lambda h:h.mine('e2e')[0]['repository'].update(id=2),
-            unfiltered=lambda h:setattr(h,'loose',True),
-            unfiltered_sha=lambda h:(setattr(h,'loose',True),h.runs['e2e'][0].update(head_branch=verify.CANDIDATE)),
-            unfiltered_branch=lambda h:(setattr(h,'loose',True),h.runs['e2e'][0].update(head_sha=h.sha)),
+            unfiltered=lambda h:h.loose.add('e2e'),
+            unfiltered_sha=lambda h:(h.loose.add('e2e'),h.runs['e2e'][0].update(head_branch=verify.CANDIDATE)),
+            unfiltered_branch=lambda h:(h.loose.add('e2e'),h.runs['e2e'][0].update(head_sha=h.sha)),
             unbounded_paging=lambda h:setattr(h,'stuck',True),
             runs_count=lambda h:h.skew.update(runs=1),
             jobs_count=lambda h:h.skew.update(jobs=1),
@@ -370,6 +377,11 @@ class Verdict(unittest.TestCase):
         with patch.object(verify,'LIMIT',16):
             self.assertRaises(ValueError,verify.entries,buf.getvalue(),['jar.sha256'])
         buf=io.BytesIO()
+        # The archive fits, but its entry inflates past the limit.
+        with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:z.writestr('jar.sha256','x'*4096)
+        with patch.object(verify,'LIMIT',1024):
+            self.assertRaises(ValueError,verify.entries,buf.getvalue(),['jar.sha256'])
+        buf=io.BytesIO()
         with zipfile.ZipFile(buf,'w') as z:z.writestr('jar.sha256','x')
         # Each entry fits, but the archive does not.
         with patch.object(verify,'LIMIT',len(buf.getvalue())-1):
@@ -384,17 +396,21 @@ class Fetch(unittest.TestCase):
         from unittest.mock import patch
         sent,opened=[],[]
         class Opener:
+            def __init__(self,handlers):self.direct=verify.Direct in handlers
             def open(self,request,timeout):
                 sent.append(request)
                 code,location,body=answer(request.full_url)
-                if code==302:
+                if 300<=code<400 and self.direct:
                     headers=http.client.HTTPMessage();headers['Location']=location
-                    raise urllib.error.HTTPError(request.full_url,302,'Found',headers,None)
+                    raise urllib.error.HTTPError(request.full_url,code,'Redirect',headers,None)
+                if 300<=code<400:
+                    # urllib's default handler follows with every header, the token included.
+                    return self.open(urllib.request.Request(location,headers=dict(request.header_items())),timeout)
                 return io.BytesIO(body)
         def urlopen(target,timeout):
             opened.append(target)
             return io.BytesIO(answer(target if isinstance(target,str) else target.full_url)[2])
-        patches=[patch.object(verify.urllib.request,'build_opener',lambda *handlers:Opener()),
+        patches=[patch.object(verify.urllib.request,'build_opener',lambda *handlers:Opener(handlers)),
                  patch.object(verify.urllib.request,'urlopen',urlopen),patch.dict('os.environ',GH_TOKEN='secret')]
         for p in patches:p.start();self.addCleanup(p.stop)
         return sent,opened
@@ -402,6 +418,7 @@ class Fetch(unittest.TestCase):
         sent,opened=self.network(lambda url:(302,'https://elsewhere.example/x',b'{}'))
         self.assertRaises(Exception,verify.get,'actions/runs/1')
         self.assertEqual(opened,[])
+        self.assertEqual([r.full_url for r in sent],[verify.API+'actions/runs/1'])
         self.assertEqual(sent[0].get_header('Authorization'),'Bearer secret')
     def test_get_limits_size(self):
         from unittest.mock import patch
@@ -413,10 +430,12 @@ class Fetch(unittest.TestCase):
         self.assertEqual(verify.download(7),b'zip')
         self.assertEqual(sent[0].full_url,verify.API+'actions/artifacts/7/zip')
         self.assertEqual(opened,['https://objects.example/zip'])
+        self.assertEqual(len(sent),1)
     def test_download_rejections(self):
         from unittest.mock import patch
         for label,answer in [('plain http',lambda url:(302,'http://objects.example/zip',b'zip')),
-                             ('no redirect',lambda url:(200,None,b'zip'))]:
+                             ('no redirect',lambda url:(200,None,b'zip')),
+                             ('other redirect',lambda url:(301,'https://objects.example/zip',b'zip'))]:
             with self.subTest(label):
                 self.network(answer)
                 self.assertRaises(ValueError,verify.download,7)
