@@ -450,6 +450,7 @@ class Jobs(unittest.TestCase):
             p.start();self.addCleanup(p.stop)
         self.env=dict(GITHUB_EVENT_NAME='workflow_run',GITHUB_REF='refs/heads/main',GITHUB_REPOSITORY_ID=str(verify.REPO),
                       GITHUB_SHA=hub.main,GITHUB_WORKFLOW_SHA=hub.main,GITHUB_EVENT_PATH=str(self.folder/'event.json'),
+                      GITHUB_RUN_ID='900',GITHUB_RUN_ATTEMPT='1',
                       GITHUB_OUTPUT=str(self.folder/'output'),RUNNER_TEMP=str(self.folder))
     def outputs(self):
         lines=(self.folder/'output').read_text().splitlines()
@@ -469,6 +470,7 @@ class Jobs(unittest.TestCase):
         self.assertEqual(self.outputs()['state'],'ready')
         self.assertEqual((content['commit'],content['tree']),(self.hub.sha,self.hub.commits[self.hub.sha]))
         self.assertEqual(content['limits'],verify.LIMITS)
+        self.assertEqual(content['verdict_run'],{'id':900,'attempt':1})
     def test_pending(self):
         self.hub.runs['gameplay'].clear()
         verify.main([],self.env)
@@ -481,8 +483,10 @@ class Jobs(unittest.TestCase):
         import base64
         env=dict(self.env,CONTENT=self.content(),VERDICT_KEY=self.key.decode())
         from unittest.mock import patch
-        # The signing job parses no candidate evidence: only the main ref is read.
-        self.get=lambda path:{'object':{'sha':self.main_sha}} if path=='git/ref/heads/main' else self.fail(path)
+        # The signing job parses no candidate evidence: it reads only refs and the commit.
+        allowed=('git/ref/heads/main','git/ref/heads/'+verify.CANDIDATE,'git/commits/'+self.hub.sha)
+        get=self.get
+        self.get=lambda path:get(path) if path in allowed else self.fail(path)
         with patch.object(verify,'download',lambda artifact:self.fail(artifact)):
             verify.main(['--sign'],env)
         signed=(self.folder/'verdict/verdict.json').read_bytes()
@@ -498,12 +502,19 @@ class Jobs(unittest.TestCase):
         for label,content in [('commit',encoded(commit='d'*40)),('version',encoded(version='cc-verdict-0')),
                               ('repository',encoded(repository=2)),('verifier',encoded(verifier='b'*40)),
                               ('ref',encoded(ref='main')),('handoff',encoded(handoff='d'*40)),('limits',encoded(limits=[])),
+                              ('tree',encoded(tree='5'*40)),('extra field',encoded(note='x')),
+                              ('other verify run',encoded(verdict_run={'id':901,'attempt':1})),
                               ('not base64',good['commit']+'!')]:
             with self.subTest(label):
                 self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=content))
+        # A re-run of only the signing job reuses the earlier attempt's content.
+        self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=encoded(),GITHUB_RUN_ATTEMPT='2'))
         self.main_sha='b'*40
         self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=encoded()))
         self.main_sha=self.hub.main
+        self.hub.ref='d'*40
+        self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=encoded()))
+        self.hub.ref=self.hub.sha
         self.assertRaises(SystemExit,verify.main,['--sign'],dict(env,CONTENT=encoded(),VERDICT_KEY=''))
         self.pin=None
         self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=encoded()))

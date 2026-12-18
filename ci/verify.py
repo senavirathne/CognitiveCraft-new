@@ -14,8 +14,11 @@ LIMIT=4_000_000
 # What a verdict does not prove. It is part of the signed content.
 LIMITS=['fast and native run candidate code in the job that reports their result',
         'a deleted newest run cannot be seen',
-        'the verdict covers the runs listed when it was signed',
+        'the verdict covers the runs listed when the verify job ran',
+        'retries are counted per commit, not per tree',
         'the signing job trusts the verify job and parses no evidence']
+CONTENT_FIELDS={'version','repository','ref','commit','tree','handoff','verifier','manifest','blobs','jar','cohort',
+                'suites','limits','verdict_run'}
 
 def need(ok):
     if not ok:raise ValueError('invalid evidence')
@@ -219,9 +222,13 @@ def guard(env):
     need(env['GITHUB_EVENT_NAME']=='workflow_run' and env['GITHUB_REF']=='refs/heads/main')
     need(env['GITHUB_REPOSITORY_ID']==str(REPO) and env['GITHUB_WORKFLOW_SHA']==env['GITHUB_SHA'])
     return json.loads(Path(env['GITHUB_EVENT_PATH']).read_text())
+def verdict_run(env):
+    # A re-run of only the signing job is a new attempt that reuses the verify job's old output.
+    return {'id':int(env['GITHUB_RUN_ID']),'attempt':int(env['GITHUB_RUN_ATTEMPT'])}
 def evaluate(event,env):
     # Holds no key. Hands the canonical content to the signing job.
     state,content=inspect(event,env['GITHUB_SHA'])
+    if content is not None:content=dict(content,verdict_run=verdict_run(env))
     if state=='ready' and pinned() is None:
         raise SystemExit('Unsigned. The evidence verified, but no verdict key is pinned.')
     with open(env['GITHUB_OUTPUT'],'a') as f:
@@ -229,12 +236,15 @@ def evaluate(event,env):
         if content is not None:f.write('content=%s\n'%base64.b64encode(canonical(content)).decode())
     print(state)
 def endorse(event,env):
-    # Holds the key, so it parses no evidence: only the verify job's content and the main ref.
+    # Holds the key, so it parses no evidence: only the verify job's content, refs and the commit.
     content=parse(base64.b64decode(env['CONTENT'],validate=True))
+    need(set(content)==CONTENT_FIELDS and content['verdict_run']==verdict_run(env))
     need(content['version']==VERSION and content['repository']==REPO and content['ref']==CANDIDATE)
     need(content['handoff']==HANDOFF and content['limits']==LIMITS)
     need(content['commit']==event['workflow_run']['head_sha'] and content['verifier']==env['GITHUB_SHA'])
     need(get('git/ref/heads/main')['object']['sha']==env['GITHUB_SHA'])
+    need(get('git/ref/heads/'+CANDIDATE)['object']['sha']==content['commit'])
+    need(get('git/commits/'+content['commit'])['tree']['sha']==content['tree'])
     public=pinned()
     need(public is not None)
     key=env.get('VERDICT_KEY','').encode()
