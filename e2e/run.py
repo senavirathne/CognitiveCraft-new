@@ -50,6 +50,11 @@ def hosted(base,plan,mode):
     def lines(who):
         return read(private/who/'output').splitlines()
     def send(who,command,expected):
+        # Vanilla adds 20 per chat command, removes one per tick and disconnects unprivileged players at 200.
+        level,at=pressure.get(who,(0.0,time.monotonic()))
+        level=max(0.0,level-(time.monotonic()-at)*20)
+        if level>120:time.sleep((level-120)/20)
+        pressure[who]=(min(level,120.0)+20,time.monotonic())
         start=len(lines(who))
         folder=private/who
         temp=folder/'pending'
@@ -62,6 +67,7 @@ def hosted(base,plan,mode):
         docker('up','-d','first','second')
         for who in ('first','second'):wait(lambda:'CONNECTED' in lines(who),240)
     rows=[]
+    pressure={}
     try:
         start()
         for r in plan:
@@ -92,7 +98,7 @@ def hosted(base,plan,mode):
         return rows
     except Exception:
         markers=['INITIALIZED','CONNECTED','accepted run','done (simulated)','not available yet','run unavailable',
-                 'joined the game','not white-listed','not whitelisted','not on the whitelist','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
+                 'joined the game','Kicked for spamming','not white-listed','not whitelisted','not on the whitelist','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
                  'UnsatisfiedLinkError','OutOfMemoryError','ClassNotFoundException','ExceptionInInitializerError',
                  'NoClassDefFoundError','Failed to initialize','Could not initialize','Failed to connect','Connection refused',
                  'Authentication failed','UnknownHostException','connect timed out','display','Invalid session','failed to load',
