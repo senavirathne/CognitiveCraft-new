@@ -88,8 +88,10 @@ def hosted(base,plan,mode):
         reply=wait(lambda:next((x for x in lines('first') if ask in x and result in x),None),15)
         if owners(reply)!=['Understanding']:raise ValueError('chat route')
         if mode=='simulation':
+            # A strategy run lasts about 28 ticks, so the cancel must follow without a pacing pause.
+            pause('first',0)
             rid=send('first','/cc request strategy example:probe','accepted run ').split('accepted run ')[1].split()[0]
-            send('first','/cc cancel '+rid,'cancelled')
+            send('first','/cc cancel '+rid,'cancelled run '+rid)
         docker('down','-t','40')
         for who in ('first','second'):
             (private/who/'input').unlink(missing_ok=True)
