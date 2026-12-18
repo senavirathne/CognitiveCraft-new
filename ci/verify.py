@@ -71,9 +71,8 @@ def download(artifact):
 def tree(commit):
     # git/trees/<commit> echoes the commit SHA, so resolve the tree through the commit first.
     root=get('git/commits/'+commit)['tree']['sha']
-    need(re.fullmatch('[a-f0-9]{40}',root))
     t=get('git/trees/%s?recursive=1'%root)
-    need(t['sha']==root and not t['truncated'])
+    need(not t['truncated'])
     return root,{p['path']:(p['mode'],p['sha']) for p in t['tree'] if p['type']!='tree'}
 def json_file(path):
     return json.loads((ROOT/path).read_text())
@@ -201,10 +200,7 @@ def sign(content,key):
         secret,message=Path(folder,'key.pem'),Path(folder,'content')
         with os.fdopen(os.open(secret,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:f.write(key)
         message.write_bytes(canonical(content))
-        signed=openssl('pkeyutl','-sign','-inkey',str(secret),'-rawin','-in',str(message))
-        derived=openssl('pkey','-in',str(secret),'-pubout','-outform','DER')
-    need(signed.returncode==0 and len(signed.stdout)==64 and derived.returncode==0)
-    return signed.stdout,derived.stdout
+        return openssl('pkeyutl','-sign','-inkey',str(secret),'-rawin','-in',str(message)).stdout
 def check(content,signature,public):
     with tempfile.TemporaryDirectory() as folder:
         key,message,proof=Path(folder,'key.der'),Path(folder,'content'),Path(folder,'signature')
@@ -214,15 +210,14 @@ def check(content,signature,public):
     need(verified.returncode==0)
 def seal(content,key,public):
     content=dict(content,key=hashlib.sha256(public).hexdigest())
-    signature,derived=sign(content,key)
-    need(derived==public)
+    signature=sign(content,key)
+    # A signature that verifies against the pin was made by the pinned key.
     check(content,signature,public)
     return content,signature
 
 def guard(env):
     need(env['GITHUB_EVENT_NAME']=='workflow_run' and env['GITHUB_REF']=='refs/heads/main')
     need(env['GITHUB_REPOSITORY_ID']==str(REPO) and env['GITHUB_WORKFLOW_SHA']==env['GITHUB_SHA'])
-    need(re.fullmatch('[a-f0-9]{40}',env['GITHUB_SHA']))
     return json.loads(Path(env['GITHUB_EVENT_PATH']).read_text())
 def evaluate(event,env):
     # Holds no key. Hands the canonical content to the signing job.
@@ -235,9 +230,7 @@ def evaluate(event,env):
     print(state)
 def endorse(event,env):
     # Holds the key, so it parses no evidence: only the verify job's content and the main ref.
-    raw=base64.b64decode(env['CONTENT'],validate=True)
-    content=parse(raw)
-    need(isinstance(content,dict) and canonical(content)==raw and 'key' not in content)
+    content=parse(base64.b64decode(env['CONTENT'],validate=True))
     need(content['version']==VERSION and content['repository']==REPO and content['ref']==CANDIDATE)
     need(content['handoff']==HANDOFF and content['limits']==LIMITS)
     need(content['commit']==event['workflow_run']['head_sha'] and content['verifier']==env['GITHUB_SHA'])

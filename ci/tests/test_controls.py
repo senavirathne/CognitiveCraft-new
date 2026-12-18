@@ -99,7 +99,7 @@ class Hub:
                     '2'*40:{p:files[p] for p in spec['contracts']},'3'*40:dict(files)}
         self.ref,self.status='c'*40,'ahead'
         self.runs,self.jobs,self.artifacts,self.zips,self.deleted={},{},{},{},{}
-        self.loose=False
+        self.loose,self.truncated,self.stuck,self.skew=False,False,False,{}
         suites=json.loads((pathlib.Path(verify.ROOT)/'ci/suites.json').read_text())['suites']
         for i,(name,jobs) in enumerate(sorted(suites.items())):
             run=100+i
@@ -138,7 +138,7 @@ class Hub:
         if path.startswith('git/trees/'):
             sha=path.split('/')[2].split('?')[0]
             entries=self.trees[self.commits.get(sha,sha)]
-            return {'sha':sha,'truncated':False,
+            return {'sha':sha,'truncated':self.truncated,
                     'tree':[dict(path=p,mode=m,sha=s,type='blob') for p,(m,s) in entries.items()]}
         parts=path.split('?')[0].split('/')
         if parts[:2]==['actions','workflows']:
@@ -148,11 +148,16 @@ class Hub:
                   and (self.loose or r['head_branch']==query.get('branch',r['head_branch'])
                        and r['head_sha']==query.get('head_sha',r['head_sha']))]
             size,page=int(query.get('per_page',30)),int(query.get('page',1))
-            return {'total_count':len(runs),'workflow_runs':runs[(page-1)*size:page*size]}
-        if parts[-1]=='jobs':return {'total_count':len(self.jobs[int(parts[2])]),'jobs':self.jobs[int(parts[2])]}
+            if page>60:raise AssertionError('unbounded paging')
+            if self.stuck:return {'total_count':10**6,'workflow_runs':runs}
+            count=len(runs)+(self.skew.get('runs',0) if 'branch' in query else 0)
+            return {'total_count':count,'workflow_runs':runs[(page-1)*size:page*size]}
+        if parts[-1]=='jobs':
+            items=self.jobs[int(parts[2])]
+            return {'total_count':len(items)+self.skew.get('jobs',0),'jobs':items}
         if parts[-1]=='artifacts':
             items=self.artifacts.get(int(parts[2]),[])
-            return {'total_count':len(items),'artifacts':items}
+            return {'total_count':len(items)+self.skew.get('artifacts',0),'artifacts':items}
         raise AssertionError(path)
     def download(self,artifact):
         return self.zips[artifact]
@@ -189,6 +194,8 @@ class Verdict(unittest.TestCase):
                                          'observations.json':json.dumps(data).encode()})
         def replay(h):
             h.zips[5000+h.mine('gameplay')[0]['id']]=h.zips[5000+h.mine('e2e')[0]['id']]
+        def duplicate(d):
+            d[-1]=dict(d[0],run=d[-1]['run'],trace=d[-1]['trace'])
         def share(h):
             first={r['key']:r['run'] for r in h.rows('e2e')}
             rows(h,'gameplay',lambda d:[r.update(run=first[r['key']]) for r in d])
@@ -200,8 +207,16 @@ class Verdict(unittest.TestCase):
             setup_drift=lambda h:tree(h,'e2e/run.py',('100644','e'*40)),
             contract_drift=lambda h:tree(h,spec['contracts'][0],('100644','e'*40)),
             symlink=lambda h:tree(h,spec['implementation'][0],('120000',h.trees[h.commits[h.sha]][spec['implementation'][0]][1])),
+            truncated_tree=lambda h:setattr(h,'truncated',True),
             fork=lambda h:h.mine('e2e')[0]['head_repository'].update(id=2),
+            other_repository=lambda h:h.mine('e2e')[0]['repository'].update(id=2),
             unfiltered=lambda h:setattr(h,'loose',True),
+            unfiltered_sha=lambda h:(setattr(h,'loose',True),h.runs['e2e'][0].update(head_branch=verify.CANDIDATE)),
+            unfiltered_branch=lambda h:(setattr(h,'loose',True),h.runs['e2e'][0].update(head_sha=h.sha)),
+            unbounded_paging=lambda h:setattr(h,'stuck',True),
+            runs_count=lambda h:h.skew.update(runs=1),
+            jobs_count=lambda h:h.skew.update(jobs=1),
+            artifacts_count=lambda h:h.skew.update(artifacts=1),
             deleted_run=lambda h:h.deleted.update(e2e={1}),
             deleted_failure=lambda h:(h.runs['native'].append(h.run(90,'native','failure')),h.deleted.update(native={2})),
             other_workflow=lambda h:h.mine('fast')[0].update(path='.github/workflows/other.yml'),
@@ -215,13 +230,18 @@ class Verdict(unittest.TestCase):
             later_failure=lambda h:h.runs['fast'].append(h.run(999,'fast','failure')),
             failed_job=lambda h:h.jobs[h.mine('fast')[0]['id']][0].update(conclusion='skipped'),
             job_sha=lambda h:h.jobs[h.mine('fast')[0]['id']][1].update(head_sha='d'*40),
+            job_run=lambda h:h.jobs[h.mine('fast')[0]['id']][0].update(run_id=1),
             missing_job=lambda h:h.jobs[h.mine('fast')[0]['id']].pop(),
             renamed_job=lambda h:h.jobs[h.mine('native')[0]['id']][0].update(name='other'),
             no_artifact=lambda h:h.artifacts.pop(h.mine('native')[0]['id']),
             two_artifacts=lambda h:h.artifacts[h.mine('e2e')[0]['id']].append(dict(h.artifacts[h.mine('e2e')[0]['id']][0])),
             artifact_name=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0].update(name='evidence-2'),
             artifact_expired=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0].update(expired=True),
+            artifact_size=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0].update(size_in_bytes=verify.LIMIT+1),
             artifact_origin=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0]['workflow_run'].update(id=1),
+            artifact_origin_sha=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0]['workflow_run'].update(head_sha='d'*40),
+            artifact_origin_repository=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0]['workflow_run'].update(repository_id=2),
+            artifact_origin_fork=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0]['workflow_run'].update(head_repository_id=2),
             artifact_digest=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0].update(digest='sha256:'+'0'*64),
             extra_entry=lambda h:h.pack(h.mine('native')[0]['id'],{'jar.sha256':b'x','other':b'y'}),
             jar_format=lambda h:h.pack(h.mine('native')[0]['id'],{'jar.sha256':(Hub.JAR+' cognitivecraft.jar\n').encode()}),
@@ -229,7 +249,12 @@ class Verdict(unittest.TestCase):
             replayed_evidence=replay,
             shared_runs=share,
             missing_member=lambda h:rows(h,'e2e',lambda d:d.pop()),
-            duplicate_member=lambda h:rows(h,'e2e',lambda d:d.__setitem__(-1,dict(d[0],run=d[-1]['run'],trace=d[-1]['trace']))),
+            missing_member_both=lambda h:[rows(h,name,lambda d:d.pop()) for name in ('e2e','gameplay')],
+            duplicate_member=lambda h:rows(h,'e2e',duplicate),
+            duplicate_member_both=lambda h:[rows(h,name,duplicate) for name in ('e2e','gameplay')],
+            unknown_member=lambda h:rows(h,'e2e',lambda d:d[0].update(key='unknown')),
+            list_member=lambda h:rows(h,'e2e',lambda d:d.__setitem__(0,sorted(verify.FIELDS))),
+            numeric_run=lambda h:rows(h,'e2e',lambda d:d[0].update(run=1)),
             undeclared_field=lambda h:rows(h,'e2e',lambda d:d[0].update(note='x')),
             wrong_owners=lambda h:rows(h,'e2e',lambda d:d[0].update(owners=d[0]['owners'][:-1] or ['Research'])),
             wrong_mode=lambda h:rows(h,'gameplay',lambda d:d[0].update(mode='simulation' if d[0]['mode']=='production' else 'production')),
@@ -242,6 +267,14 @@ class Verdict(unittest.TestCase):
             with self.subTest(label):
                 hub=Hub();change(hub)
                 self.assertRaises(ValueError,hub.verify)
+    def test_seed(self):
+        from unittest.mock import patch
+        real=verify.json_file
+        def json_file(path):
+            data=real(path)
+            return dict(data,seed=[18]) if path=='ci/suites.json' else data
+        with patch.object(verify,'json_file',json_file):
+            self.assertRaises(ValueError,Hub().verify)
     def test_signature(self):
         import base64,subprocess,tempfile
         from unittest.mock import patch
@@ -276,22 +309,49 @@ class Verdict(unittest.TestCase):
                  conclusion='success',status='completed',head_branch='setup/x',repository={'id':verify.REPO},
                  head_repository={'id':verify.REPO})
         event={'repository':{'id':verify.REPO},'workflow_run':run}
+        api,listing={},{}
         def get(path):
-            if path=='actions/runs/100':return dict(run)
+            if path=='actions/runs/100':return dict(run,**api)
             if path=='git/ref/heads/main':return {'object':{'sha':hub.main}}
-            if path=='actions/runs/100/attempts/1/jobs':return {'total_count':1,'jobs':[dict(name='matrix',conclusion='success',head_sha=hub.sha)]}
+            if path=='actions/runs/100/attempts/1/jobs':
+                jobs=[dict(name='matrix',conclusion='success',head_sha=run['head_sha'])]
+                return dict({'total_count':len(jobs),'jobs':jobs},**listing)
             return hub.get(path)
         with patch.object(verify,'get',get),patch.object(verify,'download',hub.download):
             self.assertEqual(verify.inspect(event,hub.main),('bootstrap',None))
             run['head_branch']=verify.CANDIDATE
             state,content=verify.inspect(event,hub.main)
             self.assertEqual((state,content['commit']),('ready',hub.sha))
-            for change in [{'conclusion':'failure'},{'event':'pull_request'},{'head_repository':{'id':2}},
-                           {'repository':{'id':2}},{'head_sha':'x'*40}]:
+            for change in [{'conclusion':'failure'},{'status':'in_progress'},{'event':'pull_request'},{'head_repository':{'id':2}},
+                           {'repository':{'id':2}},{'head_sha':'x'*40},{'path':'.github/workflows/e2e.yaml'}]:
                 with self.subTest(change):
                     original=dict(run);run.update(change)
                     self.assertRaises(ValueError,verify.inspect,event,hub.main)
                     run.clear();run.update(original)
+            with self.subTest('event repository'):
+                event['repository']={'id':2}
+                self.assertRaises(ValueError,verify.inspect,event,hub.main)
+                event['repository']={'id':verify.REPO}
+            for change in [{'head_sha':'d'*40},{'event':'workflow_dispatch'},{'workflow_id':8},{'run_attempt':2},
+                           {'path':'.github/workflows/fast.yml'},{'conclusion':'failure'},{'head_branch':'setup/x'}]:
+                with self.subTest(api=change):
+                    api.update(change)
+                    self.assertRaises(ValueError,verify.inspect,event,hub.main)
+                    api.clear()
+            run['head_branch']='setup/x'
+            jobs=lambda **job:[dict(dict(name='matrix',conclusion='success',head_sha=hub.sha),**job)]
+            for change in [{'total_count':2},{'jobs':jobs(name='other')},{'jobs':jobs()*2},
+                           {'jobs':jobs(conclusion='skipped')},{'jobs':jobs(head_sha='d'*40)}]:
+                with self.subTest(jobs=change):
+                    listing.update(change)
+                    self.assertRaises(ValueError,verify.inspect,event,hub.main)
+                    listing.clear()
+            with self.subTest('sha format'):
+                original=dict(run);run.update(head_sha='C'*40)
+                self.assertRaises(ValueError,verify.inspect,event,hub.main)
+                run.clear();run.update(original)
+            self.assertEqual(verify.inspect(event,hub.main),('bootstrap',None))
+            run['head_branch']=verify.CANDIDATE
             hub.runs['e2e'].clear()
             self.assertEqual(verify.inspect(event,hub.main),('pending',None))
             self.assertRaises(ValueError,verify.inspect,event,'b'*40)
@@ -307,6 +367,11 @@ class Verdict(unittest.TestCase):
         with zipfile.ZipFile(buf,'w') as z:z.writestr('jar.sha256','x'*64)
         verify.entries(buf.getvalue(),['jar.sha256'])
         with patch.object(verify,'LIMIT',16):
+            self.assertRaises(ValueError,verify.entries,buf.getvalue(),['jar.sha256'])
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,'w') as z:z.writestr('jar.sha256','x')
+        # Each entry fits, but the archive does not.
+        with patch.object(verify,'LIMIT',len(buf.getvalue())-1):
             self.assertRaises(ValueError,verify.entries,buf.getvalue(),['jar.sha256'])
         self.assertRaises(ValueError,verify.parse,b'{"a":NaN}')
         self.assertRaises(ValueError,verify.parse,b'\xff')
@@ -339,7 +404,8 @@ class Fetch(unittest.TestCase):
         self.assertEqual(sent[0].get_header('Authorization'),'Bearer secret')
     def test_get_limits_size(self):
         from unittest.mock import patch
-        self.network(lambda url:(200,None,b'{"a":"'+b'x'*64+b'"}'))
+        # A truncated read of this body is still valid JSON, so only the size guard refuses it.
+        self.network(lambda url:(200,None,b'1'*64))
         with patch.object(verify,'LIMIT',16):self.assertRaises(ValueError,verify.get,'actions/runs/1')
     def test_download_drops_token(self):
         sent,opened=self.network(lambda url:(302,'https://objects.example/zip',b'zip') if 'api.github.com' in url else (200,None,b'zip'))
@@ -430,6 +496,7 @@ class Jobs(unittest.TestCase):
         env=dict(self.env,VERDICT_KEY=self.key.decode())
         for label,content in [('commit',encoded(commit='d'*40)),('version',encoded(version='cc-verdict-0')),
                               ('repository',encoded(repository=2)),('verifier',encoded(verifier='b'*40)),
+                              ('ref',encoded(ref='main')),('handoff',encoded(handoff='d'*40)),('limits',encoded(limits=[])),
                               ('not base64',good['commit']+'!')]:
             with self.subTest(label):
                 self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=content))
