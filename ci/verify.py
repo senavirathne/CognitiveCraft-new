@@ -11,6 +11,11 @@ ED25519=bytes.fromhex('302a300506032b6570032100')
 EVIDENCE={'native':['jar.sha256'],'e2e':['jar.sha256','observations.json'],'gameplay':['jar.sha256','observations.json']}
 FIELDS={'key','run','trace','owners','mode','result','source'}
 LIMIT=4_000_000
+# What a verdict does not prove. It is part of the signed content.
+LIMITS=['fast and native run candidate code in the job that reports their result',
+        'a deleted newest run cannot be seen',
+        'the verdict covers the runs listed when it was signed',
+        'the signing job trusts the verify job and parses no evidence']
 
 def need(ok):
     if not ok:raise ValueError('invalid evidence')
@@ -160,8 +165,8 @@ def candidate(sha,approved):
                 manifest=hashlib.sha256(canonical({p:b for p,(_,b) in files.items()})).hexdigest(),
                 blobs={p:files[p][1] for p in sorted(files) if p.split('/')[0] in ('.github','ci','e2e')},
                 jar=jars.pop(),cohort={k:suites[k] for k in ('caseHash','count','modes','repetition','seed','version')},
-                suites=results)
-def inspect(event):
+                suites=results,limits=LIMITS)
+def inspect(event,approved):
     run=event['workflow_run']
     need(event['repository']['id']==REPO and run['repository']['id']==REPO and run['head_repository']['id']==REPO)
     need(run['conclusion']=='success' and run['status']=='completed')
@@ -179,8 +184,7 @@ def inspect(event):
     need(all(j['conclusion']=='success' and j['head_sha']==sha for j in jobs['jobs']))
     if data['head_branch']!=CANDIDATE:
         return 'bootstrap',None
-    approved=os.environ['GITHUB_SHA']
-    need(re.fullmatch('[a-f0-9]{40}',approved) and get('git/ref/heads/main')['object']['sha']==approved)
+    need(get('git/ref/heads/main')['object']['sha']==approved)
     content=candidate(sha,approved)
     return ('pending',None) if content is None else ('ready',content)
 
@@ -215,24 +219,44 @@ def seal(content,key,public):
     check(content,signature,public)
     return content,signature
 
-if __name__=='__main__':
-    need(os.environ['GITHUB_EVENT_NAME']=='workflow_run' and os.environ['GITHUB_REF']=='refs/heads/main')
-    need(os.environ['GITHUB_REPOSITORY_ID']==str(REPO) and os.environ['GITHUB_WORKFLOW_SHA']==os.environ['GITHUB_SHA'])
-    state,content=inspect(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text()))
-    public=pinned() if state=='ready' else None
-    if state=='ready' and public is None:
+def guard(env):
+    need(env['GITHUB_EVENT_NAME']=='workflow_run' and env['GITHUB_REF']=='refs/heads/main')
+    need(env['GITHUB_REPOSITORY_ID']==str(REPO) and env['GITHUB_WORKFLOW_SHA']==env['GITHUB_SHA'])
+    need(re.fullmatch('[a-f0-9]{40}',env['GITHUB_SHA']))
+    return json.loads(Path(env['GITHUB_EVENT_PATH']).read_text())
+def evaluate(event,env):
+    # Holds no key. Hands the canonical content to the signing job.
+    state,content=inspect(event,env['GITHUB_SHA'])
+    if state=='ready' and pinned() is None:
         raise SystemExit('Unsigned. The evidence verified, but no verdict key is pinned.')
-    if sys.argv[1:]==['--sign']:
-        need(state=='ready')
-        key=os.environ.get('VERDICT_KEY','').encode()
-        if not key:raise SystemExit('Unsigned. The verdict environment holds no key.')
-        content,signature=seal(content,key,public)
-        folder=Path(os.environ['RUNNER_TEMP'],'verdict')
-        folder.mkdir()
-        (folder/'verdict.json').write_bytes(canonical(content))
-        (folder/'verdict.sig').write_text(base64.b64encode(signature).decode()+'\n')
-        print('signed',content['commit'],content['key'],hashlib.sha256(canonical(content)).hexdigest())
+    with open(env['GITHUB_OUTPUT'],'a') as f:
+        f.write('state=%s\n'%state)
+        if content is not None:f.write('content=%s\n'%base64.b64encode(canonical(content)).decode())
+    print(state)
+def endorse(event,env):
+    # Holds the key, so it parses no evidence: only the verify job's content and the main ref.
+    raw=base64.b64decode(env['CONTENT'],validate=True)
+    content=parse(raw)
+    need(isinstance(content,dict) and canonical(content)==raw and 'key' not in content)
+    need(content['version']==VERSION and content['repository']==REPO and content['ref']==CANDIDATE)
+    need(content['handoff']==HANDOFF and content['limits']==LIMITS)
+    need(content['commit']==event['workflow_run']['head_sha'] and content['verifier']==env['GITHUB_SHA'])
+    need(get('git/ref/heads/main')['object']['sha']==env['GITHUB_SHA'])
+    public=pinned()
+    need(public is not None)
+    key=env.get('VERDICT_KEY','').encode()
+    if not key:raise SystemExit('Unsigned. The verdict environment holds no key.')
+    content,signature=seal(content,key,public)
+    folder=Path(env['RUNNER_TEMP'],'verdict')
+    folder.mkdir()
+    (folder/'verdict.json').write_bytes(canonical(content))
+    (folder/'verdict.sig').write_text(base64.b64encode(signature).decode()+'\n')
+    print('signed',content['commit'],content['key'],hashlib.sha256(canonical(content)).hexdigest())
+def main(args,env):
+    event=guard(env)
+    if args==['--sign']:endorse(event,env)
     else:
-        need(not sys.argv[1:])
-        with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('state=%s\n'%state)
-        print(state)
+        need(not args)
+        evaluate(event,env)
+
+if __name__=='__main__':main(sys.argv[1:],dict(os.environ))

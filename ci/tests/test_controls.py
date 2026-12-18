@@ -281,21 +281,20 @@ class Verdict(unittest.TestCase):
             if path=='git/ref/heads/main':return {'object':{'sha':hub.main}}
             if path=='actions/runs/100/attempts/1/jobs':return {'total_count':1,'jobs':[dict(name='matrix',conclusion='success',head_sha=hub.sha)]}
             return hub.get(path)
-        with patch.object(verify,'get',get),patch.object(verify,'download',hub.download),patch.dict('os.environ',GITHUB_SHA=hub.main):
-            self.assertEqual(verify.inspect(event),('bootstrap',None))
+        with patch.object(verify,'get',get),patch.object(verify,'download',hub.download):
+            self.assertEqual(verify.inspect(event,hub.main),('bootstrap',None))
             run['head_branch']=verify.CANDIDATE
-            state,content=verify.inspect(event)
+            state,content=verify.inspect(event,hub.main)
             self.assertEqual((state,content['commit']),('ready',hub.sha))
             for change in [{'conclusion':'failure'},{'event':'pull_request'},{'head_repository':{'id':2}},
                            {'repository':{'id':2}},{'head_sha':'x'*40}]:
                 with self.subTest(change):
                     original=dict(run);run.update(change)
-                    self.assertRaises(ValueError,verify.inspect,event)
+                    self.assertRaises(ValueError,verify.inspect,event,hub.main)
                     run.clear();run.update(original)
             hub.runs['e2e'].clear()
-            self.assertEqual(verify.inspect(event),('pending',None))
-            with patch.dict('os.environ',GITHUB_SHA='b'*40):
-                self.assertRaises(ValueError,verify.inspect,event)
+            self.assertEqual(verify.inspect(event,hub.main),('pending',None))
+            self.assertRaises(ValueError,verify.inspect,event,'b'*40)
     def test_entries(self):
         import stat as modes
         from unittest.mock import patch
@@ -356,3 +355,87 @@ class Fetch(unittest.TestCase):
                 self.assertRaises(ValueError,verify.download,7)
         self.network(lambda url:(302,'https://objects.example/zip',b'z'*32) if 'api.github.com' in url else (200,None,b'z'*32))
         with patch.object(verify,'LIMIT',16):self.assertRaises(ValueError,verify.download,7)
+
+class Jobs(unittest.TestCase):
+    """The keyless verify job hands canonical content to the signing job, which holds the key."""
+    def setUp(self):
+        import contextlib,shutil,subprocess,tempfile
+        from unittest.mock import patch
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.folder=pathlib.Path(tempfile.mkdtemp());self.addCleanup(shutil.rmtree,self.folder)
+        key=self.folder/'key.pem'
+        subprocess.run(['openssl','genpkey','-algorithm','ed25519','-out',str(key)],check=True,capture_output=True)
+        self.key=key.read_bytes()
+        self.pin=subprocess.run(['openssl','pkey','-in',str(key),'-pubout','-outform','DER'],check=True,capture_output=True).stdout
+        self.hub=hub=Hub()
+        self.run=dict(id=100,head_sha=hub.sha,event='workflow_dispatch',workflow_id=7,run_attempt=1,path='.github/workflows/e2e.yml',
+                      conclusion='success',status='completed',head_branch=verify.CANDIDATE,repository={'id':verify.REPO},
+                      head_repository={'id':verify.REPO})
+        (self.folder/'event.json').write_text(json.dumps({'repository':{'id':verify.REPO},'workflow_run':self.run}))
+        self.main_sha=hub.main
+        def get(path):
+            if path=='actions/runs/100':return dict(self.run)
+            if path=='git/ref/heads/main':return {'object':{'sha':self.main_sha}}
+            return hub.get(path)
+        self.get=get
+        for p in [patch.object(verify,'get',lambda path:self.get(path)),patch.object(verify,'download',hub.download),
+                  patch.object(verify,'pinned',lambda:self.pin)]:
+            p.start();self.addCleanup(p.stop)
+        self.env=dict(GITHUB_EVENT_NAME='workflow_run',GITHUB_REF='refs/heads/main',GITHUB_REPOSITORY_ID=str(verify.REPO),
+                      GITHUB_SHA=hub.main,GITHUB_WORKFLOW_SHA=hub.main,GITHUB_EVENT_PATH=str(self.folder/'event.json'),
+                      GITHUB_OUTPUT=str(self.folder/'output'),RUNNER_TEMP=str(self.folder))
+    def outputs(self):
+        lines=(self.folder/'output').read_text().splitlines()
+        return dict(line.split('=',1) for line in lines)
+    def content(self):
+        verify.main([],self.env)
+        return self.outputs()['content']
+    def test_guards(self):
+        for change in [dict(GITHUB_EVENT_NAME='push'),dict(GITHUB_REF='refs/heads/other'),dict(GITHUB_REPOSITORY_ID='2'),
+                       dict(GITHUB_WORKFLOW_SHA='b'*40)]:
+            with self.subTest(change):
+                self.assertRaises(ValueError,verify.main,[],dict(self.env,**change))
+        self.assertRaises(ValueError,verify.main,['--other'],self.env)
+    def test_ready(self):
+        import base64
+        content=verify.parse(base64.b64decode(self.content()))
+        self.assertEqual(self.outputs()['state'],'ready')
+        self.assertEqual((content['commit'],content['tree']),(self.hub.sha,self.hub.commits[self.hub.sha]))
+        self.assertEqual(content['limits'],verify.LIMITS)
+    def test_pending(self):
+        self.hub.runs['gameplay'].clear()
+        verify.main([],self.env)
+        self.assertEqual(self.outputs(),{'state':'pending'})
+    def test_unpinned(self):
+        self.pin=None
+        self.assertRaises(SystemExit,verify.main,[],self.env)
+        self.assertFalse((self.folder/'output').exists())
+    def test_sign(self):
+        import base64
+        env=dict(self.env,CONTENT=self.content(),VERDICT_KEY=self.key.decode())
+        from unittest.mock import patch
+        # The signing job parses no candidate evidence: only the main ref is read.
+        self.get=lambda path:{'object':{'sha':self.main_sha}} if path=='git/ref/heads/main' else self.fail(path)
+        with patch.object(verify,'download',lambda artifact:self.fail(artifact)):
+            verify.main(['--sign'],env)
+        signed=(self.folder/'verdict/verdict.json').read_bytes()
+        content=verify.parse(signed)
+        self.assertEqual(signed,verify.canonical(content))
+        self.assertEqual(content['key'],verify.hashlib.sha256(self.pin).hexdigest())
+        verify.check(content,base64.b64decode((self.folder/'verdict/verdict.sig').read_text()),self.pin)
+    def test_sign_rejections(self):
+        import base64
+        good=verify.parse(base64.b64decode(self.content()))
+        def encoded(**change):return base64.b64encode(verify.canonical(dict(good,**change))).decode()
+        env=dict(self.env,VERDICT_KEY=self.key.decode())
+        for label,content in [('commit',encoded(commit='d'*40)),('version',encoded(version='cc-verdict-0')),
+                              ('repository',encoded(repository=2)),('verifier',encoded(verifier='b'*40)),
+                              ('not base64',good['commit']+'!')]:
+            with self.subTest(label):
+                self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=content))
+        self.main_sha='b'*40
+        self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=encoded()))
+        self.main_sha=self.hub.main
+        self.assertRaises(SystemExit,verify.main,['--sign'],dict(env,CONTENT=encoded(),VERDICT_KEY=''))
+        self.pin=None
+        self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=encoded()))

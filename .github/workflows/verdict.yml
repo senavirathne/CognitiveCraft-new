@@ -15,6 +15,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       state: ${{ steps.check.outputs.state }}
+      content: ${{ steps.check.outputs.content }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -38,11 +39,10 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.workflow_sha }}
-          sparse-checkout: |
-            ci
-            e2e
+          sparse-checkout: ci
       - run: python3 -I ci/verify.py --sign
         env:
+          CONTENT: ${{ needs.verify.outputs.content }}
           GH_TOKEN: ${{ github.token }}
           VERDICT_KEY: ${{ secrets.VERDICT_KEY }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
