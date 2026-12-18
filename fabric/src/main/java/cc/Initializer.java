@@ -26,8 +26,8 @@ public final class Initializer implements DedicatedServerModInitializer {
             channel.app=Composition.bind(world,Host.SERVER,mode,ticks,channel,
                 Composition.files(path.resolve("cognitivecraft").resolve(mode.name().toLowerCase(Locale.ROOT))));
         });
-        ServerPlayConnectionEvents.JOIN.register((handler,sender,server)->channel.join(handler.getPlayer()));
-        ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->channel.leave(handler.getPlayer()));
+        ServerPlayConnectionEvents.JOIN.register((handler,sender,server)->channel.join(handler));
+        ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->channel.leave(handler));
         ServerTickEvents.END_SERVER_TICK.register(server->channel.app.tick());
         ServerLifecycleEvents.SERVER_STOPPED.register(server->{if(channel!=null)channel.app.close();});
         CommandRegistrationCallback.EVENT.register((dispatcher,access,environment)->
