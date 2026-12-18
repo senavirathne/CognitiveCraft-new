@@ -49,12 +49,13 @@ def hosted(base,plan,mode):
         sp.run(['docker','compose','-f',ROOT/'e2e/compose.yml',*args],check=True,env=env,stdout=sp.DEVNULL)
     def lines(who):
         return read(private/who/'output').splitlines()
+    def pause(who,level):
+        # Vanilla adds 20 per chat message or command, removes one per tick and disconnects unprivileged
+        # players at 200. Assuming 20 ticks a second, wait until the estimate is at most level.
+        time.sleep(max(0.0,clear.get(who,0.0)-level/20-time.monotonic()))
     def send(who,command,expected):
-        # Vanilla adds 20 per chat command, removes one per tick and disconnects unprivileged players at 200.
-        level,at=pressure.get(who,(0.0,time.monotonic()))
-        level=max(0.0,level-(time.monotonic()-at)*20)
-        if level>120:time.sleep((level-120)/20)
-        pressure[who]=(min(level,120.0)+20,time.monotonic())
+        pause(who,100)
+        clear[who]=max(clear.get(who,0.0),time.monotonic())+1
         start=len(lines(who))
         folder=private/who
         temp=folder/'pending'
@@ -67,7 +68,7 @@ def hosted(base,plan,mode):
         docker('up','-d','first','second')
         for who in ('first','second'):wait(lambda:'CONNECTED' in lines(who),240)
     rows=[]
-    pressure={}
+    clear={}
     try:
         start()
         for r in plan:
@@ -98,7 +99,7 @@ def hosted(base,plan,mode):
         return rows
     except Exception:
         markers=['INITIALIZED','CONNECTED','accepted run','done (simulated)','not available yet','run unavailable',
-                 'joined the game','Kicked for spamming','not white-listed','not whitelisted','not on the whitelist','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
+                 'joined the game','Kicked for spamming',"Can't keep up",'not white-listed','not whitelisted','not on the whitelist','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
                  'UnsatisfiedLinkError','OutOfMemoryError','ClassNotFoundException','ExceptionInInitializerError',
                  'NoClassDefFoundError','Failed to initialize','Could not initialize','Failed to connect','Connection refused',
                  'Authentication failed','UnknownHostException','connect timed out','display','Invalid session','failed to load',
