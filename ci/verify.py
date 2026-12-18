@@ -62,10 +62,13 @@ def download(artifact):
     with urllib.request.urlopen(location,timeout=60) as r:raw=r.read(LIMIT+1)
     need(len(raw)<=LIMIT)
     return raw
-def tree(sha):
-    t=get('git/trees/%s?recursive=1'%sha)
-    need(not t['truncated'])
-    return t['sha'],{p['path']:(p['mode'],p['sha']) for p in t['tree'] if p['type']!='tree'}
+def tree(commit):
+    # git/trees/<commit> echoes the commit SHA, so resolve the tree through the commit first.
+    root=get('git/commits/'+commit)['tree']['sha']
+    need(re.fullmatch('[a-f0-9]{40}',root))
+    t=get('git/trees/%s?recursive=1'%root)
+    need(t['sha']==root and not t['truncated'])
+    return root,{p['path']:(p['mode'],p['sha']) for p in t['tree'] if p['type']!='tree'}
 def json_file(path):
     return json.loads((ROOT/path).read_text())
 

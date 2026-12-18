@@ -93,8 +93,10 @@ class Hub:
         spec=limits.spec()
         names=sorted(spec['setup']+spec['contracts']+spec['implementation']+['readme.md'])
         files={p:('100644','%040x'%i) for i,p in enumerate(names)}
-        self.trees={self.main:{p:files[p] for p in spec['setup']+['readme.md']},
-                    verify.HANDOFF:{p:files[p] for p in spec['contracts']},self.sha:dict(files)}
+        # Commits point at trees. Like GitHub, git/trees/<commit> answers with the commit's own SHA.
+        self.commits={self.main:'1'*40,verify.HANDOFF:'2'*40,self.sha:'3'*40}
+        self.trees={'1'*40:{p:files[p] for p in spec['setup']+['readme.md']},
+                    '2'*40:{p:files[p] for p in spec['contracts']},'3'*40:dict(files)}
         self.ref,self.status='c'*40,'ahead'
         self.runs,self.jobs,self.artifacts,self.zips={},{},{},{}
         suites=json.loads((pathlib.Path(verify.ROOT)/'ci/suites.json').read_text())['suites']
@@ -128,10 +130,12 @@ class Hub:
     def get(self,path):
         if path=='git/ref/heads/'+verify.CANDIDATE:return {'object':{'sha':self.ref}}
         if path.startswith('compare/'):return {'status':self.status}
+        if path.startswith('git/commits/'):return {'tree':{'sha':self.commits[path.split('/')[2]]}}
         if path.startswith('git/trees/'):
             sha=path.split('/')[2].split('?')[0]
-            return {'sha':'%040x'%len(sha),'truncated':False,
-                    'tree':[dict(path=p,mode=m,sha=s,type='blob') for p,(m,s) in self.trees[sha].items()]}
+            entries=self.trees[self.commits.get(sha,sha)]
+            return {'sha':sha,'truncated':False,
+                    'tree':[dict(path=p,mode=m,sha=s,type='blob') for p,(m,s) in entries.items()]}
         parts=path.split('?')[0].split('/')
         if parts[:2]==['actions','workflows']:
             runs=self.runs[parts[2][:-4]]
@@ -153,6 +157,7 @@ class Verdict(unittest.TestCase):
         hub=Hub()
         content=hub.verify()
         self.assertEqual((content['commit'],content['jar'],content['ref']),(hub.sha,Hub.JAR,verify.CANDIDATE))
+        self.assertEqual(content['tree'],hub.commits[hub.sha])
         self.assertEqual(sorted(content['suites']),['e2e','fast','gameplay','native'])
         self.assertEqual(len(content['suites']['e2e']['cases']),108)
         self.assertEqual(content,hub.verify())
@@ -167,7 +172,7 @@ class Verdict(unittest.TestCase):
             hub=Hub();hub.runs['e2e'].insert(0,hub.run(90,'e2e',conclusion))
             self.assertEqual(hub.verify()['suites']['e2e']['failures'],[90])
     def test_rejections(self):
-        def tree(h,path,value):h.trees[h.sha][path]=value
+        def tree(h,path,value):h.trees[h.commits[h.sha]][path]=value
         spec=limits.spec()
         def rows(h,name,edit):
             data=h.rows(name);edit(data)
@@ -182,10 +187,10 @@ class Verdict(unittest.TestCase):
             stale_head=lambda h:setattr(h,'ref','d'*40),
             handoff_not_ancestor=lambda h:setattr(h,'status','diverged'),
             added_input=lambda h:tree(h,'ci/extra.py',('100644','e'*40)),
-            missing_input=lambda h:h.trees[h.sha].pop(spec['implementation'][0]),
+            missing_input=lambda h:h.trees[h.commits[h.sha]].pop(spec['implementation'][0]),
             setup_drift=lambda h:tree(h,'e2e/run.py',('100644','e'*40)),
             contract_drift=lambda h:tree(h,spec['contracts'][0],('100644','e'*40)),
-            symlink=lambda h:tree(h,spec['implementation'][0],('120000',h.trees[h.sha][spec['implementation'][0]][1])),
+            symlink=lambda h:tree(h,spec['implementation'][0],('120000',h.trees[h.commits[h.sha]][spec['implementation'][0]][1])),
             fork=lambda h:h.runs['e2e'][0]['head_repository'].update(id=2),
             other_branch=lambda h:h.runs['native'][0].update(head_branch='main'),
             other_workflow=lambda h:h.runs['fast'][0].update(path='.github/workflows/other.yml'),
