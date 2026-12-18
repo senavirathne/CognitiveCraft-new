@@ -24,6 +24,10 @@ final class Root implements App {
     private final Player player;
     private final Storage store;
     private final Composition.Graph graph;
+    private final Clock clock;
+    // Runs before each clock read: steps an in-process clock. A server steps its own.
+    private final Runnable hostTick;
+    private final long origin;
     private final Recorder recorder=new Recorder(false);
     private final Map<UUID,PrincipalSource> connected=new HashMap<>();
     // Closed and fenced runs, oldest first.
@@ -33,17 +37,22 @@ final class Root implements App {
     private final Queue<Snapshot> recovery=new ArrayDeque<>();
     private CompletableFuture<ReadResult> pages;
     private CompletableFuture<Ack> recovering;
+    // tick counts the bound clock from its reading at bind.
     private long tick,recoveryRevision=-1;
     private static final long RECOVERY_LIMIT=400;
     private boolean available,stopped,broken;
 
-    Root(UUID world,Host host,Mode mode,int delay,Player player,Storage store,Composition.Graph graph){
+    Root(UUID world,Host host,Mode mode,int delay,Player player,Storage store,Clock clock,Runnable hostTick,
+         Composition.Graph graph){
         this.world=Objects.requireNonNull(world);
         this.host=Objects.requireNonNull(host);
         Objects.requireNonNull(mode);
         Objects.requireNonNull(player);
         Objects.requireNonNull(store);
         this.mode=mode;this.delay=delay;this.player=player;this.store=store;this.graph=graph;
+        this.clock=Objects.requireNonNull(clock);
+        this.hostTick=Objects.requireNonNull(hostTick);
+        origin=clock.tick();
         pages=store.read(Optional.empty(),0,64).toCompletableFuture();
     }
     private void confined(){
@@ -110,7 +119,9 @@ final class Root implements App {
     }
     public boolean ready(){return available&&!stopped&&!broken;}
     public void tick(){
-        confined();tick++;
+        confined();
+        hostTick.run();
+        tick=clock.tick()-origin;
         if(!available){recover();return;}
         scheduler.slice(Run::advance);
     }

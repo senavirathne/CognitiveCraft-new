@@ -29,7 +29,7 @@ public final class Initializer implements DedicatedServerModInitializer {
                 throw new IllegalStateException("world identity unavailable",e);
             }
             channel=new FabricPlayer(world);
-            channel.app=Composition.bind(world,Host.SERVER,mode,ticks,channel,store);
+            channel.app=Composition.bind(world,Host.SERVER,mode,ticks,channel,store,new ServerClock(server));
         });
         ServerPlayConnectionEvents.JOIN.register((handler,sender,server)->channel.join(handler));
         ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->channel.leave(handler));

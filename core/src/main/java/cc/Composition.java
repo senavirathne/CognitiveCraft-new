@@ -8,6 +8,7 @@ import cc.contract.Types.*;
 import cc.contract.Outcomes.*;
 import cc.platform.Lifecycle;
 import cc.adapter.FileStore;
+import cc.adapter.HostClock;
 import static cc.contract.Types.Component.*;
 
 public final class Composition {
@@ -21,15 +22,26 @@ public final class Composition {
         if(bindings.size()!=required.size()||!required.equals(Set.copyOf(bindings)))
             throw new IllegalArgumentException("invalid binding graph");
     }
+    // An in-process host: each App.tick() is one host tick.
     public static App bind(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage){
+        var clock=new HostClock();
+        return root(world,host,mode,ticks,player,storage,clock,clock::advance);
+    }
+    // A host that steps its own clock, such as a game server.
+    public static App bind(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage,Clock clock){
+        return root(world,host,mode,ticks,player,storage,clock,()->{});
+    }
+    private static App root(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage,
+                            Clock clock,Runnable hostTick){
         if(ticks<1||ticks>20)throw new IllegalArgumentException("invalid delay");
-        return new Root(world,host,mode,ticks,player,storage,new Graph(mode));
+        return new Root(world,host,mode,ticks,player,storage,clock,hostTick,new Graph(mode));
     }
     public static App bindDriver(UUID world,Mode mode,int ticks,Player player,Storage storage,
                                  Map<Component,Object> ports){
         if(mode!=Mode.SIMULATION || ticks<1 || ticks>20)
             throw new IllegalArgumentException("invalid driver configuration");
-        return new Root(world,Host.DRIVER,mode,ticks,player,storage,new Graph(ports));
+        var clock=new HostClock();
+        return new Root(world,Host.DRIVER,mode,ticks,player,storage,clock,clock::advance,new Graph(ports));
     }
     public static void requireReal(Value input){
         if(input==null || input.simulated())throw new IllegalArgumentException("simulated value");
