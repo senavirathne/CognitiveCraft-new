@@ -81,8 +81,8 @@ def hosted(base,plan,mode):
             rows.append(dict(key=r['key'],run=run,trace=trace,owners=owners,mode=mode,result=r['result'],source='client'))
         send('second','/cc status '+run,'run unavailable')
         send('first','ordinary message','ordinary message')
-        send('first','@cc test','accepted run ')
-        wait(lambda:any('Understanding[' in x for x in lines('first')),15)
+        ask=send('first','@cc test','accepted run ').split('accepted run ')[1].split()[0]
+        wait(lambda:any(ask in x and 'Understanding[' in x for x in lines('first')),15)
         if mode=='simulation':
             rid=send('first','/cc request strategy example:probe','accepted run ').split('accepted run ')[1].split()[0]
             send('first','/cc cancel '+rid,'cancelled')
