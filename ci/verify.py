@@ -72,7 +72,7 @@ def tree(commit):
     # git/trees/<commit> echoes the commit SHA, so resolve the tree through the commit first.
     root=get('git/commits/'+commit)['tree']['sha']
     t=get('git/trees/%s?recursive=1'%root)
-    need(not t['truncated'])
+    need(t['sha']==root and not t['truncated'])
     return root,{p['path']:(p['mode'],p['sha']) for p in t['tree'] if p['type']!='tree'}
 def json_file(path):
     return json.loads((ROOT/path).read_text())

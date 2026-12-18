@@ -99,7 +99,7 @@ class Hub:
                     '2'*40:{p:files[p] for p in spec['contracts']},'3'*40:dict(files)}
         self.ref,self.status='c'*40,'ahead'
         self.runs,self.jobs,self.artifacts,self.zips,self.deleted={},{},{},{},{}
-        self.loose,self.truncated,self.stuck,self.skew=False,False,False,{}
+        self.loose,self.truncated,self.stuck,self.skew,self.echo=False,False,False,{},None
         suites=json.loads((pathlib.Path(verify.ROOT)/'ci/suites.json').read_text())['suites']
         for i,(name,jobs) in enumerate(sorted(suites.items())):
             run=100+i
@@ -138,7 +138,7 @@ class Hub:
         if path.startswith('git/trees/'):
             sha=path.split('/')[2].split('?')[0]
             entries=self.trees[self.commits.get(sha,sha)]
-            return {'sha':sha,'truncated':self.truncated,
+            return {'sha':self.echo or sha,'truncated':self.truncated,
                     'tree':[dict(path=p,mode=m,sha=s,type='blob') for p,(m,s) in entries.items()]}
         parts=path.split('?')[0].split('/')
         if parts[:2]==['actions','workflows']:
@@ -208,6 +208,7 @@ class Verdict(unittest.TestCase):
             contract_drift=lambda h:tree(h,spec['contracts'][0],('100644','e'*40)),
             symlink=lambda h:tree(h,spec['implementation'][0],('120000',h.trees[h.commits[h.sha]][spec['implementation'][0]][1])),
             truncated_tree=lambda h:setattr(h,'truncated',True),
+            other_tree=lambda h:setattr(h,'echo','4'*40),
             fork=lambda h:h.mine('e2e')[0]['head_repository'].update(id=2),
             other_repository=lambda h:h.mine('e2e')[0]['repository'].update(id=2),
             unfiltered=lambda h:setattr(h,'loose',True),
