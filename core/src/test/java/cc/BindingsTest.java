@@ -47,6 +47,26 @@ class BindingsTest {
         ports.remove(Component.Execution);
         assertThrows(java.lang.reflect.InvocationTargetException.class,()->
             driver.invoke(null,h.world,Mode.SIMULATION,1,h,h,ports));
+        var bind=type().getMethod("bind",UUID.class,Host.class,Mode.class,int.class,
+            cc.contract.Ports.Player.class,cc.contract.Ports.Storage.class);
+        var serve=type().getMethod("bind",UUID.class,Host.class,Mode.class,int.class,
+            cc.contract.Ports.Player.class,cc.contract.Ports.Storage.class,cc.contract.Ports.Clock.class);
+        var calls=new ArrayList<String>();
+        var testPlayer=new cc.contract.Ports.Player(){
+            public boolean receive(PrincipalSource s,Envelope e){calls.add("receive");return false;}
+            public List<UUID> suggest(PrincipalSource s,boolean c){calls.add("suggest");return List.of();}
+            public void reply(PrincipalSource s,String m){calls.add("reply");}
+        };
+        var testStorage=new cc.contract.Ports.Storage(){
+            public java.util.concurrent.CompletionStage<ReadResult> read(Optional<Scope> s,long c,int l){calls.add("read");return h.read(s,c,l);}
+            public java.util.concurrent.CompletionStage<Ack> compareAndSet(Scope s,Snapshot n,long e){calls.add("write");return h.compareAndSet(s,n,e);}
+            public void close(){calls.add("close");}
+        };
+        cc.contract.Ports.Clock testClock=()->{calls.add("tick");return 0;};
+        var release=(cc.contract.Ports.Player)Class.forName("cc.adapter.Driver")
+            .getConstructor(java.util.function.BiConsumer.class)
+            .newInstance((java.util.function.BiConsumer<PrincipalSource,String>)(s,m)->calls.add("reply"));
+        var disk=files(Files.createTempDirectory("ct08"));
         for(Mode mode:Mode.values()){
             var entries=new ArrayList<String>();
             for(var c:Component.values())entries.add(c+(mode==Mode.PRODUCTION?":UNAVAILABLE":":SIMULATED"));
@@ -54,17 +74,28 @@ class BindingsTest {
             m.invoke(null,mode,entries);
             entries.set(1,entries.getFirst());
             assertThrows(java.lang.reflect.InvocationTargetException.class,()->m.invoke(null,mode,entries));
-            var factory=type().getMethod("bind",UUID.class,Host.class,Mode.class,int.class,
-                cc.contract.Ports.Player.class,cc.contract.Ports.Storage.class);
-            try(var server=(App)factory.invoke(null,h.world,Host.SERVER,mode,1,h,h)){
-                server.tick();
-                assertThrows(IllegalArgumentException.class,()->server.connect(h.a));
-                var player=new PrincipalSource(h.world,h.a.principal(),1,Host.SERVER);
-                server.connect(player);
-                var status=finish(server,player,submit(server,player,"request strategy key"));
+            // A server host composes only its release adapters and refuses the rest before using any of them.
+            for(Object[] adapters:List.of(new Object[]{testPlayer,testStorage},new Object[]{testPlayer,disk},
+                    new Object[]{release,testStorage},new Object[]{release,disk},
+                    new Object[]{testPlayer,disk,testClock},new Object[]{release,disk,testClock})){
+                var args=new ArrayList<Object>(List.of(h.world,Host.SERVER,mode,1));
+                args.addAll(Arrays.asList(adapters));
+                var call=adapters.length==2?bind:serve;
+                var refused=assertThrows(java.lang.reflect.InvocationTargetException.class,()->call.invoke(null,args.toArray()));
+                assertInstanceOf(IllegalArgumentException.class,refused.getCause());
+            }
+            assertEquals(List.of(),calls);
+            // The in-process test host binds test doubles in both modes.
+            try(var app=(App)bind.invoke(null,h.world,Host.DRIVER,mode,1,h,h)){
+                app.tick();
+                assertThrows(IllegalArgumentException.class,()->
+                    app.connect(new PrincipalSource(h.world,h.a.principal(),1,Host.SERVER)));
+                app.connect(h.a);
+                var status=finish(app,h.a,submit(app,h.a,"request strategy key"));
                 assertEquals(mode==Mode.SIMULATION?7:1,status.stages().size());
             }
         }
+        disk.close();
     }
     @Test void CT09Operations() throws Exception {
         type();
