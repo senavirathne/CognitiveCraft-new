@@ -22,15 +22,24 @@ public final class Composition {
         if(bindings.size()!=required.size()||!required.equals(Set.copyOf(bindings)))
             throw new IllegalArgumentException("invalid binding graph");
     }
-    // An in-process host: each App.tick() is one host tick.
+    // An in-process host: each App.tick() is one host tick. A server never composes one.
     public static App bind(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage){
+        if(host==Host.SERVER)throw new IllegalArgumentException("unregistered server adapter");
         var clock=new HostClock();
         return root(world,host,mode,ticks,player,storage,clock,clock::advance);
     }
     // A host that steps its own clock, such as a game server.
     public static App bind(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage,Clock clock){
+        if(host==Host.SERVER)requireServerAdapters(player,storage,clock);
         return root(world,host,mode,ticks,player,storage,clock,()->{});
     }
+    // CC-4: a server binds only its registered release adapters, in both modes, before it uses any.
+    private static void requireServerAdapters(Player player,Storage storage,Clock clock){
+        if(!(storage instanceof FileStore)||!named(player,"cc.FabricPlayer")||!named(clock,"cc.ServerClock"))
+            throw new IllegalArgumentException("unregistered server adapter");
+    }
+    // FabricPlayer and ServerClock live in the fabric module, which core cannot import.
+    private static boolean named(Object adapter,String type){return adapter!=null&&adapter.getClass().getName().equals(type);}
     private static App root(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage,
                             Clock clock,Runnable hostTick){
         if(ticks<1||ticks>20)throw new IllegalArgumentException("invalid delay");
