@@ -35,11 +35,14 @@ final class Root implements App {
     private final Scheduler<Run> scheduler=new Scheduler<>();
     private final Thread thread=Thread.currentThread();
     private final Queue<Snapshot> recovery=new ArrayDeque<>();
+    // Runs fenced while storage was unavailable. They keep reading their stored row until a read settles them.
+    private final List<Run> unresolved=new ArrayList<>();
     private CompletableFuture<ReadResult> pages;
     private CompletableFuture<Ack> recovering;
     // tick counts the bound clock from its reading at bind.
     private long tick,recoveryRevision=-1;
-    private static final long RECOVERY_LIMIT=400;
+    private static final long RECOVERY_LIMIT=400,READ_RETRY=20;
+    private static final int UNRESOLVED_LIMIT=16;
     private boolean available,stopped,broken;
 
     Root(UUID world,Host host,Mode mode,int delay,Player player,Storage store,Clock clock,Runnable hostTick,
@@ -124,6 +127,7 @@ final class Root implements App {
         tick=clock.tick()-origin;
         if(!available){recover();return;}
         scheduler.slice(Run::advance);
+        unresolved.removeIf(Run::settle);
     }
     public void close(){confined();stopped=true;connected.clear();store.close();}
     public void connect(PrincipalSource who){
@@ -350,54 +354,84 @@ final class Root implements App {
             reply(source,status.message());
         }
         void fail(Fence cause){
-            if(phase==Phase.FENCED)return;
+            // A fence is final, except one raised while storage was unavailable: a later read settles it.
+            if(phase==Phase.FENCED&&fence!=Fence.UNAVAILABLE)return;
             scheduler.release(source.principal(),this);
             if(!accepted){
                 submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
                 reply(source,"request rejected: storage unavailable");
                 return;
             }
-            // The fence frees the slot and stays queryable until restart recovery resolves the stored row.
+            // The fence frees the slot and stays queryable until a read or restart recovery resolves the stored row.
             phase=Phase.FENCED;
             fence=cause;
             var status=current();
             remember(scope,status);
             reply(source,status.message());
         }
-        void reconcile(long cursor){
+        void reconcile(){
             phase=Phase.RECONCILING;
-            reread=store.read(Optional.of(scope),cursor,64).toCompletableFuture();
+            scan();
+        }
+        void scan(){
+            readRevision=-1;
+            reread=read(0);
+        }
+        CompletableFuture<ReadResult> read(long cursor){
+            try{return store.read(Optional.of(scope),cursor,64).toCompletableFuture();}
+            catch(RuntimeException ex){return CompletableFuture.failedFuture(ex);}
+        }
+        /** Reads the stored row back after an uncertain write. True once a read has determined it. */
+        boolean readBack(){
+            if(reread==null){
+                if(tick>=due)scan();
+                return false;
+            }
+            if(!reread.isDone())return false;
+            var batch=reread.isCompletedExceptionally()?null:reread.join();
+            reread=null;
+            if(batch!=null&&batch.state()==ReadState.CONFLICT){scan();return false;}
+            if(batch==null||!readable(batch)){due=tick+READ_RETRY;return false;}
+            // The rows changed under the scan: start it again.
+            if(readRevision>=0&&readRevision!=batch.revision()){scan();return false;}
+            readRevision=batch.revision();
+            for(var snap:batch.rows()){
+                if(snap.scope().equals(scope)&&snap.status().run().equals(id)){
+                    if(snap.equals(expected))publish(snap.status());
+                    else fail(Fence.STORAGE);
+                    return true;
+                }
+            }
+            if(batch.cursor()<0){fail(Fence.STORAGE);return true;}
+            reread=read(batch.cursor());
+            return false;
+        }
+        /** Reads again for a run fenced while storage was unavailable. True once it needs no more reads. */
+        boolean settle(){
+            try{return readBack();}
+            catch(RuntimeException ex){return true;}
         }
         void advance(){
             try{
                 if(phase==Phase.CLEANUP){clean();return;}
                 if(phase==Phase.RECONCILING){
-                    if(tick>=deadline){fail(Fence.STORAGE);return;}
-                    if(!reread.isDone())return;
-                    var batch=reread.join();
-                    if(batch.state()==ReadState.CONFLICT){readRevision=-1;reconcile(0);return;}
-                    if(!readable(batch) || readRevision>=0 && readRevision!=batch.revision()){fail(Fence.STORAGE);return;}
-                    readRevision=batch.revision();
-                    for(var snap:batch.rows()){
-                        if(snap.scope().equals(scope)&&snap.status().run().equals(id)){
-                            if(snap.equals(expected))publish(snap.status());
-                            else fail(Fence.STORAGE);
-                            return;
-                        }
+                    if(!readBack()&&tick>=deadline){
+                        // The budget ended with the stored row unread: fence, free the slot, and keep reading.
+                        fail(Fence.UNAVAILABLE);
+                        if(unresolved.size()<UNRESOLVED_LIMIT)unresolved.add(this);
                     }
-                    if(batch.cursor()>=0)reconcile(batch.cursor());else fail(Fence.STORAGE);
                     return;
                 }
                 if(phase==Phase.PENDING||phase==Phase.CLOSING){
                     if(tick>publication||ack.isCompletedExceptionally()){
-                        if(accepted)reconcile(0);else fail(Fence.STORAGE);
+                        if(accepted)reconcile();else fail(Fence.STORAGE);
                         return;
                     }
                     if(!ack.isDone())return;
                     var answer=ack.join();
                     if(!match(expected,answer))return;
                     if(!answer.committed()){
-                        if(accepted && answer.state()==WriteState.UNCERTAIN)reconcile(0);
+                        if(accepted && answer.state()==WriteState.UNCERTAIN)reconcile();
                         else fail(Fence.STORAGE);
                         return;
                     }

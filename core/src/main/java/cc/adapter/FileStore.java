@@ -9,6 +9,7 @@ import java.io.*;
 import java.nio.*;
 import java.nio.channels.FileChannel;
 import java.nio.file.*;
+import java.nio.file.attribute.FileTime;
 import java.security.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -23,7 +24,7 @@ public final class FileStore implements Storage {
     private long generation=-1;
     private long nextCursor;
     private static final int MAX_BYTES=65536;
-    private static final int MAX_RUNS=8192;
+    private static final int MAX_RUNS=8192,EXPIRY=MAX_RUNS/8;
     private static boolean runFile(Path path){return path.getFileName().toString().endsWith(".run");}
     public FileStore(Path root){this.root=root.toAbsolutePath().normalize();}
     private static void uuid(DataOutputStream out,UUID id)throws IOException{
@@ -194,6 +195,39 @@ public final class FileStore implements Storage {
             try(var dir=FileChannel.open(root,READ)){dir.force(true);}
         }finally{Files.deleteIfExists(temp);}
     }
+    private static void invalidate(FileChannel channel)throws IOException{
+        var bytes=ByteBuffer.allocate(Long.BYTES).putLong(Math.incrementExact(revision(channel))).flip();
+        channel.position(0);
+        while(bytes.hasRemaining())channel.write(bytes);
+        channel.force(true);
+    }
+    private static boolean closed(Path run){
+        try{return decode(run).status().terminal().isPresent();}
+        catch(Exception unreadable){return false;}
+    }
+    /**
+     * The retention rule: a world and mode keep at most MAX_RUNS run files. A new run that finds the store full
+     * expires the oldest closed runs by last write, EXPIRY at a time. Unresolved and unreadable rows never expire.
+     */
+    private boolean room(FileChannel channel)throws IOException{
+        List<Path> runs;
+        try(var stream=Files.list(root)){runs=stream.filter(FileStore::runFile).limit(MAX_RUNS+1).toList();}
+        if(runs.size()<MAX_RUNS)return true;
+        if(runs.size()>MAX_RUNS)return false;
+        Map<Path,FileTime> written=new HashMap<>();
+        for(var run:runs)written.put(run,Files.getLastModifiedTime(run,LinkOption.NOFOLLOW_LINKS));
+        var oldest=new ArrayList<>(runs);
+        oldest.sort(Comparator.comparing((Path run)->written.get(run)).thenComparing(Comparator.naturalOrder()));
+        List<Path> expired=new ArrayList<>();
+        for(var run:oldest){
+            if(expired.size()==EXPIRY)break;
+            if(closed(run))expired.add(run);
+        }
+        if(expired.isEmpty())return false;
+        invalidate(channel);
+        for(var run:expired)Files.delete(run);
+        return true;
+    }
     private Ack write(Scope scope,Snapshot s,long expected){
         var conflict=ack(s,expected,WriteState.CONFLICT);
         Path target=root.resolve(s.status().run()+".run");
@@ -212,10 +246,7 @@ public final class FileStore implements Storage {
                         || !old.status().trace().equals(s.status().trace()))return conflict;
                 }else{
                     if(expected!=0)return conflict;
-                    try(var stream=Files.list(root)){
-                        if(stream.filter(FileStore::runFile).limit(MAX_RUNS).count()>=MAX_RUNS)
-                            return ack(s,expected,WriteState.FAILED);
-                    }
+                    if(!room(channel))return ack(s,expected,WriteState.FAILED);
                 }
                 if(s.status().terminal().isPresent()){
                     var end=s.status().terminal().get();
@@ -230,10 +261,7 @@ public final class FileStore implements Storage {
                         || s.status().terminal().isPresent()!=(expected==1))
                     return ack(s,expected,WriteState.FAILED);
                 // Invalidate readers before publication, including those running in another JVM.
-                var bytes=ByteBuffer.allocate(Long.BYTES).putLong(Math.incrementExact(revision(channel))).flip();
-                channel.position(0);
-                while(bytes.hasRemaining())channel.write(bytes);
-                channel.force(true);
+                invalidate(channel);
                 publishing=true;
                 replace(target,data);
                 return ack(s,expected,WriteState.COMMITTED);
@@ -244,7 +272,10 @@ public final class FileStore implements Storage {
             return ack(s,expected,publishing?WriteState.UNCERTAIN:WriteState.FAILED);
         }
     }
-    /** The world identity kept beside the runs, created on first use, so it survives a moved server directory. */
+    /**
+     * The world identity kept beside the runs, created on first use, so it survives a moved server directory.
+     * It is never created beside stored runs, which would then belong to no world.
+     */
     public CompletionStage<UUID> world(){
         return worker.enqueue(()->{
             Files.createDirectories(root);
@@ -252,6 +283,9 @@ public final class FileStore implements Storage {
                     var lock=channel.lock()){
                 Path file=root.resolve("world");
                 if(!Files.exists(file,LinkOption.NOFOLLOW_LINKS)){
+                    try(var stream=Files.list(root)){
+                        if(stream.anyMatch(FileStore::runFile))throw new IOException("world identity missing beside stored runs");
+                    }
                     var created=new ByteArrayOutputStream();
                     try(var out=new DataOutputStream(created)){uuid(out,UUID.randomUUID());}
                     replace(file,created.toByteArray());

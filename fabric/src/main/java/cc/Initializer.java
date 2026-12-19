@@ -1,5 +1,6 @@
 package cc;
 
+import cc.adapter.FileStore;
 import cc.contract.Types.*;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.api.DedicatedServerModInitializer;
@@ -9,35 +10,50 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.minecraft.commands.Commands;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.storage.LevelResource;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 
 public final class Initializer implements DedicatedServerModInitializer {
+    private static final Logger LOG=LoggerFactory.getLogger(Initializer.class);
+    // The reply while the shell is unbound: the one a bound shell gives before storage is ready.
+    private static final String UNBOUND="request rejected: STORAGE_UNAVAILABLE";
+    private Mode mode;
+    private int ticks;
+    private FileStore store;
+    // The shell binds once the world identity is read. A failed read is retried every 100 ticks, one at a time.
+    private CompletableFuture<UUID> identity;
+    private int idle;
+    private boolean warned;
     private FabricPlayer channel;
     public void onInitializeServer(){
-        var mode=Mode.valueOf(System.getProperty("cc.mode","production").toUpperCase(Locale.ROOT));
-        int ticks=Integer.parseInt(System.getProperty("cc.ticks","1"));
+        mode=Mode.valueOf(System.getProperty("cc.mode","production").toUpperCase(Locale.ROOT));
+        ticks=Integer.parseInt(System.getProperty("cc.ticks","1"));
         if(ticks<1||ticks>20)throw new IllegalArgumentException("invalid stage interval");
         ServerLifecycleEvents.SERVER_STARTING.register(server->{
             var path=server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
-            var store=Composition.files(path.resolve("cognitivecraft").resolve(mode.name().toLowerCase(Locale.ROOT)));
-            UUID world;
-            try{world=store.world().toCompletableFuture().get(30,TimeUnit.SECONDS);}
-            catch(Exception e){
-                store.close();
-                throw new IllegalStateException("world identity unavailable",e);
-            }
-            channel=new FabricPlayer(world);
-            channel.app=Composition.bind(world,Host.SERVER,mode,ticks,channel,store,new ServerClock(server));
+            store=Composition.files(path.resolve("cognitivecraft").resolve(mode.name().toLowerCase(Locale.ROOT)));
+            identity=read();
+            try{identity.get(5,TimeUnit.SECONDS);}
+            catch(InterruptedException e){Thread.currentThread().interrupt();}
+            catch(ExecutionException|TimeoutException slowOrFailed){}
+            bind(server);
         });
-        ServerPlayConnectionEvents.JOIN.register((handler,sender,server)->channel.join(handler));
-        ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->channel.leave(handler));
-        ServerTickEvents.END_SERVER_TICK.register(server->channel.app.tick());
-        ServerLifecycleEvents.SERVER_STOPPED.register(server->{if(channel!=null)channel.app.close();});
+        ServerPlayConnectionEvents.JOIN.register((handler,sender,server)->{if(channel!=null)channel.join(handler);});
+        ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->{if(channel!=null)channel.leave(handler);});
+        ServerTickEvents.END_SERVER_TICK.register(server->{if(channel!=null)channel.app.tick();else bind(server);});
+        ServerLifecycleEvents.SERVER_STOPPED.register(server->{
+            if(channel!=null)channel.app.close();
+            else if(store!=null)store.close();
+        });
         CommandRegistrationCallback.EVENT.register((dispatcher,access,environment)->
             dispatcher.register(Commands.literal("cc").then(Commands.argument("request",StringArgumentType.greedyString())
                 .suggests((context,builder)->{
+                    if(channel==null)return builder.buildFuture();
                     var source=channel.who(context.getSource().getPlayer());
                     String input=builder.getRemaining();
                     if(input.startsWith("status ")||input.startsWith("cancel ")){
@@ -49,14 +65,38 @@ public final class Initializer implements DedicatedServerModInitializer {
                     return builder.buildFuture();
                 }).executes(context->{
                     var player=context.getSource().getPlayerOrException();
+                    if(channel==null){player.sendSystemMessage(Component.literal(UNBOUND));return 0;}
                     String request=StringArgumentType.getString(context,"request");
                     return channel.receive(channel.who(player),new Envelope(Form.COMMAND,request))?1:0;
                 }))));
         ServerMessageEvents.ALLOW_CHAT_MESSAGE.register((message,sender,params)->{
             String raw=message.signedContent();
             if(!raw.startsWith("@cc "))return true;
-            channel.receive(channel.who(sender),new Envelope(Form.CHAT,raw));
+            if(channel==null)sender.sendSystemMessage(Component.literal(UNBOUND));
+            else channel.receive(channel.who(sender),new Envelope(Form.CHAT,raw));
             return false;
         });
+    }
+    private CompletableFuture<UUID> read(){
+        try{return store.world().toCompletableFuture();}
+        catch(RuntimeException e){return CompletableFuture.failedFuture(e);}
+    }
+    private void bind(MinecraftServer server){
+        if(identity.isDone()&&!identity.isCompletedExceptionally()){
+            var world=identity.join();
+            channel=new FabricPlayer(world);
+            channel.app=Composition.bind(world,Host.SERVER,mode,ticks,channel,store,new ServerClock(server));
+            // Players who joined while the shell was unbound. Before the server starts there is no player list.
+            var players=server.getPlayerList();
+            if(players!=null)for(var player:players.getPlayers())channel.join(player.connection);
+            if(warned)LOG.info("World identity read: requests are accepted");
+            return;
+        }
+        if(!warned){
+            warned=true;
+            LOG.warn("World identity unavailable: requests are rejected until it is read",
+                identity.isDone()?identity.exceptionNow():null);
+        }
+        if(identity.isDone()&&++idle>=100){idle=0;identity=read();}
     }
 }
