@@ -41,6 +41,8 @@ def launch(kind,base,mode,port=25565,player='ProbeA'):
         shutil.copy(ROOT/'fabric/build/libs/cognitivecraft.jar',mods)
         (game/'eula.txt').write_text('eula=true\n')
         if os.environ.get('CC_ISOLATED')=='1':
+            if kind=='server':
+                java.append('-Dcc.telemetry='+str(base/'telemetry'))
             profiles=[]
             for name in ('ProbeA','ProbeB'):
                 raw=__import__('hashlib').md5(('OfflinePlayer:'+name).encode()).digest()

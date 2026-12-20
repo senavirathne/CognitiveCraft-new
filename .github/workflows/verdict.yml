@@ -24,6 +24,7 @@ jobs:
           sparse-checkout: |
             ci
             e2e
+            config
       - id: check
         run: python3 -I ci/verify.py
         env:
