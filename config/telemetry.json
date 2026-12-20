@@ -1,15 +1,18 @@
 {
-  "capacity": 64,
+  "version": 1,
   "enabled": false,
-  "fields": [
-    "component",
-    "binding",
-    "tick",
-    "span",
-    "parent",
-    "simulated",
-    "outcome",
-    "operation"
-  ],
-  "version": 1
+  "capacity": 64,
+  "identifier": "HMAC-SHA256",
+  "span": ["version", "run", "trace", "span", "parent", "component", "depth", "binding", "choice", "ticks", "millis", "outcome", "simulated", "previewOnly"],
+  "decision": ["version", "run", "trace", "component", "point", "options", "selection", "reason", "ruleVersion", "simulated"],
+  "choices": {
+    "CognitiveCraft.operation": ["work", "organize", "teach", "address", "identity", "catalog", "plan", "history", "share", "strategy", "freeText"],
+    "CognitiveCraft.finish": ["closed", "fenced"],
+    "Composition.binding": ["UNAVAILABLE", "SIMULATED"],
+    "Composition.modeGuard": ["PRODUCTION", "SIMULATION"],
+    "Lifecycle.admission": ["accept", "reject"],
+    "Lifecycle.cancel": ["cancel", "keep"],
+    "Lifecycle.recover": ["restore", "interrupt"],
+    "Lifecycle.terminal": ["PREVIEW_COMPLETE", "UNAVAILABLE", "CANCELLED", "INTERRUPTED", "FAILED"]
+  }
 }

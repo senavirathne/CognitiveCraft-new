@@ -38,6 +38,27 @@ def read(path):
     return path.read_text(errors='replace') if path.is_file() else ''
 def owners(message):
     return re.findall(r'([A-Z][a-z]+)\[(?:SIMULATED|UNAVAILABLE)\]',message)
+def measure(base):
+    # The benchmark receives only compiled classes, JUnit and its own output directory.
+    result=base/'cost'
+    result.mkdir(mode=0o700)
+    junit=SDK/'junit-platform-console-standalone-1.11.4.jar'
+    main=ROOT/'core/build/classes/java/main'
+    tests=ROOT/'core/build/classes/java/test'
+    command=['docker','run','--rm','--network','none','--read-only','--cap-drop','ALL',
+             '--security-opt','no-new-privileges','--tmpfs','/tmp','--memory','1g','--pids-limit','128',
+             '--user',f'{os.getuid()}:{os.getgid()}','--workdir','/result',
+             '-v',os.environ['JAVA_HOME']+':/jdk:ro','-v',f'{main}:/main:ro','-v',f'{tests}:/tests:ro',
+             '-v',f'{junit}:/junit.jar:ro','-v',f'{result}:/result/build:rw',
+             'cc-test','/jdk/bin/java','-XX:ActiveProcessorCount=2','-jar','/junit.jar','execute',
+             '--class-path','/main:/tests','--select-method','cc.TelemetryTest#CT11Overhead','--fail-if-no-tests']
+    sp.run(command,check=True,timeout=120,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    path=result/'telemetry-cost.json'
+    if path.is_symlink() or not path.is_file() or path.stat().st_size>256:
+        raise ValueError('invalid cost report')
+    from ci.verify import parse
+    return parse(path.read_bytes())
+
 def hosted(base,plan,mode):
     private=base/mode
     app=private/'app'
@@ -69,6 +90,22 @@ def hosted(base,plan,mode):
         wait(lambda:'Done (' in read(private/'server/game/logs/latest.log'),180)
         docker('up','-d','first','second')
         for who in ('first','second'):wait(lambda:'CONNECTED' in lines(who),240)
+    export=private/'server/telemetry'
+    export.mkdir(mode=0o700)
+    prior=set()
+    secret=os.urandom(32)
+    keyfile=export/'key.bin'
+    with os.fdopen(os.open(keyfile,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as stream:
+        stream.write(secret)
+    observed={}
+    identifiers=set()
+    def observe(key,run,message):
+        trace=re.search(r'trace=([0-9a-f-]{36})',message).group(1)
+        if run in identifiers or trace in identifiers or run==trace or key in observed:
+            raise ValueError('reused observation')
+        identifiers.update([run,trace])
+        observed[key]=oracle.opaque(secret,run),oracle.opaque(secret,trace),owners(message)
+        return observed[key]
     rows=[]
     clear={}
     try:
@@ -79,20 +116,23 @@ def hosted(base,plan,mode):
             message=wait(lambda:next((x for x in lines('first') if run in x and r['result'] in x),None),30)
             oracle.private(run,lines('second'))
             if not re.fullmatch(r'[0-9a-f-]{36}',run):raise ValueError('run')
-            trace=re.search(r'trace=([0-9a-f-]{36})',message).group(1)
-            rows.append(dict(key=r['key'],run=run,trace=trace,owners=owners(message),mode=mode,result=r['result'],source='client'))
+            token,trace,stages=observe(r['key'],run,message)
+            rows.append(dict(key=r['key'],run=token,trace=trace,owners=stages,mode=mode,result=r['result'],source='client'))
         send('second','/cc status '+run,'run unavailable')
         send('first','ordinary message','ordinary message')
         ask=send('first','@cc test','accepted run ').split('accepted run ')[1].split()[0]
         result='done (simulated)' if mode=='simulation' else 'not available yet: Understanding'
         reply=wait(lambda:next((x for x in lines('first') if ask in x and result in x),None),15)
         if owners(reply)!=['Understanding']:raise ValueError('chat route')
+        observe('chat/'+mode,ask,reply)
         if mode=='simulation':
             # A strategy run lasts about 28 ticks, so the cancel must follow without a pacing pause.
             pause('first',0)
             rid=send('first','/cc request strategy example:probe','accepted run ').split('accepted run ')[1].split()[0]
-            send('first','/cc cancel '+rid,'cancelled run '+rid)
+            cancelled=send('first','/cc cancel '+rid,'cancelled run '+rid)
+            observe('cancel/'+mode,rid,cancelled)
         docker('down','-t','40')
+        first=oracle.exported(export,prior)
         for who in ('first','second'):
             (private/who/'input').unlink(missing_ok=True)
             (private/who/'output').rename(private/who/'before')
@@ -101,10 +141,16 @@ def hosted(base,plan,mode):
         if 'ordinary message' not in public:raise ValueError('public chat missing')
         oracle.private('@cc test',public.splitlines())
         start()
-        send('first','/cc status '+run,plan[-1]['result'])
+        restored=send('first','/cc status '+run,plan[-1]['result'])
+        if run not in restored or oracle.opaque(secret,re.search(r'trace=([0-9a-f-]{36})',restored).group(1))!=trace:
+            raise ValueError('restart mismatch')
         send('second','/cc status '+run,'run unavailable')
         oracle.compare(plan,rows)
-        return rows
+        docker('down','-t','40')
+        restarted=oracle.exported(export,prior)
+        foreign=public.splitlines()+lines('second')
+        for value in identifiers:oracle.private(value,foreign)
+        return rows,oracle.join(observed,first,restarted)
     except Exception:
         markers=['INITIALIZED','CONNECTED','accepted run','done (simulated)','not available yet','run unavailable',
                  'joined the game','Kicked for spamming',"Can't keep up",'not white-listed','not whitelisted','not on the whitelist','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
@@ -120,7 +166,9 @@ def hosted(base,plan,mode):
             failures=re.findall(r'\b(?:java|org|net|com)\.[a-zA-Z0-9.]{1,90}(?:Exception|Error)\b',log)
             print('categories',sorted(set(failures))[:12],flush=True)
         raise
-    finally:docker('down','-t','40')
+    finally:
+        try:docker('down','-t','40')
+        finally:keyfile.unlink(missing_ok=True)
 
 if __name__=='__main__':
     p=argparse.ArgumentParser()
@@ -142,8 +190,16 @@ if __name__=='__main__':
         clients()
         jar('client')
         sp.run(['docker','build','-t','cc-test','-'],input=b'FROM ubuntu:24.04\nRUN apt-get update && apt-get install -y python3 xvfb libegl1 libgl1 libgl1-mesa-dri libxrandr2 libxfixes3 libxcursor1 libxkbcommon0 libxxf86vm1 libxinerama1 libpulse0 libdbus-1-3 libx11-6 libxext6 libxrender1 libxi6 libxtst6 libasound2t64 libfreetype6 fonts-dejavu-core\n',check=True)
+        cost=None if a.case or a.mode or a.replay else measure(base)
         results=[]
+        chains={}
         for mode in sorted({r['mode'] for r in plan}):
-            results.extend(hosted(base,[r for r in plan if r['mode']==mode],mode))
+            rows,observed=hosted(base,[r for r in plan if r['mode']==mode],mode)
+            results.extend(rows)
+            chains.update(observed)
         oracle.compare(plan,results)
+        if cost is not None:
+            coverage=oracle.audit(chains,results,cost)
+            report=dict(version=1,drops=0,chains=chains,coverage=coverage,cost=cost)
+            (ROOT/'build/telemetry.json').write_text(json.dumps(report,separators=(',',':')))
         (ROOT/'build/observations.json').write_text(json.dumps(results))

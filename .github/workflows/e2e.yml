@@ -19,7 +19,7 @@ jobs:
           distribution: temurin
           java-version: '25'
       - run: python3 e2e/runtime.py
-      - run: ./gradlew --offline :fabric:jar
+      - run: ./gradlew --offline :fabric:jar :core:testClasses
       - run: python3 e2e/run.py --seed 17
       - run: sha256sum fabric/build/libs/cognitivecraft.jar > build/jar.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -27,5 +27,6 @@ jobs:
           name: evidence-${{ github.run_attempt }}
           path: |
             build/observations.json
+            build/telemetry.json
             build/jar.sha256
           if-no-files-found: error

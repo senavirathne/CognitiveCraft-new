@@ -83,6 +83,48 @@ class Controls(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'committed contract changed'):
                     limits.frozen_contracts(root, 'HEAD', paths)
 
+def example(rows):
+    from e2e import draw,oracle
+    planned={r['key']:r for r in draw.plan(17)}
+    chains={}
+    choices='work,organize,teach,address,identity,catalog,plan,history,share,strategy,freeText'
+    methods=dict(Domain='scope',Understanding='interpret',Knowledge='lookup',Resolver='resolve',
+                 Research='evaluate',Coordination='assign',Execution='execute')
+    def add(key,mode,owners,operation,run,trace,form='COMMAND',cancel=False):
+        sim=mode=='simulation'
+        flag=str(sim).lower()
+        events=[]
+        def decision(component,point,options,value,reason):
+            return ['Decision',component,point,options,value,reason,'1',flag]
+        events.append(decision('Lifecycle','admission','accept,reject','accept','NONE'))
+        events.append(decision('CognitiveCraft','operation',choices,operation,form))
+        events.append(decision('Composition','modeGuard','PRODUCTION,SIMULATION',mode.upper(),'SERVER'))
+        previous=None
+        parent=trace
+        for owner in owners:
+            preview=(previous,owner) in [('Resolver','Research'),('Research','Execution'),
+                                         ('Research','Coordination'),('Knowledge','Coordination')]
+            span=secrets.token_hex(32)
+            binding='SIMULATED' if sim else 'UNAVAILABLE'
+            events.append(decision('Composition','binding','UNAVAILABLE,SIMULATED',binding,owner))
+            events.append(['Span',span,parent,owner,'1',binding,methods[owner],'0','0.005',
+                           'ready' if sim else 'halt',flag,str(preview).lower()])
+            previous,parent=owner,span
+        if cancel:events.append(decision('Lifecycle','cancel','cancel,keep','cancel','CANCELLED'))
+        outcome='CANCELLED' if cancel else 'PREVIEW_COMPLETE' if sim else 'UNAVAILABLE'
+        reason='CANCELLED' if cancel else 'NONE' if sim else 'UNSUPPORTED_RUNTIME'
+        events.append(decision('Lifecycle','terminal','PREVIEW_COMPLETE,UNAVAILABLE,CANCELLED,INTERRUPTED,FAILED',outcome,reason))
+        events.append(decision('CognitiveCraft','finish','closed,fenced','closed',outcome))
+        restore=decision('Lifecycle','recover','restore,interrupt','restore',outcome)
+        chains[key]=dict(run=run,trace=trace,events=events,restore=restore)
+    for row in rows:
+        add(row['key'],row['mode'],row['owners'],planned[row['key']]['operation'],row['run'],row['trace'])
+    for mode in ('simulation','production'):
+        add('chat/'+mode,mode,['Understanding'],'freeText',secrets.token_hex(32),secrets.token_hex(32),'CHAT')
+    add('cancel/simulation','simulation',[],'strategy',secrets.token_hex(32),secrets.token_hex(32),cancel=True)
+    cost=dict(ticks=3600,on_ns=100000000,off_ns=20000000)
+    return dict(version=1,chains=chains,cost=cost,drops=0,coverage=oracle.audit(chains,rows,cost))
+
 class Hub:
     """A fake GitHub API holding one complete candidate."""
     JAR='f'*64
@@ -111,9 +153,10 @@ class Hub:
             if name in verify.EVIDENCE:
                 content={'jar.sha256':(self.JAR+'  fabric/build/libs/cognitivecraft.jar\n').encode()}
                 if name!='native':
-                    rows=[dict(key=r['key'],run=str(uuid.uuid4()),trace=str(uuid.uuid4()),owners=r['owners'],
+                    rows=[dict(key=r['key'],run=secrets.token_hex(32),trace=secrets.token_hex(32),owners=r['owners'],
                                mode=r['mode'],result=r['result'],source='client') for r in draw.plan(17)]
                     content['observations.json']=json.dumps(rows).encode()
+                    content['telemetry.json']=json.dumps(example(rows)).encode()
                 self.pack(run,content)
     def run(self,run,name,conclusion='success'):
         return dict(id=run,head_sha=self.sha,head_branch=verify.CANDIDATE,path='.github/workflows/%s.yml'%name,
@@ -196,9 +239,11 @@ class Verdict(unittest.TestCase):
         def tree(h,path,value):h.trees[h.commits[h.sha]][path]=value
         spec=limits.spec()
         def rows(h,name,edit):
-            data=h.rows(name);edit(data)
+            data=h.rows(name)
+            telemetry=json.dumps(example(data)).encode()
+            edit(data)
             h.pack(h.mine(name)[0]['id'],{'jar.sha256':(Hub.JAR+'  fabric/build/libs/cognitivecraft.jar\n').encode(),
-                                         'observations.json':json.dumps(data).encode()})
+                                         'observations.json':json.dumps(data).encode(),'telemetry.json':telemetry})
         def replay(h):
             h.zips[5000+h.mine('gameplay')[0]['id']]=h.zips[5000+h.mine('e2e')[0]['id']]
         def duplicate(d):
@@ -275,6 +320,70 @@ class Verdict(unittest.TestCase):
             with self.subTest(label):
                 hub=Hub();change(hub)
                 self.assertRaises(ValueError,hub.verify)
+    def test_telemetry(self):
+        hub=Hub()
+        rows=hub.rows('e2e')
+        report=example(rows)
+        coverage=report['coverage']
+        self.assertEqual(len(coverage['counts']),8)
+        self.assertEqual(len(coverage['unexercised']),38)
+        self.assertIn('Research.admission',coverage['unexercised'])
+        self.assertIn('Lifecycle.admission',coverage['counts'])
+        self.assertEqual(len(coverage['preview']),4)
+        self.assertEqual(len(report['chains']),111)
+        sample=next(r['key'] for r in rows if r['mode']=='simulation' and len(r['owners'])>2)
+        def setfield(i,j,value):
+            return lambda t,c:c['events'][i].__setitem__(j,value)
+        for name,fault in dict(
+            hidden=lambda t,c:t.update(note='chat'),
+            drop=lambda t,c:t.update(drops=1),
+            bad_version=lambda t,c:t.update(version=True),
+            duplicate_run=lambda t,c:c.update(run=t['chains']['chat/simulation']['run']),
+            trace=lambda t,c:c.update(trace='a'*64),
+            no_recovery=lambda t,c:c.pop('restore'),
+            replay=lambda t,c:c['events'].append(c['events'][0]),
+            hidden_stage=lambda t,c:c.update(extra='anything'),
+            skipped_chat=lambda t,c:t['chains'].pop('chat/production'),
+            skipped_cancel=lambda t,c:t['chains']['cancel/simulation']['events'].pop(-3),
+            cost=lambda t,c:t['cost'].update(on_ns=3620000000),
+            tiny=lambda t,c:t['cost'].update(ticks=1),
+            no_coverage=lambda t,c:t['coverage']['unexercised'].pop(),
+            counts=lambda t,c:t['coverage']['counts'].update(forged=1),
+            timing=setfield(4,8,'NaN'),bad_link=setfield(6,2,'b'*64),
+            repeated_span=lambda t,c:c['events'][6].__setitem__(1,c['events'][4][1]),
+            raw_id=setfield(4,1,'00000000-0000-0000-0000-000000000001'),
+            free_text=setfield(1,5,'unexpected text'),wrong_guard=setfield(2,5,'DRIVER'),
+            choices=setfield(1,3,'work'),wrong_mode=setfield(4,10,'false'),
+            missing_method=setfield(4,6,'none'),wrong_preview=setfield(4,11,'true'),
+            hidden_option=setfield(1,4,'unknown'),unversioned=setfield(1,6,'0'),
+            stale_terminal=setfield(-2,4,'REAL_COMPLETE')).items():
+            with self.subTest(name):
+                changed=copy.deepcopy(report)
+                fault(changed,changed['chains'][sample])
+                self.assertRaises(ValueError,verify.telemetry,changed,rows)
+        run=hub.mine('e2e')[0]['id']
+        archived=verify.entries(hub.zips[5000+run],verify.EVIDENCE['e2e'])
+        archived['telemetry.json']=b'{}'
+        hub.pack(run,archived)
+        self.assertRaises(ValueError,hub.verify)
+        del archived['telemetry.json']
+        hub.pack(run,archived)
+        self.assertRaises(ValueError,hub.verify)
+
+    def test_replayed_control(self):
+        for key in ('chat/simulation','cancel/simulation'):
+            with self.subTest(key):
+                hub=Hub()
+                def evidence(name):
+                    run=hub.mine(name)[0]['id']
+                    files=verify.entries(hub.zips[5000+run],verify.EVIDENCE[name])
+                    return run,files,json.loads(files['telemetry.json'])
+                run,files,game=evidence('gameplay')
+                game['chains'][key]=evidence('e2e')[2]['chains'][key]
+                files['telemetry.json']=json.dumps(game).encode()
+                hub.pack(run,files)
+                self.assertRaises(ValueError,hub.verify)
+
     def test_seed(self):
         from unittest.mock import patch
         real=verify.json_file
