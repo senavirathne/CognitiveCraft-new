@@ -7,7 +7,7 @@ def jar(kind):
     folder=ROOT/'build'/kind
     folder.mkdir(exist_ok=True,parents=True)
     src=ROOT/('e2e/client/ClientDriver.java' if client else 'fabric/src/gameTest/java/cc/ShellGameTests.java')
-    cp=[SDK/'client26.jar'] if client else []
+    cp=[SDK/'client26.jar'] if client else [ROOT/'fabric/build/libs/cognitivecraft.jar']
     cp+=common()+[SDK/'gametest.jar',*sorted((SDK/'lib').glob('*.jar'))]
     subprocess.run(['javac','-proc:none','-cp',os.pathsep.join(map(str,cp)),'-d',folder,src],check=True)
     if client:
@@ -50,8 +50,12 @@ def launch(kind,base,mode,port=25565,player='ProbeA'):
             (game/'whitelist.json').write_text(json.dumps(profiles))
         ip='0.0.0.0' if os.environ.get('CC_ISOLATED')=='1' else '127.0.0.1'
         (game/'server.properties').write_text(f'server-ip={ip}\nserver-port={port}\nonline-mode=false\nwhite-list=true\nenforce-secure-profile=false\nspawn-protection=0\nview-distance=3\nsimulation-distance=3\ngenerate-structures=false\nlevel-type=minecraft:flat\ndifficulty=peaceful\nmax-players=2\n')
-        if kind=='native':
+        if kind in ('native','timing'):
             for item in (SDK/'gametest.jar',ROOT/'build/native.jar'):shutil.copy(item,mods)
+        if kind=='timing':
+            with (game/'server.properties').open('a') as f:f.write('pause-when-empty-seconds=-1\n')
+            java.append('-Dcc.samples='+str(base/'samples.ns'))
+        if kind=='native':
             java+=['-Dfabric-api.gametest','-Dfabric-api.gametest.report-file='+str(base/'native.xml')]
         args=['-Xmx1536m','-Dcc.mode='+mode,'-Dcc.ticks=4','-cp',os.pathsep.join(map(str,server_cp())),'net.fabricmc.loader.impl.launch.knot.KnotServer','nogui']
     os.chdir(game)
