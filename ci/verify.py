@@ -5,10 +5,10 @@ ROOT=Path(__file__).resolve().parents[1]
 REPO=1500854954
 API='https://api.github.com/repos/senavirathne/CognitiveCraft-new/'
 CANDIDATE='claude/tender-johnson-cstoom'
-HANDOFF='eac6c0ceab40bb4ff0a49bdd6cca7cf6b4e88396'
+HANDOFF='7a798ee3d26911c1d47d223dd95af245863a9ed2'
 VERSION='cc-verdict-1'
 ED25519=bytes.fromhex('302a300506032b6570032100')
-EVIDENCE={'native':['jar.sha256'],'e2e':['jar.sha256','observations.json'],'gameplay':['jar.sha256','observations.json']}
+EVIDENCE={'native':['jar.sha256'],'e2e':['jar.sha256','observations.json','telemetry.json'],'gameplay':['jar.sha256','observations.json','telemetry.json']}
 FIELDS={'key','run','trace','owners','mode','result','source'}
 LIMIT=4_000_000
 # What a verdict does not prove. It is part of the signed content.
@@ -93,10 +93,19 @@ def observations(rows):
         need(expected is not None and row['key'] not in cases)
         need(all(row[k]==expected[k] for k in ('mode','result','owners')))
         for k in ('run','trace'):
-            need(isinstance(row[k],str) and str(uuid.UUID(row[k]))==row[k] and row[k] not in seen)
+            need(isinstance(row[k],str) and re.fullmatch(r'[a-f0-9]{64}',row[k]) and row[k] not in seen)
             seen.add(row[k])
         cases[row['key']]=[row['run'],row['trace']]
     return cases
+def telemetry(report,rows,seen=None):
+    from e2e import oracle
+    need(isinstance(report,dict) and set(report)=={'version','drops','chains','coverage','cost'})
+    need(type(report['version']) is int and report['version']==1)
+    need(type(report['drops']) is int and report['drops']==0)
+    actual=oracle.audit(report['chains'],rows,report['cost'],seen)
+    need(canonical(report['coverage'])==canonical(actual))
+    return dict(coverage=actual,cost=report['cost'],chains=len(report['chains']),drops=0)
+
 def numbered(name):
     # Deleting a run needs no more permission than cancelling one, so every run number must still be listed.
     # This cannot see a deleted newest run.
@@ -108,7 +117,7 @@ def numbered(name):
         page+=1
         need(page<=50)
     need(sorted(numbers)==list(range(1,listed['total_count']+1)))
-def suite(name,sha,jobs):
+def suite(name,sha,jobs,seen):
     path='.github/workflows/%s.yml'%name
     numbered(name)
     listed=get('actions/workflows/%s.yml/runs?branch=%s&head_sha=%s&per_page=100'%(name,urllib.parse.quote(CANDIDATE,safe=''),sha))
@@ -141,7 +150,10 @@ def suite(name,sha,jobs):
         jar=re.fullmatch(rb'([0-9a-f]{64})  fabric/build/libs/cognitivecraft\.jar\n',files['jar.sha256'])
         need(jar)
         result.update(evidence=digest,jar=jar.group(1).decode())
-        if 'observations.json' in files:result['cases']=observations(parse(files['observations.json']))
+        if 'observations.json' in files:
+            rows=parse(files['observations.json'])
+            result['cases']=observations(rows)
+            result['telemetry']=telemetry(parse(files['telemetry.json']),rows,seen)
     return result
 def candidate(sha,approved):
     need(get('git/ref/heads/'+CANDIDATE)['object']['sha']==sha)
@@ -156,13 +168,13 @@ def candidate(sha,approved):
     need(all(mode in ('100644','100755') for mode,_ in files.values()))
     suites=json_file('ci/suites.json')
     results={}
+    seen=set()
     for name,jobs in sorted(suites['suites'].items()):
-        results[name]=suite(name,sha,jobs)
+        results[name]=suite(name,sha,jobs,seen)
         if results[name] is None:return None
     jars={results[name]['jar'] for name in EVIDENCE}
     need(len(jars)==1 and results['e2e']['evidence']!=results['gameplay']['evidence'])
-    runs=[set(x[0] for x in results[name]['cases'].values()) for name in ('e2e','gameplay')]
-    need(results['e2e']['cases'].keys()==results['gameplay']['cases'].keys() and not runs[0]&runs[1])
+    need(results['e2e']['cases'].keys()==results['gameplay']['cases'].keys())
     return dict(version=VERSION,repository=REPO,ref=CANDIDATE,commit=sha,tree=root,handoff=HANDOFF,verifier=approved,
                 manifest=hashlib.sha256(canonical({p:b for p,(_,b) in files.items()})).hexdigest(),
                 blobs={p:files[p][1] for p in sorted(files) if p.split('/')[0] in ('.github','ci','e2e')},

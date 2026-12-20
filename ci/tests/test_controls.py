@@ -370,6 +370,20 @@ class Verdict(unittest.TestCase):
         hub.pack(run,archived)
         self.assertRaises(ValueError,hub.verify)
 
+    def test_replayed_control(self):
+        for key in ('chat/simulation','cancel/simulation'):
+            with self.subTest(key):
+                hub=Hub()
+                def evidence(name):
+                    run=hub.mine(name)[0]['id']
+                    files=verify.entries(hub.zips[5000+run],verify.EVIDENCE[name])
+                    return run,files,json.loads(files['telemetry.json'])
+                run,files,game=evidence('gameplay')
+                game['chains'][key]=evidence('e2e')[2]['chains'][key]
+                files['telemetry.json']=json.dumps(game).encode()
+                hub.pack(run,files)
+                self.assertRaises(ValueError,hub.verify)
+
     def test_seed(self):
         from unittest.mock import patch
         real=verify.json_file
