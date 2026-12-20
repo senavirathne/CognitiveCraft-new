@@ -11,6 +11,20 @@ public final class Types {
     public enum Component { Domain, Understanding, Knowledge, Resolver, Research, Coordination, Execution }
     public enum Phase { PENDING, ACTIVE, CLEANUP, CLOSING, RECONCILING, CLOSED, FENCED }
     public enum Form { COMMAND, CHAT }
+    public sealed interface Event permits Span, Decision {
+        int version();
+        String run();
+        String trace();
+        boolean simulated();
+    }
+    public record Span(int version,String run,String trace,String span,String parent,Component component,
+                       int depth,Binding binding,String choice,long ticks,double millis,String outcome,
+                       boolean simulated,boolean previewOnly) implements Event {}
+    public record Decision(int version,String run,String trace,String component,String point,
+                           List<String> options,String selection,String reason,int ruleVersion,
+                           boolean simulated) implements Event {
+        public Decision { options=List.copyOf(options); }
+    }
     public record PrincipalSource(UUID world, UUID principal, long epoch, Host host) {}
     public record Scope(UUID world, UUID principal, UUID domain, Mode mode) {}
     public record Envelope(Form form, String payload) {}

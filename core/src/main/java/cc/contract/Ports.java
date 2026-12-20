@@ -15,6 +15,12 @@ public final class Ports {
         CompletionStage<Ack> compareAndSet(Scope scope,Snapshot snapshot,long expected);
         void close();
     }
+    /** Offers never wait. A rejected or failed offer counts as one drop. */
+    public interface Telemetry {
+        byte[] key();
+        boolean offer(Event event);
+        void dropped();
+    }
     public interface Clock { long tick(); }
     public record Query(UUID actor,long revision) {}
     public record Permit(UUID actor,UUID intent) {}

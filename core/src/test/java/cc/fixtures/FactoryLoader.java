@@ -16,9 +16,19 @@ public final class FactoryLoader {
     }
     public static App open(ControlledHost h,Mode mode,int ticks){return open(h,mode,ticks,h);}
     public static App open(ControlledHost h,Mode mode,int ticks,Storage disk){
+        return bind(h,mode,ticks,disk,null);
+    }
+    public static App open(ControlledHost h,Mode mode,int ticks,Telemetry telemetry){
+        return bind(h,mode,ticks,h,Objects.requireNonNull(telemetry));
+    }
+    private static App bind(ControlledHost h,Mode mode,int ticks,Storage disk,Telemetry telemetry){
         try{
-            App app=(App)type().getMethod("bind",UUID.class,Host.class,Mode.class,int.class,Player.class,Storage.class)
-                .invoke(null,h.world,Host.DRIVER,mode,ticks,h,disk);
+            Class<?> factory=type();
+            App app=telemetry==null
+                ? (App)factory.getMethod("bind",UUID.class,Host.class,Mode.class,int.class,Player.class,Storage.class)
+                    .invoke(null,h.world,Host.DRIVER,mode,ticks,h,disk)
+                : (App)factory.getMethod("bind",UUID.class,Host.class,Mode.class,int.class,Player.class,Storage.class,Telemetry.class)
+                    .invoke(null,h.world,Host.DRIVER,mode,ticks,h,disk,telemetry);
             for(int i=0;i<10 && !app.ready();i++)app.tick();
             app.connect(h.a);app.connect(h.b);
             return app;
