@@ -15,7 +15,7 @@ import static cc.platform.Context.scope;
 import static cc.platform.Lifecycle.*;
 
 final class Root implements App {
-    private record Request(List<Component> route,Object input){}
+    private record Request(List<Component> route,Object input,String operation){}
     private record Entry(Scope scope,Status status){}
     private final UUID world;
     private final Host host;
@@ -28,7 +28,7 @@ final class Root implements App {
     // Runs before each clock read: steps an in-process clock. A server steps its own.
     private final Runnable hostTick;
     private final long origin;
-    private final Recorder recorder=new Recorder(false);
+    private final Recorder recorder;
     private final Map<UUID,PrincipalSource> connected=new HashMap<>();
     // Closed and fenced runs, oldest first.
     private final Map<UUID,Entry> history=new LinkedHashMap<>();
@@ -46,7 +46,8 @@ final class Root implements App {
     private boolean available,stopped,broken;
 
     Root(UUID world,Host host,Mode mode,int delay,Player player,Storage store,Clock clock,Runnable hostTick,
-         Composition.Graph graph){
+         Composition.Graph graph,Recorder recorder){
+        this.recorder=recorder;
         this.world=Objects.requireNonNull(world);
         this.host=Objects.requireNonNull(host);
         Objects.requireNonNull(mode);
@@ -88,8 +89,10 @@ final class Root implements App {
                 recoveryRevision=batch.revision();
                 for(var row:batch.rows()){
                     if(!world.equals(row.scope().world())||mode!=row.scope().mode())continue;
-                    if(row.status().terminal().isPresent())remember(row.scope(),row.status());
-                    else {
+                    if(row.status().terminal().isPresent()){
+                        remember(row.scope(),row.status());
+                        if(recorder!=null)recorder.recovered(row.status(),false);
+                    }else {
                         var old=row.status();
                         var terminal=end(Shell.INTERRUPTED,Reason.INTERRUPTED,old.stages());
                         var updated=transition(old.run(),old.trace(),Phase.CLOSED,old.stages(),0,terminal);
@@ -106,6 +109,7 @@ final class Root implements App {
                 var ack=recovering.join();
                 if(!match(row,ack)||!ack.committed())throw new IllegalStateException();
                 remember(row.scope(),row.status());
+                if(recorder!=null)recorder.recovered(row.status(),true);
                 recovering=null;
             }
             if(recovery.isEmpty())available=true;
@@ -155,7 +159,7 @@ final class Root implements App {
             require(envelope.form()!=Form.CHAT||raw.startsWith("@cc "));
             String text=raw.substring(4);
             require(!text.isBlank()&&bytes(text)<=512);
-            return new Request(List.of(Understanding),new Envelope(envelope.form(),text));
+            return new Request(List.of(Understanding),new Envelope(envelope.form(),text),"freeText");
         }
         String[] parts=raw.split(" ",-1);
         String operation,key="generic";
@@ -196,9 +200,10 @@ final class Root implements App {
             case "strategy" -> List.of(Understanding,Domain,Knowledge,Resolver,Research,Coordination,Execution);
             default -> throw new IllegalArgumentException();
         };
-        return new Request(route,route.getFirst()==Understanding?envelope:new Intent(Form.COMMAND,operation,key,args,false));
+        return new Request(route,route.getFirst()==Understanding?envelope:new Intent(Form.COMMAND,operation,key,args,false),operation);
     }
     private CompletionStage<Submission> reject(PrincipalSource source,Reason why){
+        if(recorder!=null)recorder.trace(UUID.randomUUID(),UUID.randomUUID()).rejected(why);
         reply(source,"request rejected: "+why);
         return CompletableFuture.completedFuture(new Rejected(why));
     }
@@ -267,6 +272,8 @@ final class Root implements App {
         final UUID id=UUID.randomUUID(),trace=UUID.randomUUID();
         final long start=tick,deadline=tick+400;
         final List<Component> route;
+        final String operation;
+        final Recorder.Trace events=recorder==null?null:recorder.trace(id,trace);
         final List<Stage> stages=new ArrayList<>();
         final CompletableFuture<Submission> submission=new CompletableFuture<>();
         Phase phase=Phase.PENDING;
@@ -285,7 +292,7 @@ final class Root implements App {
         boolean stopIssued;
         Run(PrincipalSource source,Request request){
             this.source=source;scope=scope(source,mode);
-            route=request.route();value=request.input();
+            route=request.route();value=request.input();operation=request.operation();
         }
         Status current(){
             return phase==Phase.FENCED?fenced(id,trace,stages,deadline-tick,fence):transition(id,trace,phase,stages,deadline-tick,null);
@@ -306,6 +313,7 @@ final class Root implements App {
             catch(RuntimeException ex){fail(Fence.STORAGE);}
         }
         void cancel(Reason why){
+            if(events!=null)events.cancelled(why);
             generation++;
             value=null;
             if(waiting==null){
@@ -314,7 +322,6 @@ final class Root implements App {
             }
             phase=Phase.CLEANUP;
             stages.add(pendingStage);
-            recorder.record(pendingStage,tick);
             stopReason=why;
             cleanup=new CleanupToken(id,generation,Math.min(tick+20,deadline-100));
             due=tick+1;
@@ -350,6 +357,7 @@ final class Root implements App {
         void publish(Status status){
             phase=Phase.CLOSED;
             remember(scope,status);
+            if(events!=null)events.terminal(status.terminal().orElseThrow());
             scheduler.release(source.principal(),this);
             reply(source,status.message());
         }
@@ -358,6 +366,7 @@ final class Root implements App {
             if(phase==Phase.FENCED&&fence!=Fence.UNAVAILABLE)return;
             scheduler.release(source.principal(),this);
             if(!accepted){
+                if(events!=null)events.rejected(Reason.STORAGE_UNAVAILABLE);
                 submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
                 reply(source,"request rejected: storage unavailable");
                 return;
@@ -365,6 +374,7 @@ final class Root implements App {
             // The fence frees the slot and stays queryable until a read or restart recovery resolves the stored row.
             phase=Phase.FENCED;
             fence=cause;
+            if(events!=null)events.fenced(cause);
             var status=current();
             remember(scope,status);
             reply(source,status.message());
@@ -437,6 +447,7 @@ final class Root implements App {
                     }
                     if(phase==Phase.CLOSING){publish(expected.status());return;}
                     phase=Phase.ACTIVE;accepted=true;due=tick+delay;
+                    if(events!=null)events.accepted(operation,value instanceof Envelope input?input.form():Form.COMMAND,host);
                     submission.complete(new Accepted(id));
                     reply(source,"accepted run "+id);
                     return;
@@ -452,14 +463,17 @@ final class Root implements App {
                 UUID link=i==0?trace:stages.getLast().output();
                 Context context=new Context(scope,source.epoch(),id,generation,deadline,
                     new Budget(start,deadline,120),i+1,link,tick,preview);
+                long started=events==null?0:System.nanoTime();
                 Step<?> step=waiting==null ? graph.invoke(owner,context,value)
                     : graph.continuation(waiting).pollWork(context,waiting);
+                long elapsed=events==null?0:System.nanoTime()-started;
                 Stage s=step.stage();
                 Binding binding=mode==Mode.SIMULATION?Binding.SIMULATED:Binding.UNAVAILABLE;
                 if(!link.equals(s.predecessor()) || s.sequence()!=i+1 || s.owner()!=owner || s.previewOnly()!=preview ||
                     s.binding()!=binding || s.output()==null || s.version()!=1 || s.output().equals(trace) ||
                     stages.stream().anyMatch(old->old.output().equals(s.output())))
                     throw new IllegalStateException("invalid stage");
+                if(events!=null)events.invoked(step,clock.tick()-origin-tick,elapsed);
                 if(step instanceof Waiting<?> pending){
                     Handle<?> handle=pending.handle();
                     if(mode!=Mode.SIMULATION || owner==Resolver || handle.owner()!=owner ||
@@ -473,7 +487,6 @@ final class Root implements App {
                 }
                 waiting=null;
                 stages.add(s);
-                recorder.record(s,tick);
                 if(step instanceof Halt<?> halt){
                     var failure=halt.failure();
                     if(failure.effects().certainty()==Certainty.UNCERTAIN){

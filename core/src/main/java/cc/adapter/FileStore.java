@@ -1,6 +1,8 @@
 package cc.adapter;
 
 import cc.contract.Ports.Storage;
+import cc.contract.Ports.Telemetry;
+import cc.platform.Recorder;
 import cc.contract.Types.*;
 import cc.contract.Outcomes.*;
 import cc.platform.Lifecycle;
@@ -8,6 +10,10 @@ import cc.platform.StorageWorker;
 import java.io.*;
 import java.nio.*;
 import java.nio.channels.FileChannel;
+import java.nio.channels.Channels;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.*;
 import java.nio.file.attribute.FileTime;
 import java.security.*;
@@ -26,7 +32,19 @@ public final class FileStore implements Storage {
     private static final int MAX_BYTES=65536;
     private static final int MAX_RUNS=8192,EXPIRY=MAX_RUNS/8;
     private static boolean runFile(Path path){return path.getFileName().toString().endsWith(".run");}
-    public FileStore(Path root){this.root=root.toAbsolutePath().normalize();}
+    private final Path telemetryDirectory;
+    private volatile Export export;
+    private CompletableFuture<Void> flushing,drain;
+    private boolean closing;
+    public FileStore(Path root){this(root,null);}
+    private FileStore(Path root,Path telemetryDirectory){
+        this.root=root.toAbsolutePath().normalize();
+        this.telemetryDirectory=telemetryDirectory;
+    }
+    public static FileStore server(Path world,Mode mode,String directory){
+        Path root=world.resolve("cognitivecraft").resolve(mode.name().toLowerCase(Locale.ROOT));
+        return new FileStore(root,directory==null?null:Path.of(directory));
+    }
     private static void uuid(DataOutputStream out,UUID id)throws IOException{
         out.writeLong(id.getMostSignificantBits());out.writeLong(id.getLeastSignificantBits());
     }
@@ -292,6 +310,10 @@ public final class FileStore implements Storage {
                 }
                 byte[] data=sealed(file);
                 if(data.length!=16)throw new IOException("invalid world identity");
+                if(telemetryDirectory!=null && export==null){
+                    try{export=new Export(root,telemetryDirectory);}
+                    catch(IOException|RuntimeException e){throw new IllegalArgumentException("invalid telemetry configuration");}
+                }
                 try(var in=new DataInputStream(new ByteArrayInputStream(data))){return uuid(in);}
             }
         });
@@ -299,5 +321,105 @@ public final class FileStore implements Storage {
     public CompletionStage<Ack> compareAndSet(Scope scope,Snapshot s,long expected){
         return worker.enqueue(()->write(scope,s,expected));
     }
-    public void close(){worker.close();}
+
+    // The release host can only use the sink opened by its own file worker.
+    public Recorder recorder(Mode mode){
+        return export==null?null:new Recorder(export,mode);
+    }
+    // Coalesce a tick's events into at most one bounded job, behind any durable writes.
+    public void flushTelemetry(){
+        Export out=export;
+        if(out!=null && !out.queue.isEmpty() && (flushing==null || flushing.isDone())){
+            flushing=worker.enqueue(()->{out.flush();return null;});
+        }
+    }
+    // An invalid configuration can surface on a late bind during a tick.
+    // Queue the finalizer behind any in-flight world() call, without waiting here.
+    public synchronized void beginClose(){
+        if(closing)return;
+        closing=true;
+        if(telemetryDirectory!=null){
+            drain=worker.enqueue(()->{
+                if(export!=null)export.finish();
+                return null;
+            });
+        }
+        worker.close();
+    }
+    public void close(){
+        beginClose();
+        // The server waits for its last batch only at SERVER_STOPPED.
+        if(drain==null)return;
+        try{drain.get(5,TimeUnit.SECONDS);}
+        catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+        catch(ExecutionException|TimeoutException failure){throw new IllegalStateException("telemetry shutdown failed");}
+    }
+    private static final class Export implements Telemetry {
+        private static final int CAPACITY=64;
+        private final ArrayBlockingQueue<Event> queue=new ArrayBlockingQueue<>(CAPACITY);
+        private final byte[] secret;
+        private final BufferedWriter writer;
+        private long drops;
+        private volatile boolean failed;
+
+        Export(Path root,Path directory)throws IOException{
+            // server() stores runs under <world>/cognitivecraft/<mode>.
+            Path world=root.getParent().getParent().toRealPath();
+            if(!directory.isAbsolute() || !directory.toRealPath().equals(directory)
+                    || directory.startsWith(world) || directory.startsWith(root.toRealPath()))
+                throw new IOException();
+            Path key=directory.resolve("key.bin");
+            var folder=privateAttributes(directory);
+            var file=privateAttributes(key);
+            if(!folder.isDirectory() || !file.isRegularFile() || !file.owner().equals(folder.owner())
+                    || !folder.owner().equals(Files.getOwner(root)) || file.size()!=32
+                    || !Files.getAttribute(key,"unix:nlink",LinkOption.NOFOLLOW_LINKS).equals(1))
+                throw new IOException();
+            try(var in=Files.newInputStream(key,READ,LinkOption.NOFOLLOW_LINKS)){
+                secret=in.readNBytes(33);
+                if(secret.length!=32)throw new IOException();
+            }
+            var restricted=PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
+            var channel=Files.newByteChannel(directory.resolve("events-"+UUID.randomUUID()+".tsv"),
+                Set.of(CREATE_NEW,WRITE,LinkOption.NOFOLLOW_LINKS),restricted);
+            writer=new BufferedWriter(Channels.newWriter(channel,StandardCharsets.UTF_8));
+        }
+        private static PosixFileAttributes privateAttributes(Path path)throws IOException{
+            var attrs=Files.readAttributes(path,PosixFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+            if(!PosixFilePermissions.fromString("rwx------").containsAll(attrs.permissions()))
+                throw new IOException();
+            return attrs;
+        }
+        public byte[] key(){return secret.clone();}
+        public boolean offer(Event event){return !failed && queue.offer(event);}
+        public void dropped(){drops++;}
+
+        private static String row(Event event){
+            return switch(event){
+                case Span s -> String.join("\t","Span",""+s.version(),s.run(),s.trace(),s.span(),s.parent(),
+                    s.component().name(),""+s.depth(),s.binding().name(),s.choice(),""+s.ticks(),""+s.millis(),
+                    s.outcome(),""+s.simulated(),""+s.previewOnly());
+                case Decision d -> String.join("\t","Decision",""+d.version(),d.run(),d.trace(),d.component(),
+                    d.point(),String.join(",",d.options()),d.selection(),d.reason(),""+d.ruleVersion(),""+d.simulated());
+            };
+        }
+        private void flush()throws IOException{
+            try{
+                for(int i=0;i<CAPACITY;i++){
+                    var event=queue.poll();
+                    if(event==null)break;
+                    writer.write(row(event));
+                    writer.write('\n');
+                }
+                writer.flush();
+            }catch(IOException e){failed=true;throw e;}
+        }
+        private void finish()throws IOException{
+            try(writer){
+                if(failed)throw new IOException();
+                flush();
+                writer.write("drops\t"+drops+"\n");
+            }finally{Arrays.fill(secret,(byte)0);}
+        }
+    }
 }

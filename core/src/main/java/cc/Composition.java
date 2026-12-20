@@ -7,6 +7,7 @@ import cc.contract.Continuation;
 import cc.contract.Types.*;
 import cc.contract.Outcomes.*;
 import cc.platform.Lifecycle;
+import cc.platform.Recorder;
 import cc.adapter.FileStore;
 import cc.adapter.HostClock;
 import static cc.contract.Types.Component.*;
@@ -24,14 +25,22 @@ public final class Composition {
     }
     // An in-process host: each App.tick() is one host tick. A server never composes one.
     public static App bind(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage){
-        if(host==Host.SERVER)throw new IllegalArgumentException("unregistered server adapter");
+        return bind(world,host,mode,ticks,player,storage,(Telemetry)null);
+    }
+    public static App bind(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage,Telemetry telemetry){
+        if(host!=Host.DRIVER)throw new IllegalArgumentException("unregistered server adapter");
         var clock=new HostClock();
-        return root(world,host,mode,ticks,player,storage,clock,clock::advance);
+        var recorder=telemetry==null?null:new Recorder(telemetry,mode);
+        return root(world,host,mode,ticks,player,storage,clock,clock::advance,recorder);
     }
     // A host that steps its own clock, such as a game server.
     public static App bind(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage,Clock clock){
-        if(host==Host.SERVER)requireServerAdapters(player,storage,clock);
-        return root(world,host,mode,ticks,player,storage,clock,()->{});
+        Recorder recorder=null;
+        if(host==Host.SERVER){
+            requireServerAdapters(player,storage,clock);
+            recorder=((FileStore)storage).recorder(mode);
+        }
+        return root(world,host,mode,ticks,player,storage,clock,()->{},recorder);
     }
     // CC-4: a server binds only its registered release adapters, in both modes, before it uses any.
     private static void requireServerAdapters(Player player,Storage storage,Clock clock){
@@ -41,16 +50,16 @@ public final class Composition {
     // FabricPlayer and ServerClock live in the fabric module, which core cannot import.
     private static boolean named(Object adapter,String type){return adapter!=null&&adapter.getClass().getName().equals(type);}
     private static App root(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage,
-                            Clock clock,Runnable hostTick){
+                            Clock clock,Runnable hostTick,Recorder recorder){
         if(ticks<1||ticks>20)throw new IllegalArgumentException("invalid delay");
-        return new Root(world,host,mode,ticks,player,storage,clock,hostTick,new Graph(mode));
+        return new Root(world,host,mode,ticks,player,storage,clock,hostTick,new Graph(mode),recorder);
     }
     public static App bindDriver(UUID world,Mode mode,int ticks,Player player,Storage storage,
                                  Map<Component,Object> ports){
         if(mode!=Mode.SIMULATION || ticks<1 || ticks>20)
             throw new IllegalArgumentException("invalid driver configuration");
         var clock=new HostClock();
-        return new Root(world,Host.DRIVER,mode,ticks,player,storage,clock,clock::advance,new Graph(ports));
+        return new Root(world,Host.DRIVER,mode,ticks,player,storage,clock,clock::advance,new Graph(ports),null);
     }
     public static void requireReal(Value input){
         if(input==null || input.simulated())throw new IllegalArgumentException("simulated value");

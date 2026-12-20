@@ -36,7 +36,7 @@ public final class Initializer implements DedicatedServerModInitializer {
         if(ticks<1||ticks>20)throw new IllegalArgumentException("invalid stage interval");
         ServerLifecycleEvents.SERVER_STARTING.register(server->{
             var path=server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
-            store=Composition.files(path.resolve("cognitivecraft").resolve(mode.name().toLowerCase(Locale.ROOT)));
+            store=FileStore.server(path,mode,System.getProperty("cc.telemetry"));
             identity=read();
             try{identity.get(5,TimeUnit.SECONDS);}
             catch(InterruptedException e){Thread.currentThread().interrupt();}
@@ -45,7 +45,12 @@ public final class Initializer implements DedicatedServerModInitializer {
         });
         ServerPlayConnectionEvents.JOIN.register((handler,sender,server)->{if(channel!=null)channel.join(handler);});
         ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->{if(channel!=null)channel.leave(handler);});
-        ServerTickEvents.END_SERVER_TICK.register(server->{if(channel!=null)channel.app.tick();else bind(server);});
+        ServerTickEvents.END_SERVER_TICK.register(server->{
+            if(channel!=null){
+                channel.app.tick();
+                store.flushTelemetry();
+            }else bind(server);
+        });
         ServerLifecycleEvents.SERVER_STOPPED.register(server->{
             if(channel!=null)channel.app.close();
             else if(store!=null)store.close();
@@ -82,6 +87,10 @@ public final class Initializer implements DedicatedServerModInitializer {
         catch(RuntimeException e){return CompletableFuture.failedFuture(e);}
     }
     private void bind(MinecraftServer server){
+        if(identity.isCompletedExceptionally() && identity.exceptionNow() instanceof IllegalArgumentException invalid){
+            store.beginClose();
+            throw invalid;
+        }
         if(identity.isDone()&&!identity.isCompletedExceptionally()){
             var world=identity.join();
             channel=new FabricPlayer(world);
