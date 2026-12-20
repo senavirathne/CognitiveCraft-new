@@ -22,8 +22,18 @@ jobs:
           java-version: '25'
       - run: python3 e2e/runtime.py
       - run: ./gradlew --offline check tier1
-      - run: python3 -m unittest discover -s ci/tests
-      - run: python3 -m unittest discover -s e2e/tests
+      - run: python3 -m ci.measure
+      - if: hashFiles('core/src/main/java/cc/Root.java') != ''
+        run: |
+          ./gradlew --offline :fabric:jar
+          sha256sum fabric/build/libs/cognitivecraft.jar > build/jar.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evidence-${{ github.run_attempt }}
+          path: |
+            build/jar.sha256
+            build/tests.json
+          if-no-files-found: error
   limits:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

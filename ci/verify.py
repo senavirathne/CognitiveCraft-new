@@ -8,7 +8,7 @@ CANDIDATE='claude/tender-johnson-cstoom'
 HANDOFF='7a798ee3d26911c1d47d223dd95af245863a9ed2'
 VERSION='cc-verdict-1'
 ED25519=bytes.fromhex('302a300506032b6570032100')
-EVIDENCE={'native':['jar.sha256'],'e2e':['jar.sha256','observations.json','telemetry.json'],'gameplay':['jar.sha256','observations.json','telemetry.json']}
+EVIDENCE={'fast':['jar.sha256','tests.json'],'native':['jar.sha256','tests.json'],'e2e':['jar.sha256','observations.json','telemetry.json'],'gameplay':['jar.sha256','observations.json','telemetry.json']}
 FIELDS={'key','run','trace','owners','mode','result','source'}
 LIMIT=4_000_000
 # What a verdict does not prove. It is part of the signed content.
@@ -99,12 +99,15 @@ def observations(rows):
     return cases
 def telemetry(report,rows,seen=None):
     from e2e import oracle
-    need(isinstance(report,dict) and set(report)=={'version','drops','chains','coverage','cost'})
+    need(isinstance(report,dict) and set(report)=={'version','drops','chains','coverage','cost','case_us'})
     need(type(report['version']) is int and report['version']==1)
     need(type(report['drops']) is int and report['drops']==0)
+    times=report['case_us']
+    need(type(times) is dict and set(times)=={row['key'] for row in rows})
+    need(all(type(us) is int and 0 < us <= 45*60*1_000_000 for us in times.values()))
     actual=oracle.audit(report['chains'],rows,report['cost'],seen)
     need(canonical(report['coverage'])==canonical(actual))
-    return dict(coverage=actual,cost=report['cost'],chains=len(report['chains']),drops=0)
+    return dict(coverage=actual,cost=report['cost'],case_us=times,chains=len(report['chains']),drops=0)
 
 def numbered(name):
     # Deleting a run needs no more permission than cancelling one, so every run number must still be listed.
@@ -150,6 +153,10 @@ def suite(name,sha,jobs,seen):
         jar=re.fullmatch(rb'([0-9a-f]{64})  fabric/build/libs/cognitivecraft\.jar\n',files['jar.sha256'])
         need(jar)
         result.update(evidence=digest,jar=jar.group(1).decode())
+        if name in ('fast','native'):
+            sys.path.insert(0,str(ROOT))
+            from ci import measure
+            result.update(measure.validate(parse(files['tests.json']),name,sha,last['id'],last['run_attempt']))
         if 'observations.json' in files:
             rows=parse(files['observations.json'])
             result['cases']=observations(rows)
