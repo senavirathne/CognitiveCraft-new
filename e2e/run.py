@@ -30,6 +30,11 @@ def local(kind,base,mode):
                     if proc.poll() is not None:raise ValueError('server exited')
                     return 'Done (' in (base/'server.log').read_text(errors='replace')
                 wait(ready,180)
+                if kind=='timing':
+                    def measured():
+                        if proc.poll() is not None:raise ValueError('timing server exited')
+                        return (base/'samples.ns').is_file()
+                    wait(measured,120)
                 proc.communicate('stop\n',timeout=60)
                 if proc.returncode:raise ValueError('shutdown')
         finally:
@@ -107,16 +112,20 @@ def hosted(base,plan,mode):
         observed[key]=oracle.opaque(secret,run),oracle.opaque(secret,trace),owners(message)
         return observed[key]
     rows=[]
+    case_us={}
     clear={}
     try:
         start()
         for r in plan:
+            # Include client pacing and privacy observation in each wall-time measurement.
+            started=time.monotonic_ns()
             accepted=send('first','/cc request '+r['operation']+' example:probe','accepted run ')
             run=accepted.split('accepted run ')[1].split()[0]
             message=wait(lambda:next((x for x in lines('first') if run in x and r['result'] in x),None),30)
             oracle.private(run,lines('second'))
             if not re.fullmatch(r'[0-9a-f-]{36}',run):raise ValueError('run')
             token,trace,stages=observe(r['key'],run,message)
+            case_us[r['key']]=(time.monotonic_ns()-started)//1000
             rows.append(dict(key=r['key'],run=token,trace=trace,owners=stages,mode=mode,result=r['result'],source='client'))
         send('second','/cc status '+run,'run unavailable')
         send('first','ordinary message','ordinary message')
@@ -150,7 +159,7 @@ def hosted(base,plan,mode):
         restarted=oracle.exported(export,prior)
         foreign=public.splitlines()+lines('second')
         for value in identifiers:oracle.private(value,foreign)
-        return rows,oracle.join(observed,first,restarted)
+        return rows,oracle.join(observed,first,restarted),case_us
     except Exception:
         markers=['INITIALIZED','CONNECTED','accepted run','done (simulated)','not available yet','run unavailable',
                  'joined the game','Kicked for spamming',"Can't keep up",'not white-listed','not whitelisted','not on the whitelist','Disconnecting','lost connection','Connecting to','Setting user','Backend library',
@@ -183,8 +192,25 @@ if __name__=='__main__':
     if not plan:raise ValueError('unknown member')
     if a.replay and json.loads(a.replay.read_bytes()) not in plan:raise ValueError('replay mismatch')
     base=Path(tempfile.mkdtemp(dir=ROOT/'build'))
-    if a.quick or a.native:
-        local('native' if a.native else 'server',base,a.mode or 'simulation')
+    if a.native:
+        from ci import measure
+        if a.case or a.mode or a.replay or a.quick:raise ValueError('native requires both modes')
+        tests,samples={},{}
+        for mode in measure.MODES:
+            folder=base/mode
+            folder.mkdir()
+            local('native',folder,mode)
+            measure.xml_result(tests,folder/'native.xml',mode)
+            # GameTestServer skips normal tick pacing. Time the release callback on a fresh dedicated host.
+            timing=folder/'timing'
+            timing.mkdir()
+            started=time.monotonic_ns()
+            local('timing',timing,mode)
+            measure.record(tests,mode+'.timing',(time.monotonic_ns()-started)//1000)
+            samples[mode]=[int(n) for n in (timing/'samples.ns').read_text().splitlines()]
+        measure.write_report('native',tests,samples)
+    elif a.quick:
+        local('server',base,a.mode or 'simulation')
         print('isolated server check only')
     else:
         clients()
@@ -193,13 +219,15 @@ if __name__=='__main__':
         cost=None if a.case or a.mode or a.replay else measure(base)
         results=[]
         chains={}
+        case_us={}
         for mode in sorted({r['mode'] for r in plan}):
-            rows,observed=hosted(base,[r for r in plan if r['mode']==mode],mode)
+            rows,observed,elapsed=hosted(base,[r for r in plan if r['mode']==mode],mode)
             results.extend(rows)
             chains.update(observed)
+            case_us.update(elapsed)
         oracle.compare(plan,results)
         if cost is not None:
             coverage=oracle.audit(chains,results,cost)
-            report=dict(version=1,drops=0,chains=chains,coverage=coverage,cost=cost)
+            report=dict(version=1,drops=0,chains=chains,coverage=coverage,cost=cost,case_us=case_us)
             (ROOT/'build/telemetry.json').write_text(json.dumps(report,separators=(',',':')))
         (ROOT/'build/observations.json').write_text(json.dumps(results))

@@ -25,5 +25,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: evidence-${{ github.run_attempt }}
-          path: build/jar.sha256
+          path: |
+            build/jar.sha256
+            build/tests.json
           if-no-files-found: error

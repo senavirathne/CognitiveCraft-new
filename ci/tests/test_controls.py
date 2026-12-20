@@ -123,7 +123,8 @@ def example(rows):
         add('chat/'+mode,mode,['Understanding'],'freeText',secrets.token_hex(32),secrets.token_hex(32),'CHAT')
     add('cancel/simulation','simulation',[],'strategy',secrets.token_hex(32),secrets.token_hex(32),cancel=True)
     cost=dict(ticks=3600,on_ns=100000000,off_ns=20000000)
-    return dict(version=1,chains=chains,cost=cost,drops=0,coverage=oracle.audit(chains,rows,cost))
+    return dict(version=1,chains=chains,cost=cost,drops=0,coverage=oracle.audit(chains,rows,cost),
+                case_us={r['key']:100 for r in rows})
 
 class Hub:
     """A fake GitHub API holding one complete candidate."""
@@ -152,7 +153,13 @@ class Hub:
                             for j,n in enumerate(jobs)]
             if name in verify.EVIDENCE:
                 content={'jar.sha256':(self.JAR+'  fabric/build/libs/cognitivecraft.jar\n').encode()}
-                if name!='native':
+                if name in ('fast','native'):
+                    from ci import measure
+                    tests={k:['passed',1200] for k in measure.expected(name)}
+                    samples={} if name=='fast' else {'simulation':[300]*600,'production':[202]*600}
+                    content['tests.json']=json.dumps(dict(sha=self.sha,run=run,attempt=1,suite=name,
+                                                          tests=tests,samples=samples)).encode()
+                else:
                     rows=[dict(key=r['key'],run=secrets.token_hex(32),trace=secrets.token_hex(32),owners=r['owners'],
                                mode=r['mode'],result=r['result'],source='client') for r in draw.plan(17)]
                     content['observations.json']=json.dumps(rows).encode()
@@ -218,6 +225,66 @@ class Verdict(unittest.TestCase):
         self.assertEqual(sorted(content['suites']),['e2e','fast','gameplay','native'])
         self.assertEqual(len(content['suites']['e2e']['cases']),108)
         self.assertEqual(content,hub.verify())
+    def test_required_reports(self):
+        h=Hub()
+        suites=h.verify()['suites']
+        self.assertEqual(len(suites['native']['tests']),8)
+        self.assertEqual(suites['native']['ticks']['simulation']['p99'],300)
+        self.assertIn('cc.RecoveryTest.CT06Files(Path)',suites['fast']['tests'])
+        self.assertIn('test_controls.Verdict.test_required_reports',suites['fast']['tests'])
+        self.assertIn('test_harness.Observations.test_chat',suites['fast']['tests'])
+        from ci import measure
+        tag='<testcase name="method" classname="a" time="0.002">{}</testcase>'
+        for child in ('<skipped/>','<failure/>','<error/>','<system-out>unsafe</system-out>'):
+            data=io.StringIO('<testsuite>'+tag.format(child)+'</testsuite>')
+            self.assertRaises(ValueError,measure.xml_result,{},data)
+        data=io.StringIO('<testsuite>'+tag.format('')*2+'</testsuite>')
+        self.assertRaises(ValueError,measure.xml_result,{},data)
+
+        cases=['<testcase classname="minecraft:empty" name="minecraft:always_pass" time="0.0"/>']
+        cases.extend(f'<testcase classname="fabric-gametest-api-v1:empty" name="cc_tests:shell_game_tests_{name}" time="0.013"/>'
+                     for name in ('refused','registered'))
+        def parse(rows):
+            data=io.StringIO('<testsuite><testsuite>'+''.join(rows)+'</testsuite></testsuite>')
+            tests={}
+            measure.xml_result(tests,data,'simulation')
+            return tests
+        self.assertEqual(parse(cases)['simulation.registered'],['passed',13000])
+        for bad in [cases[1:],cases+[cases[0]],cases[:-1]+[cases[-1].replace('registered','unknown')],
+                    [c.replace('minecraft:empty','other') for c in cases],
+                    [c.replace('0.013','NaN') for c in cases]]:
+            self.assertRaises(ValueError,parse,bad)
+
+    def test_test_evidence_rejections(self):
+        def changed(name,edit):
+            hub=Hub()
+            run=hub.mine(name)[0]['id']
+            files=verify.entries(hub.zips[5000+run],verify.EVIDENCE[name])
+            data=json.loads(files['tests.json'])
+            edit(data)
+            files['tests.json']=json.dumps(data).encode()
+            hub.pack(run,files)
+            return hub
+        def sample(n):
+            return [100000000]*200+[n]*400
+        for name in ('native','fast'):
+            for edit in [lambda d:d.update(attempt=True), lambda d:d.update(sha='b'*40),
+                         lambda d:d.update(run=0),lambda d:d.update(suite='other'),
+                         lambda d:d.update(free_text='canary'),lambda d:d['tests'].popitem(),
+                         lambda d:d['tests'].update(extra=['passed',1]),
+                         lambda d:next(iter(d['tests'].values())).__setitem__(0,'skipped'),
+                         lambda d:next(iter(d['tests'].values())).__setitem__(1,-1),
+                         lambda d:next(iter(d['tests'].values())).__setitem__(1,True)]:
+                self.assertRaises(ValueError,changed(name,edit).verify)
+        for ticks in [sample(0),sample(-1),sample(True),sample(100.1),sample(1)[1:],sample(1)+[2],
+                      sample(2000000),sample(1)[:-5]+[10000000]*5]:
+            self.assertRaises(ValueError,changed('native',lambda d:d['samples'].update(production=ticks)).verify)
+        self.assertRaises(ValueError,changed('native',lambda d:d['samples'].pop('production')).verify)
+        self.assertRaises(ValueError,changed('native',lambda d:d['samples'].update(production=d['samples']['simulation'])).verify)
+        self.assertRaises(ValueError,changed('fast',lambda d:d.update(samples={'production':[1]})).verify)
+        ok=changed('native',lambda d:d['samples'].update(production=sample(1999999))).verify()
+        self.assertEqual(ok['suites']['native']['ticks']['production']['mean'],1999999)
+
     def test_paging(self):
         def crowd(h):
             h.runs['fast'].extend(dict(h.run(1000+i,'fast'),head_sha='b'*40,head_branch='main') for i in range(150))
@@ -244,6 +311,10 @@ class Verdict(unittest.TestCase):
             edit(data)
             h.pack(h.mine(name)[0]['id'],{'jar.sha256':(Hub.JAR+'  fabric/build/libs/cognitivecraft.jar\n').encode(),
                                          'observations.json':json.dumps(data).encode(),'telemetry.json':telemetry})
+        def change_jar(h, value):
+            run=h.mine('native')[0]['id']
+            files=verify.entries(h.zips[5000+run],verify.EVIDENCE['native'])
+            h.pack(run,dict(files,**{'jar.sha256':value.encode()}))
         def replay(h):
             h.zips[5000+h.mine('gameplay')[0]['id']]=h.zips[5000+h.mine('e2e')[0]['id']]
         def duplicate(d):
@@ -297,8 +368,8 @@ class Verdict(unittest.TestCase):
             artifact_origin_fork=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0]['workflow_run'].update(head_repository_id=2),
             artifact_digest=lambda h:h.artifacts[h.mine('e2e')[0]['id']][0].update(digest='sha256:'+'0'*64),
             extra_entry=lambda h:h.pack(h.mine('native')[0]['id'],{'jar.sha256':b'x','other':b'y'}),
-            jar_format=lambda h:h.pack(h.mine('native')[0]['id'],{'jar.sha256':(Hub.JAR+' cognitivecraft.jar\n').encode()}),
-            jar_mismatch=lambda h:h.pack(h.mine('native')[0]['id'],{'jar.sha256':('e'*64+'  fabric/build/libs/cognitivecraft.jar\n').encode()}),
+            jar_format=lambda h:change_jar(h,Hub.JAR+' cognitivecraft.jar\n'),
+            jar_mismatch=lambda h:change_jar(h,'e'*64+'  fabric/build/libs/cognitivecraft.jar\n'),
             replayed_evidence=replay,
             shared_runs=share,
             missing_member=lambda h:rows(h,'e2e',lambda d:d.pop()),
@@ -354,6 +425,9 @@ class Verdict(unittest.TestCase):
             raw_id=setfield(4,1,'00000000-0000-0000-0000-000000000001'),
             free_text=setfield(1,5,'unexpected text'),wrong_guard=setfield(2,5,'DRIVER'),
             choices=setfield(1,3,'work'),wrong_mode=setfield(4,10,'false'),
+            missing_time=lambda t,c:t['case_us'].pop(sample),
+            invalid_time=lambda t,c:t['case_us'].update({sample:False}),
+            uncovered_time=lambda t,c:t['case_us'].update(extra=123),
             missing_method=setfield(4,6,'none'),wrong_preview=setfield(4,11,'true'),
             hidden_option=setfield(1,4,'unknown'),unversioned=setfield(1,6,'0'),
             stale_terminal=setfield(-2,4,'REAL_COMPLETE')).items():
