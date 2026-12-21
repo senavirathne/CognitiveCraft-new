@@ -36,10 +36,14 @@ cc.LimitsTest.CT16FairProgress()
 cc.OutcomesTest.CT07()
 cc.OutcomesTest.CT07Blockers()
 cc.RecoveryTest.CT06()
+cc.RecoveryTest.CT06AllOwnersRecover()
 cc.RecoveryTest.CT06Corruption(Path)
 cc.RecoveryTest.CT06CursorAndProcess(Path)
 cc.RecoveryTest.CT06Files(Path)
 cc.RecoveryTest.CT06LostTerminalAck()
+cc.RecoveryTest.CT06PublicationAcrossProcesses(Path)
+cc.RecoveryTest.CT06RejectedStartKeepsHistory()
+cc.RecoveryTest.CT06ReserveHistoryBeforeWrite()
 cc.RecoveryTest.CT06WriteStates()
 cc.ScopeTest.CT04()
 cc.ScopeTest.CT04Recovery()
@@ -70,6 +74,8 @@ test_controls.Jobs.test_ready
 test_controls.Jobs.test_sign
 test_controls.Jobs.test_sign_rejections
 test_controls.Jobs.test_unpinned
+test_controls.Verdict.test_client_controls
+test_controls.Verdict.test_client_order
 test_controls.Verdict.test_complete
 test_controls.Verdict.test_entries
 test_controls.Verdict.test_event
@@ -81,6 +87,7 @@ test_controls.Verdict.test_required_reports
 test_controls.Verdict.test_retry
 test_controls.Verdict.test_seed
 test_controls.Verdict.test_signature
+test_controls.Verdict.test_strategy_links
 test_controls.Verdict.test_telemetry
 test_controls.Verdict.test_test_evidence_rejections
 test_harness.Observations.test_chat

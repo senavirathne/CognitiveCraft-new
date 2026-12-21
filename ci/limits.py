@@ -18,7 +18,7 @@ def source(path,text):
     for name in owners:
         if '/'+name+'/' in path and any('cc.'+peer+'.' in text for peer in owners-{name}):
             raise ValueError('sibling dependency')
-HANDOFF = '7a798ee3d26911c1d47d223dd95af245863a9ed2'
+HANDOFF = '3905b1223f31c0ba08b645443c85bafda2e46a8b'
 
 def frozen_contracts(root, head, contracts):
     def git(*args):
