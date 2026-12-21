@@ -84,6 +84,8 @@
     "e2e/draw.py",
     "e2e/scenarios.json",
     "e2e/client/ClientDriver.java",
+    "e2e/client/HostObserver.java",
+    "e2e/controls.py",
     "e2e/tests/test_harness.py",
     "fabric/src/gameTest/java/cc/ShellGameTests.java",
     "fabric/src/gameTest/resources/fabric.mod.json",

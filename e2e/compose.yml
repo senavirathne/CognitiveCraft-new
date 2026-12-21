@@ -26,7 +26,7 @@ services:
   server:
     <<: *process
     image: cc-test
-    environment: {<<: *env, CC_KIND: server}
+    environment: {<<: *env, CC_KIND: "${CC_SERVER_KIND:-server}"}
     volumes: ["${JAVA_HOME}:/jdk:ro","${CC_DIR}/server:/run/cc","${CC_DIR}/app:/app:ro"]
   first:
     <<: *process

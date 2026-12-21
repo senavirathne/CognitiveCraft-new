@@ -27,6 +27,7 @@ jobs:
           name: evidence-${{ github.run_attempt }}
           path: |
             build/observations.json
+            build/controls.json
             build/telemetry.json
             build/jar.sha256
           if-no-files-found: error
