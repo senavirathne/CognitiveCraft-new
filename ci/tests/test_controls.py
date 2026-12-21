@@ -126,6 +126,27 @@ def example(rows):
     return dict(version=1,chains=chains,cost=cost,drops=0,coverage=oracle.audit(chains,rows,cost),
                 case_us={r['key']:100 for r in rows})
 
+def client_example(sha,name,run):
+    def ids():
+        return [secrets.token_hex(32),secrets.token_hex(32)]
+    def mode(sim):
+        def row(route):
+            run,trace=ids()
+            owners=route.split()
+            return dict(run=run,trace=trace,owners=owners if sim else owners[:1],
+                        result='done (simulated)' if sim else 'not available yet: '+owners[0])
+        def inventory(stock):
+            return dict(row('Domain Knowledge Resolver Coordination Execution'),
+                        before=stock,after=stock,confirmed=0,receipts=0)
+        return dict(prefilled=inventory(2),empty=inventory(0),
+                    reconnect=dict(row('Understanding Domain Knowledge Resolver Research Coordination Execution'),
+                        active_at_leave=True,old_replies=0,foreign_replies=0,foreign_suggestions=0,
+                        foreign_denials=4,owner_suggestion=True,session_changed=True),
+                    chat=dict(public=2,blank_rejected=1,blank_source='client',addressed=1,direct=1,
+                        addressed_ids=ids(),direct_ids=ids()))
+    return dict(version=1,sha=sha,suite=name,run=run,attempt=1,
+                modes=dict(production=mode(False),simulation=mode(True)))
+
 class Hub:
     """A fake GitHub API holding one complete candidate."""
     JAR='f'*64
@@ -161,7 +182,8 @@ class Hub:
                                                           tests=tests,samples=samples)).encode()
                 else:
                     rows=[dict(key=r['key'],run=secrets.token_hex(32),trace=secrets.token_hex(32),owners=r['owners'],
-                               mode=r['mode'],result=r['result'],source='client') for r in draw.plan(17)]
+                               mode=r['mode'],result=r['result'],source='client') for r in sorted(draw.plan(17),key=lambda item:item['mode'])]
+                    content['controls.json']=verify.canonical(client_example(self.sha,name,run))
                     content['observations.json']=json.dumps(rows).encode()
                     content['telemetry.json']=json.dumps(example(rows)).encode()
                 self.pack(run,content)
@@ -217,6 +239,78 @@ class Hub:
             return verify.candidate(self.sha,self.main)
 
 class Verdict(unittest.TestCase):
+    def test_client_controls(self):
+        hub=Hub()
+        qualified=hub.verify()['suites']
+        for name in ('e2e','gameplay'):
+            self.assertEqual(qualified[name]['controls']['modes']['simulation']['prefilled']['before'],2)
+            self.assertEqual(qualified[name]['controls']['modes']['production']['reconnect']['foreign_denials'],4)
+        run=hub.mine('gameplay')[0]['id']
+        files=verify.entries(hub.zips[5000+run],verify.EVIDENCE['gameplay'])
+        original=verify.parse(files['controls.json'])
+        other=qualified['e2e']['controls']['modes']['production']
+        for label,fault in dict(
+            missing=lambda c,m:m.pop('empty'),
+            credited=lambda c,m:m['prefilled'].update(confirmed=1),
+            receipt=lambda c,m:m['empty'].update(receipts=1),
+            moved=lambda c,m:m['empty'].update(after=2),
+            swapped=lambda c,m:m['prefilled'].update(before=0,after=0),
+            same_session=lambda c,m:m['reconnect'].update(session_changed=False),
+            not_held=lambda c,m:m['reconnect'].update(active_at_leave=False),
+            obsolete=lambda c,m:m['reconnect'].update(old_replies=1),
+            foreign=lambda c,m:m['reconnect'].update(foreign_replies=1),
+            suggestions=lambda c,m:m['reconnect'].update(foreign_suggestions=1),
+            missing_denial=lambda c,m:m['reconnect'].update(foreign_denials=3),
+            no_positive=lambda c,m:m['reconnect'].update(owner_suggestion=False),
+            wrong_type=lambda c,m:m['reconnect'].update(owner_suggestion=1),
+            wrong_route=lambda c,m:m['empty'].update(owners=['Execution']),
+            replay=lambda c,m:m['prefilled'].update(run=other['prefilled']['run']),
+            reused=lambda c,m:m['empty'].update(trace=m['reconnect']['run']),
+            matrix=lambda c,m:m['prefilled'].update(trace=hub.rows('gameplay')[0]['trace']),
+            raw=lambda c,m:m['empty'].update(text='canary'),
+            chat=lambda c,m:m['chat'].update(public=1),
+            direct=lambda c,m:m['chat'].update(direct_ids=m['chat']['addressed_ids']),
+            blank=lambda c,m:m['chat'].update(blank_rejected=0),
+            source=lambda c,m:m['chat'].update(blank_source='envelope'),
+            suite=lambda c,m:c.update(suite='e2e'),
+            other_run=lambda c,m:c.update(run=run+1),
+            same_tree=lambda c,m:c.update(sha='1'*40),
+            retry=lambda c,m:c.update(attempt=2),
+            mode=lambda c,m:c['modes'].pop('production')
+        ).items():
+            with self.subTest(label):
+                bad=copy.deepcopy(original)
+                fault(bad,bad['modes']['simulation'])
+                files['controls.json']=verify.canonical(bad)
+                hub.pack(run,files)
+                self.assertRaises(ValueError,hub.verify)
+        del files['controls.json']
+        hub.pack(run,files)
+        self.assertRaises(ValueError,hub.verify)
+
+    def test_strategy_links(self):
+        hub=Hub()
+        rows=hub.rows('e2e')
+        report=example(rows)
+        key=next(r['key'] for r in rows if len(r['owners'])==7)
+        def spans(data):
+            return [e for e in data['chains'][key]['events'] if e[0]=='Span']
+        self.assertEqual([e[6] for e in spans(report)],
+                         ['interpret','scope','lookup','resolve','evaluate','assign','execute'])
+        verify.telemetry(report,rows)
+        for stage,index,wrong in [(4,6,'research'),(5,6,'coordinate'),(5,2,spans(report)[3][1])]:
+            with self.subTest(stage=stage,field=index):
+                bad=copy.deepcopy(report)
+                spans(bad)[stage][index]=wrong
+                self.assertRaises(ValueError,verify.telemetry,bad,rows)
+
+    def test_client_order(self):
+        hub=Hub()
+        rows=hub.rows('e2e')
+        self.assertEqual(len(verify.observations(rows)),108)
+        rows[0],rows[1]=rows[1],rows[0]
+        self.assertRaises(ValueError,verify.observations,rows)
+
     def test_complete(self):
         hub=Hub()
         content=hub.verify()
@@ -310,7 +404,8 @@ class Verdict(unittest.TestCase):
             telemetry=json.dumps(example(data)).encode()
             edit(data)
             h.pack(h.mine(name)[0]['id'],{'jar.sha256':(Hub.JAR+'  fabric/build/libs/cognitivecraft.jar\n').encode(),
-                                         'observations.json':json.dumps(data).encode(),'telemetry.json':telemetry})
+                                         'observations.json':json.dumps(data).encode(),'telemetry.json':telemetry,
+                                         'controls.json':verify.canonical(client_example(h.sha,name,h.mine(name)[0]['id']))})
         def change_jar(h, value):
             run=h.mine('native')[0]['id']
             files=verify.entries(h.zips[5000+run],verify.EVIDENCE['native'])

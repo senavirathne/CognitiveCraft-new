@@ -64,15 +64,16 @@ def measure(base):
     from ci.verify import parse
     return parse(path.read_bytes())
 
-def hosted(base,plan,mode):
+def hosted(base,plan,mode,extra=False):
     private=base/mode
     app=private/'app'
     for part in ['first','second','server','app/e2e','app/build','app/ci','app/fabric/build/libs']:
         (private/part).mkdir(parents=True,exist_ok=True)
     for name in ['e2e/launch.py','e2e/runtime.py','ci/requirements.json','fabric/build/libs/cognitivecraft.jar','build/client.jar']:
         shutil.copy(ROOT/name,app/name)
+    if extra:shutil.copy(ROOT/'build/observer.jar',app/'build/observer.jar')
     shutil.copytree(SDK,app/'build/sdk',copy_function=os.link)
-    env=os.environ|dict(CC_MODE=mode,CC_UID=str(os.getuid()),CC_GID=str(os.getgid()),CC_DIR=str(private))
+    env=os.environ|dict(CC_MODE=mode,CC_SERVER_KIND='observer' if extra else 'server',CC_UID=str(os.getuid()),CC_GID=str(os.getgid()),CC_DIR=str(private))
     def docker(*args):
         sp.run(['docker','compose','-f',ROOT/'e2e/compose.yml',*args],check=True,env=env,stdout=sp.DEVNULL)
     def lines(who):
@@ -116,6 +117,9 @@ def hosted(base,plan,mode):
     clear={}
     try:
         start()
+        if extra:
+            from e2e.controls import exercise
+            return exercise(private,mode,docker,send,lines,wait,observe)
         for r in plan:
             # Include client pacing and privacy observation in each wall-time measurement.
             started=time.monotonic_ns()
@@ -230,4 +234,11 @@ if __name__=='__main__':
             coverage=oracle.audit(chains,results,cost)
             report=dict(version=1,drops=0,chains=chains,coverage=coverage,cost=cost,case_us=case_us)
             (ROOT/'build/telemetry.json').write_text(json.dumps(report,separators=(',',':')))
+            jar('observer')
+            controls={mode:hosted(base/'controls',[],mode,extra=True) for mode in ('production','simulation')}
+            # Local rehearsals cannot provide the identity of a hosted evidence archive.
+            envelope=dict(version=1,modes=controls,suite=os.getenv('GITHUB_WORKFLOW','local'),
+                          sha=os.getenv('GITHUB_SHA','local'),run=int(os.getenv('GITHUB_RUN_ID','0')),
+                          attempt=int(os.getenv('GITHUB_RUN_ATTEMPT','0')))
+            (ROOT/'build/controls.json').write_text(json.dumps(envelope))
         (ROOT/'build/observations.json').write_text(json.dumps(results))

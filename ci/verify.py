@@ -5,10 +5,10 @@ ROOT=Path(__file__).resolve().parents[1]
 REPO=1500854954
 API='https://api.github.com/repos/senavirathne/CognitiveCraft-new/'
 CANDIDATE='claude/tender-johnson-cstoom'
-HANDOFF='7a798ee3d26911c1d47d223dd95af245863a9ed2'
+HANDOFF='3905b1223f31c0ba08b645443c85bafda2e46a8b'
 VERSION='cc-verdict-1'
 ED25519=bytes.fromhex('302a300506032b6570032100')
-EVIDENCE={'fast':['jar.sha256','tests.json'],'native':['jar.sha256','tests.json'],'e2e':['jar.sha256','observations.json','telemetry.json'],'gameplay':['jar.sha256','observations.json','telemetry.json']}
+EVIDENCE={'fast':['jar.sha256','tests.json'],'native':['jar.sha256','tests.json'],'e2e':['jar.sha256','observations.json','telemetry.json','controls.json'],'gameplay':['jar.sha256','observations.json','telemetry.json','controls.json']}
 FIELDS={'key','run','trace','owners','mode','result','source'}
 LIMIT=4_000_000
 # What a verdict does not prove. It is part of the signed content.
@@ -86,6 +86,9 @@ def observations(rows):
     need(json_file('ci/suites.json')['seed']==[17])
     plan={r['key']:r for r in draw.plan(17)}
     need(isinstance(rows,list) and len(rows)==len(plan))
+    # The runner groups the seeded draw by mode and preserves order within each group.
+    need([r.get('key') if type(r) is dict else None for r in rows]==
+         [r['key'] for r in sorted(plan.values(),key=lambda item:item['mode'])])
     cases,seen={},set()
     for row in rows:
         need(isinstance(row,dict) and set(row)==FIELDS and row['source']=='client')
@@ -108,6 +111,49 @@ def telemetry(report,rows,seen=None):
     actual=oracle.audit(report['chains'],rows,report['cost'],seen)
     need(canonical(report['coverage'])==canonical(actual))
     return dict(coverage=actual,cost=report['cost'],case_us=times,chains=len(report['chains']),drops=0)
+
+def client_controls(data,name,sha,run,attempt,seen):
+    """Compare the separate host and client observations with fixed, independent expectations."""
+    from e2e.oracle import identifier
+    def exact(obj,fields):
+        need(type(obj) is dict and set(obj)==set(fields.split()))
+    def identities(pair):
+        need(type(pair) is list and len(pair)==2)
+        for item in pair:
+            need(identifier(item) and item not in seen)
+            seen.add(item)
+
+    exact(data,'version suite sha run attempt modes')
+    need(canonical({k:v for k,v in data.items() if k!='modes'})==
+         canonical(dict(version=1,suite=name,sha=sha,run=run,attempt=attempt)))
+    exact(data['modes'],'production simulation')
+    for mode,observations in data['modes'].items():
+        exact(observations,'prefilled empty reconnect chat')
+        for label in ('prefilled','empty','reconnect'):
+            item=observations[label]
+            need(type(item) is dict)
+            identities([item.get('run'),item.get('trace')])
+            if label=='reconnect':
+                owners=['Understanding','Domain','Knowledge','Resolver','Research','Coordination','Execution']
+                expected=dict(active_at_leave=True,old_replies=0,foreign_replies=0,foreign_suggestions=0,
+                              foreign_denials=4,owner_suggestion=True,session_changed=True)
+            else:
+                owners=['Domain','Knowledge','Resolver','Coordination','Execution']
+                stock=2 if label=='prefilled' else 0
+                expected=dict(before=stock,after=stock,confirmed=0,receipts=0)
+            if mode=='production':
+                owners=owners[:1]
+            result='done (simulated)' if mode=='simulation' else 'not available yet: '+owners[0]
+            expected.update(run=item['run'],trace=item['trace'],owners=owners,result=result)
+            need(canonical(item)==canonical(expected))
+        chat=observations['chat']
+        need(type(chat) is dict)
+        for field in ('addressed_ids','direct_ids'):
+            identities(chat.get(field))
+        need(chat.get('blank_source')=='client')
+        counts={k:v for k,v in chat.items() if k not in ('addressed_ids','direct_ids','blank_source')}
+        need(canonical(counts)==canonical(dict(public=2,blank_rejected=1,addressed=1,direct=1)))
+    return data
 
 def numbered(name):
     # Deleting a run needs no more permission than cancelling one, so every run number must still be listed.
@@ -161,6 +207,8 @@ def suite(name,sha,jobs,seen):
             rows=parse(files['observations.json'])
             result['cases']=observations(rows)
             result['telemetry']=telemetry(parse(files['telemetry.json']),rows,seen)
+            result['controls']=client_controls(parse(files['controls.json']),name,sha,
+                                                last['id'],last['run_attempt'],seen)
     return result
 def candidate(sha,approved):
     need(get('git/ref/heads/'+CANDIDATE)['object']['sha']==sha)

@@ -4,14 +4,18 @@ from runtime import ROOT,SDK,common,server_cp
 
 def jar(kind):
     client=kind=='client'
+    observer=kind=='observer'
     folder=ROOT/'build'/kind
     folder.mkdir(exist_ok=True,parents=True)
-    src=ROOT/('e2e/client/ClientDriver.java' if client else 'fabric/src/gameTest/java/cc/ShellGameTests.java')
+    src=ROOT/('e2e/client/ClientDriver.java' if client else
+              'e2e/client/HostObserver.java' if observer else 'fabric/src/gameTest/java/cc/ShellGameTests.java')
     cp=[SDK/'client26.jar'] if client else [ROOT/'fabric/build/libs/cognitivecraft.jar']
     cp+=common()+[SDK/'gametest.jar',*sorted((SDK/'lib').glob('*.jar'))]
     subprocess.run(['javac','-proc:none','-cp',os.pathsep.join(map(str,cp)),'-d',folder,src],check=True)
     if client:
         (folder/'fabric.mod.json').write_text(json.dumps(dict(schemaVersion=1,id='cc_driver',version='1.0.0',environment='client',entrypoints=dict(client=['cc.client.ClientDriver']))))
+    elif observer:
+        (folder/'fabric.mod.json').write_text(json.dumps(dict(schemaVersion=1,id='cc_observer',version='1.0.0',environment='server',entrypoints=dict(server=['cc.HostObserver']))))
     else:shutil.copy(ROOT/'fabric/src/gameTest/resources/fabric.mod.json',folder)
     subprocess.run(['jar','cf',ROOT/f'build/{kind}.jar','-C',folder,'.'],check=True)
 
@@ -43,6 +47,9 @@ def launch(kind,base,mode,port=25565,player='ProbeA'):
         if os.environ.get('CC_ISOLATED')=='1':
             if kind=='server':
                 java.append('-Dcc.telemetry='+str(base/'telemetry'))
+            elif kind=='observer':
+                shutil.copy(ROOT/'build/observer.jar',mods)
+                java.append('-Dcc.observations='+str(base/'witness'))
             profiles=[]
             for name in ('ProbeA','ProbeB'):
                 raw=__import__('hashlib').md5(('OfflinePlayer:'+name).encode()).digest()
@@ -57,7 +64,7 @@ def launch(kind,base,mode,port=25565,player='ProbeA'):
             java.append('-Dcc.samples='+str(base/'samples.ns'))
         if kind=='native':
             java+=['-Dfabric-api.gametest','-Dfabric-api.gametest.report-file='+str(base/'native.xml')]
-        args=['-Xmx1536m','-Dcc.mode='+mode,'-Dcc.ticks=4','-cp',os.pathsep.join(map(str,server_cp())),'net.fabricmc.loader.impl.launch.knot.KnotServer','nogui']
+        args=['-Xmx1536m','-Dcc.mode='+mode,'-Dcc.ticks=20' if kind=='observer' else '-Dcc.ticks=4','-cp',os.pathsep.join(map(str,server_cp())),'net.fabricmc.loader.impl.launch.knot.KnotServer','nogui']
     os.chdir(game)
     os.execvp('java',java+args)
 
