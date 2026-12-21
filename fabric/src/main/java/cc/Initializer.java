@@ -44,7 +44,10 @@ public final class Initializer implements DedicatedServerModInitializer {
             bind(server);
         });
         ServerPlayConnectionEvents.JOIN.register((handler,sender,server)->{if(channel!=null)channel.join(handler);});
-        ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->{if(channel!=null)channel.leave(handler);});
+        // Disconnect can arrive on Netty. A stopped server may execute tasks inline.
+        ServerPlayConnectionEvents.DISCONNECT.register((handler,server)->server.execute(()->{
+            if(server.isSameThread()&&channel!=null)channel.leave(handler);
+        }));
         ServerTickEvents.END_SERVER_TICK.register(server->{
             if(channel!=null){
                 channel.app.tick();
@@ -52,7 +55,9 @@ public final class Initializer implements DedicatedServerModInitializer {
             }else bind(server);
         });
         ServerLifecycleEvents.SERVER_STOPPED.register(server->{
-            if(channel!=null)channel.app.close();
+            var closing=channel;
+            channel=null;
+            if(closing!=null)closing.app.close();
             else if(store!=null)store.close();
         });
         CommandRegistrationCallback.EVENT.register((dispatcher,access,environment)->
@@ -93,8 +98,10 @@ public final class Initializer implements DedicatedServerModInitializer {
         }
         if(identity.isDone()&&!identity.isCompletedExceptionally()){
             var world=identity.join();
-            channel=new FabricPlayer(world);
-            channel.app=Composition.bind(world,Host.SERVER,mode,ticks,channel,store,new ServerClock(server));
+            // Until binding succeeds, shutdown must close the store directly.
+            var playerChannel=new FabricPlayer(world);
+            playerChannel.app=Composition.bind(world,Host.SERVER,mode,ticks,playerChannel,store,new ServerClock(server));
+            channel=playerChannel;
             // Players who joined while the shell was unbound. Before the server starts there is no player list.
             var players=server.getPlayerList();
             if(players!=null)for(var player:players.getPlayers())channel.join(player.connection);

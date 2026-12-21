@@ -30,19 +30,19 @@ final class Root implements App {
     private final long origin;
     private final Recorder recorder;
     private final Map<UUID,PrincipalSource> connected=new HashMap<>();
+    private static final int HOT_LIMIT=64;
     // Closed and fenced runs, oldest first.
-    private final Map<UUID,Entry> history=new LinkedHashMap<>();
+    private final SequencedMap<UUID,Entry> history=new LinkedHashMap<>();
     private final Scheduler<Run> scheduler=new Scheduler<>();
     private final Thread thread=Thread.currentThread();
     private final Queue<Snapshot> recovery=new ArrayDeque<>();
-    // Runs fenced while storage was unavailable. They keep reading their stored row until a read settles them.
-    private final List<Run> unresolved=new ArrayList<>();
+    // Each retry owns a non-evictable fence in history, so there are at most HOT_LIMIT.
+    private final List<Run> unresolved=new ArrayList<>(HOT_LIMIT);
     private CompletableFuture<ReadResult> pages;
     private CompletableFuture<Ack> recovering;
     // tick counts the bound clock from its reading at bind.
     private long tick,recoveryRevision=-1;
     private static final long RECOVERY_LIMIT=400,READ_RETRY=20;
-    private static final int UNRESOLVED_LIMIT=16;
     private boolean available,stopped,broken;
 
     Root(UUID world,Host host,Mode mode,int delay,Player player,Storage store,Clock clock,Runnable hostTick,
@@ -62,9 +62,19 @@ final class Root implements App {
     private void confined(){
         if(Thread.currentThread()!=thread||stopped)throw new IllegalStateException();
     }
+    private boolean hasRoom(){
+        // Every scheduled run, even a pending start, may still need a permanent fence.
+        int protectedSlots=scheduler.size();
+        for(var entry:history.values())if(entry.status().phase()!=Phase.CLOSED)protectedSlots++;
+        return protectedSlots<HOT_LIMIT;
+    }
     private void remember(Scope scope,Status status){
-        history.put(status.run(),new Entry(scope,status));
-        if(history.size()<=64)return;
+        history.putLast(status.run(),new Entry(scope,status));
+        trimHistory();
+    }
+    private void trimHistory(){
+        // Pending starts reserve capacity but only an accepted start displaces a closed result.
+        if(history.size()+scheduler.count(run->run.accepted)<=HOT_LIMIT)return;
         // A fence is an unresolved fact, so only closed runs are evicted.
         for(var it=history.values().iterator();it.hasNext();){
             if(it.next().status().phase()==Phase.CLOSED){it.remove();return;}
@@ -130,8 +140,8 @@ final class Root implements App {
         hostTick.run();
         tick=clock.tick()-origin;
         if(!available){recover();return;}
-        scheduler.slice(Run::advance);
         unresolved.removeIf(Run::settle);
+        scheduler.slice(Run::advance);
     }
     public void close(){confined();stopped=true;connected.clear();store.close();}
     public void connect(PrincipalSource who){
@@ -214,6 +224,7 @@ final class Root implements App {
         Request request;
         if(input==null)return reject(source,Reason.REQUEST_INVALID);
         try{request=parse(input);}catch(IllegalArgumentException|IndexOutOfBoundsException ex){return reject(source,Reason.REQUEST_INVALID);}
+        if(!hasRoom())return reject(source,Reason.STORAGE_LIMIT_REACHED);
         Run run=new Run(source,request);
         if(!scheduler.admit(source.principal(),run))return reject(source,Reason.BUDGET_EXHAUSTED);
         try{run.write(transition(run.id,run.trace,Phase.ACTIVE,List.of(),400,null),0);}
@@ -356,9 +367,9 @@ final class Root implements App {
         }
         void publish(Status status){
             phase=Phase.CLOSED;
+            scheduler.release(source.principal(),this);
             remember(scope,status);
             if(events!=null)events.terminal(status.terminal().orElseThrow());
-            scheduler.release(source.principal(),this);
             reply(source,status.message());
         }
         void fail(Fence cause){
@@ -374,9 +385,9 @@ final class Root implements App {
             // The fence frees the slot and stays queryable until a read or restart recovery resolves the stored row.
             phase=Phase.FENCED;
             fence=cause;
-            if(events!=null)events.fenced(cause);
             var status=current();
             remember(scope,status);
+            if(events!=null)events.fenced(cause);
             reply(source,status.message());
         }
         void reconcile(){
@@ -419,7 +430,12 @@ final class Root implements App {
         /** Reads again for a run fenced while storage was unavailable. True once it needs no more reads. */
         boolean settle(){
             try{return readBack();}
-            catch(RuntimeException ex){return true;}
+            catch(RuntimeException ex){
+                if(phase!=Phase.FENCED||fence!=Fence.UNAVAILABLE)return true;
+                reread=null;
+                due=tick+READ_RETRY;
+                return false;
+            }
         }
         void advance(){
             try{
@@ -428,7 +444,7 @@ final class Root implements App {
                     if(!readBack()&&tick>=deadline){
                         // The budget ended with the stored row unread: fence, free the slot, and keep reading.
                         fail(Fence.UNAVAILABLE);
-                        if(unresolved.size()<UNRESOLVED_LIMIT)unresolved.add(this);
+                        unresolved.add(this);
                     }
                     return;
                 }
@@ -447,6 +463,7 @@ final class Root implements App {
                     }
                     if(phase==Phase.CLOSING){publish(expected.status());return;}
                     phase=Phase.ACTIVE;accepted=true;due=tick+delay;
+                    trimHistory();
                     if(events!=null)events.accepted(operation,value instanceof Envelope input?input.form():Form.COMMAND,host);
                     submission.complete(new Accepted(id));
                     reply(source,"accepted run "+id);
