@@ -38,8 +38,12 @@ final class Root implements App {
     private final Queue<Snapshot> recovery=new ArrayDeque<>();
     // Each retry owns a non-evictable fence in history, so there are at most HOT_LIMIT.
     private final List<Run> unresolved=new ArrayList<>(HOT_LIMIT);
-    private CompletableFuture<ReadResult> pages;
-    private CompletableFuture<Ack> recovering;
+    private CompletableFuture<ReadResult> pages,prefetched;
+    private record Closing(Snapshot row,CompletableFuture<Ack> ack){}
+    private final Queue<Closing> closing=new ArrayDeque<>();
+    private Set<UUID> reported=new HashSet<>();
+    private long retryAt,recoverBy=RECOVERY_LIMIT;
+    private int scanned;
     // tick counts the bound clock from its reading at bind.
     private long tick,recoveryRevision=-1;
     private static final long RECOVERY_LIMIT=400,READ_RETRY=20;
@@ -57,13 +61,13 @@ final class Root implements App {
         this.clock=Objects.requireNonNull(clock);
         this.hostTick=Objects.requireNonNull(hostTick);
         origin=clock.tick();
-        pages=store.read(Optional.empty(),0,64).toCompletableFuture();
+        readPage(0);
     }
     private void confined(){
         if(Thread.currentThread()!=thread||stopped)throw new IllegalStateException();
     }
     private boolean hasRoom(){
-        // Every scheduled run, even a pending start, may still need a permanent fence.
+        // Every scheduled run, even a pending start, may still need a fence.
         int protectedSlots=scheduler.size();
         for(var entry:history.values())if(entry.status().phase()!=Phase.CLOSED)protectedSlots++;
         return protectedSlots<HOT_LIMIT;
@@ -80,54 +84,97 @@ final class Root implements App {
             if(it.next().status().phase()==Phase.CLOSED){it.remove();return;}
         }
     }
-    private void recover(){
-        if(broken)return;
+    private void readPage(long cursor){
+        // Observe the original page future directly, including when the first page is
+        // also the last. Optional read-ahead never changes application state off-thread.
+        prefetched=null;
         try{
-            if(tick>=RECOVERY_LIMIT)throw new IllegalStateException("recovery deadline");
+            pages=store.read(Optional.empty(),cursor,HOT_LIMIT).toCompletableFuture();
+            if(recorder==null)prefetched=pages.thenCompose(first->{
+                if(!readable(first)||first.cursor()<0)return CompletableFuture.completedFuture(null);
+                return store.read(Optional.empty(),first.cursor(),HOT_LIMIT);
+            });
+        }catch(RuntimeException ex){pages=CompletableFuture.failedFuture(ex);}
+    }
+    private void rescan(){
+        // Restart only the inventory. A fresh read observes the outcome of prior CAS operations.
+        pages=prefetched=null;
+        recovery.clear();
+        closing.clear();
+        history.clear();
+        scanned=0;
+        recoveryRevision=-1;
+        retryAt=tick+READ_RETRY;
+    }
+    private void restore(Snapshot row,boolean interrupted){
+        remember(row.scope(),visible(row.status()));
+        if(history.size()>HOT_LIMIT){broken=true;return;}
+        if(recorder!=null && reported.size()<8192 && reported.add(row.status().run()))
+            recorder.recovered(row.status(),interrupted);
+    }
+    private void recover(){
+        if(broken||tick<retryAt)return;
+        if(retryAt!=0){
+            retryAt=0;
+            recoverBy=tick+RECOVERY_LIMIT;
+            readPage(0);
+        }
+        if(tick>recoverBy){rescan();return;}
+        try{
             if(pages!=null){
                 if(!pages.isDone())return;
-                var batch=pages.join();
-                if(batch.state()==ReadState.CONFLICT){
-                    recovery.clear();
-                    history.clear();
-                    recoveryRevision=-1;
-                    pages=store.read(Optional.empty(),0,64).toCompletableFuture();
-                    return;
+                var first=pages.join();
+                var results=List.of(first);
+                if(prefetched!=null && readable(first) && first.cursor()>=0){
+                    if(!prefetched.isDone())return;
+                    results=List.of(first,prefetched.join());
                 }
-                if(!readable(batch) || recoveryRevision>=0 && batch.revision()!=recoveryRevision)
-                    throw new IllegalStateException("invalid recovery page");
-                recoveryRevision=batch.revision();
-                for(var row:batch.rows()){
-                    if(!world.equals(row.scope().world())||mode!=row.scope().mode())continue;
-                    if(row.status().terminal().isPresent()){
-                        remember(row.scope(),row.status());
-                        if(recorder!=null)recorder.recovered(row.status(),false);
-                    }else {
+                for(var batch:results){
+                    if(batch.state()==ReadState.CORRUPT||batch.state()==ReadState.UNSUPPORTED_VERSION){
+                        broken=true;
+                        return;
+                    }
+                    if(!readable(batch)||recoveryRevision>=0 && batch.revision()!=recoveryRevision){
+                        rescan();
+                        return;
+                    }
+                    recoveryRevision=batch.revision();
+                    for(var row:batch.rows()){
+                        if(++scanned>8192){broken=true;return;}
+                        if(!world.equals(row.scope().world())||mode!=row.scope().mode())continue;
                         var old=row.status();
-                        var terminal=end(Shell.INTERRUPTED,Reason.INTERRUPTED,old.stages());
-                        var updated=transition(old.run(),old.trace(),Phase.CLOSED,old.stages(),0,terminal);
-                        if(recovery.size()>=8192)throw new IllegalStateException("recovery capacity");
-                        recovery.add(new Snapshot(row.scope(),row.epoch()+1,row.generation()+1,row.revision()+1,updated));
+                        if(old.terminal().isPresent()){
+                            restore(row,false);
+                            if(broken)return;
+                        }else{
+                            var terminal=end(Shell.INTERRUPTED,Reason.INTERRUPTED,old.stages());
+                            var updated=transition(old.run(),old.trace(),Phase.CLOSED,old.stages(),0,terminal);
+                            recovery.add(new Snapshot(row.scope(),row.epoch()+1,row.generation()+1,row.revision()+1,updated));
+                        }
                     }
                 }
-                pages=batch.cursor()<0?null:store.read(Optional.empty(),batch.cursor(),64).toCompletableFuture();
-                if(pages!=null)return;
+                long next=results.getLast().cursor();
+                if(next>=0){readPage(next);return;}
+                pages=prefetched=null;
             }
-            if(recovering!=null){
-                if(!recovering.isDone())return;
+            // Scan the entire revision before invalidating any cursor. Observe acknowledgements
+            // in publication order and keep at most one page of closures on the worker.
+            while(!closing.isEmpty() && closing.element().ack().isDone()){
+                var pending=closing.remove();
+                var ack=pending.ack().join();
+                if(!match(pending.row(),ack)||!ack.committed()){rescan();return;}
+                restore(pending.row(),true);
+            }
+            while(!recovery.isEmpty() && closing.size()<HOT_LIMIT && tick<recoverBy){
                 var row=recovery.remove();
-                var ack=recovering.join();
-                if(!match(row,ack)||!ack.committed())throw new IllegalStateException();
-                remember(row.scope(),row.status());
-                if(recorder!=null)recorder.recovered(row.status(),true);
-                recovering=null;
+                var ack=store.compareAndSet(row.scope(),row,row.revision()-1);
+                closing.add(new Closing(row,ack.toCompletableFuture()));
             }
-            if(recovery.isEmpty())available=true;
-            else{
-                var row=recovery.element();
-                recovering=store.compareAndSet(row.scope(),row,row.revision()-1).toCompletableFuture();
+            if(recovery.isEmpty() && closing.isEmpty()){
+                reported=null;
+                available=true;
             }
-        }catch(RuntimeException e){broken=true;}
+        }catch(RuntimeException ex){rescan();}
     }
     private static boolean readable(ReadResult page){
         return page.failure().isEmpty() && page.rows().size()<=64 &&
@@ -246,7 +293,7 @@ final class Root implements App {
     }
     public Status status(PrincipalSource who,UUID key){
         confined();
-        if(valid(who)){
+        if(ready()&&valid(who)){
             var run=scheduler.find(who.principal());
             if(run!=null&&run.accepted&&run.id.equals(key))return run.current();
             var stored=history.get(key);
@@ -256,7 +303,7 @@ final class Root implements App {
     }
     public Status cancel(PrincipalSource who,UUID key){
         confined();
-        if(valid(who)){
+        if(ready()&&valid(who)){
             var run=scheduler.find(who.principal());
             if(run!=null&&run.id.equals(key)&&run.phase==Phase.ACTIVE){
                 run.cancel(Reason.CANCELLED);
@@ -266,7 +313,7 @@ final class Root implements App {
     }
     public List<UUID> suggest(PrincipalSource who,boolean cancellable){
         confined();
-        if(!valid(who))return List.of();
+        if(!ready()||!valid(who))return List.of();
         List<UUID> ids=new ArrayList<>();
         var run=scheduler.find(who.principal());
         if(run!=null&&run.accepted&&(!cancellable||run.phase==Phase.ACTIVE))ids.add(run.id);
@@ -291,10 +338,11 @@ final class Root implements App {
         long generation=1,due,publication;
         boolean accepted;
         Object value;
-        Snapshot expected;
+        Snapshot expected,admission;
+        CompletableFuture<Ack> repair;
         CompletableFuture<Ack> ack;
         CompletableFuture<ReadResult> reread;
-        long readRevision=-1;
+        long readRevision=-1,readBy;
         Handle<?> waiting;
         Stage pendingStage;
         Fence fence;
@@ -337,14 +385,28 @@ final class Root implements App {
             cleanup=new CleanupToken(id,generation,Math.min(tick+20,deadline-100));
             due=tick+1;
         }
+        Effects distinct(Effects effects){
+            var receipts=List.copyOf(new LinkedHashSet<>(effects.receipts()));
+            if(receipts.size()==effects.receipts().size())return effects;
+            return new Effects(effects.certainty(),Math.min(effects.confirmed(),receipts.size()),
+                effects.remaining(),receipts);
+        }
+        void uncertain(Effects effects){
+            var owner=stages.getLast();
+            seal(new Terminal(Shell.INTERRUPTED,Optional.empty(),Reason.INTERRUPTED,
+                Optional.of(owner.owner()),owner.binding(),effects));
+        }
+        void lostCleanup(){
+            uncertain(new Effects(Certainty.UNCERTAIN,0,0,List.of()));
+        }
         void clean(){
-            if(tick>cleanup.deadline()){fail(Fence.CLEANUP);return;}
+            if(tick>cleanup.deadline()){lostCleanup();return;}
             if(tick<due)return;
             var port=graph.continuation(waiting);
             Step<?> result=stopIssued ? port.pollCleanup(cleanup,waiting) : port.stop(cleanup,waiting);
             stopIssued=true;
             if(result instanceof Waiting<?> pending){
-                if(!waiting.equals(pending.handle()) || tick>=cleanup.deadline()){fail(Fence.CLEANUP);return;}
+                if(!waiting.equals(pending.handle()) || tick>=cleanup.deadline()){lostCleanup();return;}
                 due=Math.min(cleanup.deadline(),Math.max(tick+1,pending.nextTick()));
                 return;
             }
@@ -356,25 +418,25 @@ final class Root implements App {
             }
             // A Ready work result carries no cleanup generation and may predate cancellation.
             if(!(result instanceof Halt<?> halt)){fail(Fence.CLEANUP);return;}
-            Effects effects=halt.failure().effects();
-            if(effects.certainty()==Certainty.UNCERTAIN){fail(Fence.UNCERTAIN);return;}
-            var receipts=List.copyOf(new LinkedHashSet<>(effects.receipts()));
-            if(receipts.size()!=effects.receipts().size())
-                effects=new Effects(effects.certainty(),Math.min(effects.confirmed(),receipts.size()),
-                    effects.remaining(),receipts);
+            Effects effects=distinct(halt.failure().effects());
+            if(effects.certainty()==Certainty.UNCERTAIN){uncertain(effects);return;}
             var shell=stopReason==Reason.CANCELLED?Shell.CANCELLED:Shell.FAILED;
             seal(new Terminal(shell,Optional.empty(),stopReason,Optional.of(waiting.owner()),Binding.SIMULATED,effects));
         }
         void publish(Status status){
-            phase=Phase.CLOSED;
+            var result=visible(status);
+            boolean notified=phase==Phase.FENCED;
+            phase=result.phase();
             scheduler.release(source.principal(),this);
-            remember(scope,status);
-            if(events!=null)events.terminal(status.terminal().orElseThrow());
-            reply(source,status.message());
+            remember(scope,result);
+            if(events!=null){
+                if(phase==Phase.CLOSED)events.terminal(status.terminal().orElseThrow());
+                else if(!notified)events.fenced(Fence.UNCERTAIN);
+            }
+            reply(source,result.message());
         }
         void fail(Fence cause){
-            // A fence is final, except one raised while storage was unavailable: a later read settles it.
-            if(phase==Phase.FENCED&&fence!=Fence.UNAVAILABLE)return;
+            if(phase==Phase.FENCED)return;
             scheduler.release(source.principal(),this);
             if(!accepted){
                 if(events!=null)events.rejected(Reason.STORAGE_UNAVAILABLE);
@@ -382,7 +444,11 @@ final class Root implements App {
                 reply(source,"request rejected: storage unavailable");
                 return;
             }
-            // The fence frees the slot and stays queryable until a read or restart recovery resolves the stored row.
+            // Release the scheduler, but keep the history reservation while durability is unknown.
+            if(cause==Fence.STORAGE||cause==Fence.UNAVAILABLE){
+                due=deadline;
+                unresolved.add(this);
+            }
             phase=Phase.FENCED;
             fence=cause;
             var status=current();
@@ -399,6 +465,7 @@ final class Root implements App {
             reread=read(0);
         }
         CompletableFuture<ReadResult> read(long cursor){
+            readBy=Math.max(deadline+READ_RETRY,tick+100);
             try{return store.read(Optional.of(scope),cursor,64).toCompletableFuture();}
             catch(RuntimeException ex){return CompletableFuture.failedFuture(ex);}
         }
@@ -408,7 +475,12 @@ final class Root implements App {
                 if(tick>=due)scan();
                 return false;
             }
-            if(!reread.isDone())return false;
+            if(!reread.isDone()){
+                // An orphaned read has no side effects. Leave room for its late response
+                // through the foreground deadline, then obtain a new authoritative view.
+                if(phase==Phase.FENCED && tick>=readBy){reread=null;due=tick+READ_RETRY;}
+                return false;
+            }
             var batch=reread.isCompletedExceptionally()?null:reread.join();
             reread=null;
             if(batch!=null&&batch.state()==ReadState.CONFLICT){scan();return false;}
@@ -418,24 +490,37 @@ final class Root implements App {
             readRevision=batch.revision();
             for(var snap:batch.rows()){
                 if(snap.scope().equals(scope)&&snap.status().run().equals(id)){
-                    if(snap.equals(expected))publish(snap.status());
-                    else fail(Fence.STORAGE);
-                    return true;
+                    if(snap.equals(expected)){publish(snap.status());return true;}
+                    if(phase!=Phase.FENCED){fail(Fence.STORAGE);return true;}
+                    // Reissue only the exact proposed close, and only over our own committed start.
+                    // Never redispatch the route or grant a fresh execution budget.
+                    if(snap.equals(admission))
+                        repair=store.compareAndSet(scope,expected,admission.revision()).toCompletableFuture();
+                    due=tick+READ_RETRY;
+                    return false;
                 }
             }
-            if(batch.cursor()<0){fail(Fence.STORAGE);return true;}
-            reread=read(batch.cursor());
-            return false;
-        }
-        /** Reads again for a run fenced while storage was unavailable. True once it needs no more reads. */
-        boolean settle(){
-            try{return readBack();}
-            catch(RuntimeException ex){
-                if(phase!=Phase.FENCED||fence!=Fence.UNAVAILABLE)return true;
-                reread=null;
+            if(batch.cursor()<0){
+                if(phase!=Phase.FENCED){fail(Fence.STORAGE);return true;}
                 due=tick+READ_RETRY;
                 return false;
             }
+            reread=read(batch.cursor());
+            return false;
+        }
+        boolean settle(){
+            try{
+                if(repair==null)return readBack();
+                if(!repair.isDone() && tick<due)return false;
+                var sent=repair;
+                repair=null;
+                if(sent.isDone()){
+                    var result=sent.join();
+                    if(match(expected,result)&&result.committed()){publish(expected.status());return true;}
+                }
+            }catch(RuntimeException ex){reread=null;}
+            due=tick+READ_RETRY;
+            return false;
         }
         void advance(){
             try{
@@ -444,7 +529,6 @@ final class Root implements App {
                     if(!readBack()&&tick>=deadline){
                         // The budget ended with the stored row unread: fence, free the slot, and keep reading.
                         fail(Fence.UNAVAILABLE);
-                        unresolved.add(this);
                     }
                     return;
                 }
@@ -462,6 +546,7 @@ final class Root implements App {
                         return;
                     }
                     if(phase==Phase.CLOSING){publish(expected.status());return;}
+                    admission=expected;
                     phase=Phase.ACTIVE;accepted=true;due=tick+delay;
                     trimHistory();
                     if(events!=null)events.accepted(operation,value instanceof Envelope input?input.form():Form.COMMAND,host);
@@ -506,13 +591,14 @@ final class Root implements App {
                 stages.add(s);
                 if(step instanceof Halt<?> halt){
                     var failure=halt.failure();
-                    if(failure.effects().certainty()==Certainty.UNCERTAIN){
-                        fail(Fence.UNCERTAIN);
+                    var effects=distinct(failure.effects());
+                    if(effects.certainty()==Certainty.UNCERTAIN){
+                        uncertain(effects);
                     }else if(binding==Binding.UNAVAILABLE){
                         finish(Shell.UNAVAILABLE,failure.reason());
                     }else{
                         seal(new Terminal(Shell.FAILED,Optional.of(failure.outcome()),failure.reason(),
-                            Optional.of(owner),binding,failure.effects()));
+                            Optional.of(owner),binding,effects));
                     }
                 }else if(step instanceof Ready<?> ready&&mode==Mode.SIMULATION&&ready.value() instanceof Value sample&&sample.simulated()){
                     value=sample;due=tick+delay;
@@ -520,7 +606,8 @@ final class Root implements App {
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);
             }catch(RuntimeException ex){
                 if(phase==Phase.ACTIVE)finish(Shell.FAILED,Reason.ACTION_FAILED);
-                else fail(phase==Phase.CLEANUP?Fence.CLEANUP:Fence.STORAGE);
+                else if(phase==Phase.CLEANUP)lostCleanup();
+                else fail(Fence.STORAGE);
             }
         }
     }

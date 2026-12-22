@@ -84,14 +84,39 @@ public final class FileStore implements Storage {
         }
         return buf.toByteArray();
     }
-    private static byte[] sealed(Path path)throws Exception{
-        if(!Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS)||Files.size(path)>MAX_BYTES)throw new IOException();
+    private static byte[] sealed(Path path)throws Exception{return sealed(path,MAX_BYTES);}
+    private static byte[] sealed(Path path,int limit)throws Exception{
+        if(!Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS)||Files.size(path)>limit)throw new IOException();
         byte[] all=Files.readAllBytes(path);
         if(all.length<=32)throw new IOException();
         byte[] payload=Arrays.copyOf(all,all.length-32);
         if(!MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(payload),
             Arrays.copyOfRange(all,payload.length,all.length)))throw new IOException();
         return payload;
+    }
+    private static void validate(Snapshot row)throws IOException{
+        var status=row.status();
+        if(status.stages().size()>7 || status.remaining()<0 || status.remaining()>400 ||
+                row.epoch()<0 || row.generation()<1)throw new IOException();
+        var previous=status.trace();
+        Set<UUID> outputs=new HashSet<>();
+        outputs.add(previous);
+        var binding=row.scope().mode()==Mode.SIMULATION?Binding.SIMULATED:Binding.UNAVAILABLE;
+        int sequence=0;
+        for(var step:status.stages()){
+            if(step.sequence()!=++sequence || step.version()!=1 || step.binding()!=binding ||
+                    !previous.equals(step.predecessor()) || !outputs.add(step.output()))throw new IOException();
+            previous=step.output();
+        }
+        if(status.terminal().isEmpty())return;
+        var end=status.terminal().get();
+        var effects=end.effects();
+        if(end.shell()==Shell.REAL_COMPLETE || effects.confirmed()<0 || effects.remaining()<0 ||
+                effects.receipts().size()>MAX_BYTES/16 ||
+                new HashSet<>(effects.receipts()).size()!=effects.receipts().size() ||
+                (end.last().isPresent() || !effects.equals(Lifecycle.NONE)) && status.stages().isEmpty() ||
+                effects.certainty()==Certainty.UNCERTAIN && (end.shell()!=Shell.INTERRUPTED ||
+                    end.reason()!=Reason.INTERRUPTED || end.last().isPresent()))throw new IOException();
     }
     private static Snapshot decode(Path path)throws Exception{
         try(var in=new DataInputStream(new ByteArrayInputStream(sealed(path)))){
@@ -126,8 +151,10 @@ public final class FileStore implements Storage {
                     terminal.owner(),terminal.binding(),new Effects(certainty,confirmed,remaining,receipts));
             }
             if(in.available()!=0 || revision!=(terminal==null?1:2))throw new IOException();
-            return new Snapshot(scope,epoch,generation,revision,Lifecycle.transition(id,trace,
+            var row=new Snapshot(scope,epoch,generation,revision,Lifecycle.transition(id,trace,
                 terminal==null?Phase.ACTIVE:Phase.CLOSED,stages,left,terminal));
+            validate(row);
+            return row;
         }
     }
     private static long revision(FileChannel channel)throws IOException{
@@ -141,14 +168,50 @@ public final class FileStore implements Storage {
     private ReadResult failed(ReadState state,Reason reason){
         return new ReadResult(List.of(),-1,Optional.of(reason),Math.max(0,generation),state);
     }
+    // Order of acknowledged publications, oldest first. Snapshots without an index
+    // (older worlds or a cut before acknowledgement) are still read and validated.
+    private LinkedHashSet<UUID> retained()throws Exception{
+        var ids=new LinkedHashSet<UUID>();
+        Path index=root.resolve("retained");
+        if(Files.notExists(index,LinkOption.NOFOLLOW_LINKS))return ids;
+        try(var in=new DataInputStream(new ByteArrayInputStream(sealed(index,MAX_RUNS*16+36)))){
+            if(in.readInt()!=1)throw new IOException("unknown inventory");
+            while(in.available()>0)if(!ids.add(uuid(in)))throw new IOException("duplicate run");
+        }
+        return ids;
+    }
+    private void save(Set<UUID> ids)throws Exception{
+        if(ids.size()>MAX_RUNS)throw new IOException("inventory capacity");
+        var buf=new ByteArrayOutputStream();
+        try(var out=new DataOutputStream(buf)){
+            out.writeInt(1);
+            for(var id:ids)uuid(out,id);
+        }
+        replace(root.resolve("retained"),buf.toByteArray());
+    }
+    private List<Path> inventory()throws Exception{
+        var files=new TreeSet<Path>();
+        try(var stream=Files.list(root)){
+            stream.filter(FileStore::runFile).limit(MAX_RUNS+1).forEach(files::add);
+        }
+        if(files.size()>MAX_RUNS)return new ArrayList<>(files);
+        var ordered=new ArrayList<Path>();
+        for(var id:retained()){
+            var path=root.resolve(id+".run");
+            if(!files.remove(path))throw new IOException("missing retained run");
+            ordered.add(path);
+        }
+        ordered.addAll(0,files);
+        return ordered;
+    }
     private ReadResult page(Optional<Scope> scope,long offset,int limit)throws IOException{
         Cursor cursor=offset==0?new Cursor(scope,0):cursors.remove(offset);
         if(cursor==null || !cursor.scope().equals(scope))
             return failed(ReadState.CONFLICT,Reason.STALE_OBSERVATION);
         if(offset==0 || page==null){
-            try(var stream=Files.list(root)){
-                page=stream.filter(FileStore::runFile).limit(MAX_RUNS+1).sorted().toList();
-            }
+            try{page=inventory();}
+            catch(FileSystemException error){throw error;}
+            catch(Exception invalid){return failed(ReadState.CORRUPT,Reason.ARTIFACT_INVALID);}
         }
         if(page.size()>MAX_RUNS)return failed(ReadState.UNAVAILABLE,Reason.STORAGE_LIMIT_REACHED);
         int index=cursor.offset();
@@ -174,7 +237,8 @@ public final class FileStore implements Storage {
         ReadState result=rows.isEmpty() && next<0 && offset==0?ReadState.MISSING:ReadState.FOUND;
         return new ReadResult(rows,next,Optional.empty(),generation,result);
     }
-    public CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit){
+    public synchronized CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit){
+        pending=null;
         return worker.enqueue(()->{
             if(limit<1||limit>64||offset<0)return failed(ReadState.CONFLICT,Reason.REQUEST_INVALID);
             try{
@@ -201,6 +265,13 @@ public final class FileStore implements Storage {
             expected,s.revision(),state);
     }
     private void replace(Path target,byte[] data)throws Exception{
+        publish(target,data);
+        syncDirectory();
+    }
+    private void syncDirectory()throws IOException{
+        try(var dir=FileChannel.open(root,READ)){dir.force(true);}
+    }
+    private void publish(Path target,byte[] data)throws Exception{
         Path temp=Files.createTempFile(root,"pending-",".tmp");
         try{
             var bytes=ByteBuffer.allocate(data.length+32).put(data)
@@ -210,7 +281,6 @@ public final class FileStore implements Storage {
                 channel.force(true);
             }
             Files.move(temp,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
-            try(var dir=FileChannel.open(root,READ)){dir.force(true);}
         }finally{Files.deleteIfExists(temp);}
     }
     private static void invalidate(FileChannel channel)throws IOException{
@@ -220,14 +290,17 @@ public final class FileStore implements Storage {
         channel.force(true);
     }
     private static boolean closed(Path run){
-        try{return decode(run).status().terminal().isPresent();}
+        try{
+            var status=decode(run).status();
+            return status.terminal().isPresent() && Lifecycle.visible(status).phase()==Phase.CLOSED;
+        }
         catch(Exception unreadable){return false;}
     }
     /**
      * The retention rule: a world and mode keep at most MAX_RUNS run files. A new run that finds the store full
      * expires the oldest closed runs by last write, EXPIRY at a time. Unresolved and unreadable rows never expire.
      */
-    private boolean room(FileChannel channel)throws IOException{
+    private boolean room(FileChannel channel,Set<UUID> retained)throws Exception{
         List<Path> runs;
         try(var stream=Files.list(root)){runs=stream.filter(FileStore::runFile).limit(MAX_RUNS+1).toList();}
         if(runs.size()<MAX_RUNS)return true;
@@ -243,58 +316,85 @@ public final class FileStore implements Storage {
         }
         if(expired.isEmpty())return false;
         invalidate(channel);
+        // Remove expiry obligations before deletion. A cut can leave an extra closed
+        // file to examine on the next pass, never a promised row that we deleted.
+        for(var run:expired)retained.remove(UUID.fromString(run.getFileName().toString().substring(0,36)));
+        save(retained);
         for(var run:expired)Files.delete(run);
         return true;
     }
-    private Ack write(Scope scope,Snapshot s,long expected){
-        var conflict=ack(s,expected,WriteState.CONFLICT);
-        Path target=root.resolve(s.status().run()+".run");
-        if(!scope.equals(s.scope()) || expected+1!=s.revision() ||
-                (expected==0?s.status().phase()!=Phase.ACTIVE:expected!=1||s.status().phase()!=Phase.CLOSED))
-            return conflict;
-        boolean publishing=false;
-        try{
-            Files.createDirectories(root);
-            try(var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
-                    var lock=channel.lock()){
-                if(Files.exists(target,LinkOption.NOFOLLOW_LINKS)){
-                    var old=decode(target);
-                    if(old.revision()!=expected || !old.scope().equals(scope) || old.status().terminal().isPresent()
-                        || old.generation()>s.generation() || old.epoch()>s.epoch()
-                        || !old.status().trace().equals(s.status().trace()))return conflict;
-                }else{
-                    if(expected!=0)return conflict;
-                    if(!room(channel))return ack(s,expected,WriteState.FAILED);
+    private record Write(Scope scope,Snapshot row,long expected){}
+    private final class Batch {
+        final List<Write> offers=new ArrayList<>();
+        final List<Ack> replies=new ArrayList<>();
+        boolean publishing;
+
+        Ack process(int index){
+            // Detach on the one file worker. Never hold the submission monitor during I/O.
+            if(index==0){
+                synchronized(FileStore.this){if(pending==this)pending=null;}
+                try{
+                    Files.createDirectories(root);
+                    try(var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
+                            var lock=channel.lock()){
+                        var ids=retained();
+                        for(var request:offers)replies.add(write(channel,ids,request));
+                        if(publishing){
+                            // Each snapshot has been forced and atomically renamed. Complete no
+                            // acknowledgement until both directory and inventory are durable.
+                            syncDirectory();
+                            save(ids);
+                        }
+                    }
+                }catch(java.nio.channels.OverlappingFileLockException busy){
+                    fail(WriteState.CONFLICT);
+                }catch(Exception error){
+                    fail(publishing?WriteState.UNCERTAIN:WriteState.FAILED);
                 }
-                if(s.status().terminal().isPresent()){
-                    var end=s.status().terminal().get();
-                    if(end.shell()==Shell.REAL_COMPLETE || end.effects().certainty()==Certainty.UNCERTAIN ||
-                            end.effects().confirmed()<0 || end.effects().remaining()<0 ||
-                            end.effects().receipts().size()>MAX_BYTES/16 ||
-                            (end.last().isPresent() || !end.effects().equals(Lifecycle.NONE)) && s.status().stages().isEmpty())
-                        return ack(s,expected,WriteState.FAILED);
-                }
-                byte[] data=encode(s);
-                if(data.length+32>MAX_BYTES || s.status().stages().size()>7
-                        || s.status().terminal().isPresent()!=(expected==1))
-                    return ack(s,expected,WriteState.FAILED);
-                // Invalidate readers before publication, including those running in another JVM.
-                invalidate(channel);
-                publishing=true;
-                replace(target,data);
-                return ack(s,expected,WriteState.COMMITTED);
             }
-        }catch(java.nio.channels.OverlappingFileLockException busy){
-            return conflict;
-        }catch(Exception error){
-            return ack(s,expected,publishing?WriteState.UNCERTAIN:WriteState.FAILED);
+            return replies.get(index);
+        }
+        void fail(WriteState state){
+            replies.clear();
+            for(var request:offers)replies.add(ack(request.row(),request.expected(),state));
+        }
+        Ack write(FileChannel channel,LinkedHashSet<UUID> ids,Write request)throws Exception{
+            var s=request.row();
+            var scope=request.scope();
+            long expected=request.expected();
+            var id=s.status().run();
+            var conflict=ack(s,expected,WriteState.CONFLICT);
+            Path target=root.resolve(id+".run");
+            if(!scope.equals(s.scope()) || expected+1!=s.revision() ||
+                    s.status().terminal().isPresent()!=(expected==1) ||
+                    (expected==0?s.status().phase()!=Phase.ACTIVE:expected!=1||s.status().phase()!=Phase.CLOSED))
+                return conflict;
+            validate(s);
+            byte[] data=encode(s);
+            if(data.length+32>MAX_BYTES)return ack(s,expected,WriteState.FAILED);
+            if(Files.exists(target,LinkOption.NOFOLLOW_LINKS)){
+                var old=decode(target);
+                if(old.revision()!=expected || !old.scope().equals(scope) || old.status().terminal().isPresent()
+                    || old.generation()>s.generation() || old.epoch()>s.epoch()
+                    || !old.status().trace().equals(s.status().trace()))return conflict;
+            }else{
+                if(expected!=0||ids.contains(id))return conflict;
+                if(!room(channel,ids))return ack(s,expected,WriteState.FAILED);
+            }
+            if(!publishing)invalidate(channel);
+            publishing=true;
+            publish(target,data);
+            ids.addLast(id);
+            return ack(s,expected,WriteState.COMMITTED);
         }
     }
+    private Batch pending;
     /**
      * The world identity kept beside the runs, created on first use, so it survives a moved server directory.
      * It is never created beside stored runs, which would then belong to no world.
      */
-    public CompletionStage<UUID> world(){
+    public synchronized CompletionStage<UUID> world(){
+        pending=null;
         return worker.enqueue(()->{
             Files.createDirectories(root);
             try(var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
@@ -302,7 +402,7 @@ public final class FileStore implements Storage {
                 Path file=root.resolve("world");
                 if(!Files.exists(file,LinkOption.NOFOLLOW_LINKS)){
                     try(var stream=Files.list(root)){
-                        if(stream.anyMatch(FileStore::runFile))throw new IOException("world identity missing beside stored runs");
+                        if(Files.exists(root.resolve("retained")) || stream.anyMatch(FileStore::runFile))throw new IOException("world identity missing beside stored runs");
                     }
                     var created=new ByteArrayOutputStream();
                     try(var out=new DataOutputStream(created)){uuid(out,UUID.randomUUID());}
@@ -318,8 +418,14 @@ public final class FileStore implements Storage {
             }
         });
     }
-    public CompletionStage<Ack> compareAndSet(Scope scope,Snapshot s,long expected){
-        return worker.enqueue(()->write(scope,s,expected));
+    public synchronized CompletionStage<Ack> compareAndSet(Scope scope,Snapshot s,long expected){
+        // Group only adjacent closures. Each offer still consumes its own worker slot.
+        var batch=expected==1 && pending!=null?pending:new Batch();
+        int index=batch.offers.size();
+        var result=worker.enqueue(()->batch.process(index));
+        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected));
+        pending=expected==1 && batch.offers.size()<64?batch:null;
+        return result;
     }
 
     // The release host can only use the sink opened by its own file worker.

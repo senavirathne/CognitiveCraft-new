@@ -24,6 +24,11 @@ public final class Lifecycle {
         };
         return status(text,run,trace,phase,stages,left,terminal);
     }
+    /** A durable interrupted snapshot can still have unresolved effects. */
+    public static Status visible(Status saved){
+        if(saved.terminal().orElseThrow().effects().certainty()!=Certainty.UNCERTAIN)return saved;
+        return fenced(saved.run(),saved.trace(),saved.stages(),0,Fence.UNCERTAIN);
+    }
     public static Status fenced(UUID run,UUID trace,List<Stage> stages,long left,Fence cause){
         return status(cause.text,run,trace,Phase.FENCED,stages,left,null);
     }
