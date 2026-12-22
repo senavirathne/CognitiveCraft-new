@@ -90,7 +90,7 @@ final class Root implements App {
         prefetched=null;
         try{
             pages=store.read(Optional.empty(),cursor,HOT_LIMIT).toCompletableFuture();
-            if(recorder==null)prefetched=pages.thenCompose(first->{
+            if(recorder==null && Composition.supportsReadAhead(store))prefetched=pages.thenCompose(first->{
                 if(!readable(first)||first.cursor()<0)return CompletableFuture.completedFuture(null);
                 return store.read(Optional.empty(),first.cursor(),HOT_LIMIT);
             });

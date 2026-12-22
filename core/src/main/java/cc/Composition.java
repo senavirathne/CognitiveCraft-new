@@ -33,6 +33,9 @@ public final class Composition {
         var recorder=telemetry==null?null:new Recorder(telemetry,mode);
         return root(world,host,mode,ticks,player,storage,clock,clock::advance,recorder);
     }
+    // Only the registered file adapter accepts a continuation read on its own worker.
+    // Other storage ports can require every call on the host thread.
+    static boolean supportsReadAhead(Storage storage){return storage instanceof FileStore;}
     // A host that steps its own clock, such as a game server.
     public static App bind(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage,Clock clock){
         Recorder recorder=null;
