@@ -36,6 +36,13 @@ public final class Composition {
     // Only the registered file adapter accepts a continuation read on its own worker.
     // Other storage ports can require every call on the host thread.
     static boolean supportsReadAhead(Storage storage){return storage instanceof FileStore;}
+    // Settle by run ID on the file adapter. Other stores keep their existing
+    // paged interface and are called only on the host thread.
+    static java.util.concurrent.CompletionStage<ReadResult> readSettlement(
+            Storage storage,Scope scope,UUID id,long cursor){
+        return storage instanceof FileStore files ? files.readRun(scope,id)
+            : storage.read(Optional.of(scope),cursor,64);
+    }
     // A host that steps its own clock, such as a game server.
     public static App bind(UUID world,Host host,Mode mode,int ticks,Player player,Storage storage,Clock clock){
         Recorder recorder=null;
@@ -131,6 +138,12 @@ public final class Composition {
             ports.put(Coordination,sim?new cc.coordination.Simulated():new cc.coordination.Unavailable());
             ports.put(Execution,sim?new cc.execution.Simulated():new cc.execution.Unavailable());
             validate(mode,ports.entrySet().stream().map(e->e.getKey()+":"+((Response)e.getValue()).binding).toList());
+        }
+        // The two registered L1 bindings have no effect authority. A replaceable execution
+        // boundary needs an acknowledged open intent before it may receive the assignment.
+        boolean needsIntent(){
+            return !(ports.get(Execution) instanceof cc.execution.Simulated)
+                && !(ports.get(Execution) instanceof cc.execution.Unavailable);
         }
         Continuation<?> continuation(Handle<?> handle){
             Object owner=ports.get(handle.owner());

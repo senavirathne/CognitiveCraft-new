@@ -24,6 +24,15 @@ public final class Lifecycle {
         };
         return status(text,run,trace,phase,stages,left,terminal);
     }
+    /** PENDING at the storage boundary is an open execution intent. Without a
+     * terminal, a restart cannot tell whether the effect or its cleanup ran. */
+    public static Status interrupt(Status start,boolean neverDispatched){
+        var terminal=end(Shell.INTERRUPTED,Reason.INTERRUPTED,start.stages());
+        if(start.phase()==Phase.PENDING && !neverDispatched)
+            terminal=new Terminal(Shell.INTERRUPTED,Optional.empty(),Reason.INTERRUPTED,
+                Optional.empty(),Binding.REAL,new Effects(Certainty.UNCERTAIN,0,0,List.of()));
+        return transition(start.run(),start.trace(),Phase.CLOSED,start.stages(),0,terminal);
+    }
     /** A durable interrupted snapshot can still have unresolved effects. */
     public static Status visible(Status saved){
         if(saved.terminal().orElseThrow().effects().certainty()!=Certainty.UNCERTAIN)return saved;

@@ -36,7 +36,9 @@ final class Root implements App {
     private final Scheduler<Run> scheduler=new Scheduler<>();
     private final Thread thread=Thread.currentThread();
     private final Queue<Snapshot> recovery=new ArrayDeque<>();
-    // Each retry owns a non-evictable fence in history, so there are at most HOT_LIMIT.
+    // Independent of the 64-entry status window. Rebuilt during the all-page scan.
+    private final Set<UUID> receipts=new HashSet<>();
+    // Each unresolved save owns a protected status or a private pending-start slot.
     private final List<Run> unresolved=new ArrayList<>(HOT_LIMIT);
     private CompletableFuture<ReadResult> pages,prefetched;
     private record Closing(Snapshot row,CompletableFuture<Ack> ack){}
@@ -69,6 +71,7 @@ final class Root implements App {
     private boolean hasRoom(){
         // Every scheduled run, even a pending start, may still need a fence.
         int protectedSlots=scheduler.size();
+        for(var run:unresolved)if(!run.accepted)protectedSlots++;
         for(var entry:history.values())if(entry.status().phase()!=Phase.CLOSED)protectedSlots++;
         return protectedSlots<HOT_LIMIT;
     }
@@ -100,6 +103,7 @@ final class Root implements App {
         // Restart only the inventory. A fresh read observes the outcome of prior CAS operations.
         pages=prefetched=null;
         recovery.clear();
+        receipts.clear();
         closing.clear();
         history.clear();
         scanned=0;
@@ -144,11 +148,14 @@ final class Root implements App {
                         if(!world.equals(row.scope().world())||mode!=row.scope().mode())continue;
                         var old=row.status();
                         if(old.terminal().isPresent()){
+                            var terminal=old.terminal().orElseThrow();
+                            if(terminal.owner().orElse(null)==Execution){
+                                for(var key:terminal.effects().receipts())if(!receipts.add(key)){broken=true;return;}
+                            }
                             restore(row,false);
                             if(broken)return;
                         }else{
-                            var terminal=end(Shell.INTERRUPTED,Reason.INTERRUPTED,old.stages());
-                            var updated=transition(old.run(),old.trace(),Phase.CLOSED,old.stages(),0,terminal);
+                            var updated=Lifecycle.interrupt(old,false);
                             recovery.add(new Snapshot(row.scope(),row.epoch()+1,row.generation()+1,row.revision()+1,updated));
                         }
                     }
@@ -274,7 +281,9 @@ final class Root implements App {
         if(!hasRoom())return reject(source,Reason.STORAGE_LIMIT_REACHED);
         Run run=new Run(source,request);
         if(!scheduler.admit(source.principal(),run))return reject(source,Reason.BUDGET_EXHAUSTED);
-        try{run.write(transition(run.id,run.trace,Phase.ACTIVE,List.of(),400,null),0);}
+        // The immutable run/trace pair is also the intent ID. No request text goes to disk.
+        Phase open=request.route().contains(Execution) && graph.needsIntent()?Phase.PENDING:Phase.ACTIVE;
+        try{run.write(transition(run.id,run.trace,open,List.of(),400,null),0);}
         catch(RuntimeException ex){run.fail(Fence.STORAGE);}
         return run.submission;
     }
@@ -386,10 +395,16 @@ final class Root implements App {
             due=tick+1;
         }
         Effects distinct(Effects effects){
-            var receipts=List.copyOf(new LinkedHashSet<>(effects.receipts()));
-            if(receipts.size()==effects.receipts().size())return effects;
-            return new Effects(effects.certainty(),Math.min(effects.confirmed(),receipts.size()),
-                effects.remaining(),receipts);
+            var ids=List.copyOf(new LinkedHashSet<>(effects.receipts()));
+            if(stages.getLast().owner()==Execution){
+                if((effects.confirmed()>0 && ids.isEmpty()) || ids.stream().anyMatch(receipts::contains))
+                    return new Effects(Certainty.UNCERTAIN,0,0,List.of());
+                // Reserve on the single host thread. The writer independently checks competing owners.
+                receipts.addAll(ids);
+            }
+            if(ids.size()==effects.receipts().size())return effects;
+            return new Effects(effects.certainty(),Math.min(effects.confirmed(),ids.size()),
+                effects.remaining(),ids);
         }
         void uncertain(Effects effects){
             var owner=stages.getLast();
@@ -440,6 +455,14 @@ final class Root implements App {
             scheduler.release(source.principal(),this);
             if(!accepted){
                 if(events!=null)events.rejected(Reason.STORAGE_UNAVAILABLE);
+                // Rejection is final. A possibly committed start still needs a private,
+                // bounded settlement slot. It must never enter the route or publish an ID.
+                if(expected!=null){
+                    admission=expected;
+                    phase=Phase.FENCED;
+                    due=tick+1;
+                    unresolved.add(this);
+                }
                 submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
                 reply(source,"request rejected: storage unavailable");
                 return;
@@ -460,13 +483,15 @@ final class Root implements App {
             phase=Phase.RECONCILING;
             scan();
         }
+        boolean startResolvedBeforeRead;
         void scan(){
+            startResolvedBeforeRead=ack==null || ack.isDone();
             readRevision=-1;
             reread=read(0);
         }
         CompletableFuture<ReadResult> read(long cursor){
             readBy=Math.max(deadline+READ_RETRY,tick+100);
-            try{return store.read(Optional.of(scope),cursor,64).toCompletableFuture();}
+            try{return Composition.readSettlement(store,scope,id,cursor).toCompletableFuture();}
             catch(RuntimeException ex){return CompletableFuture.failedFuture(ex);}
         }
         /** Reads the stored row back after an uncertain write. True once a read has determined it. */
@@ -483,13 +508,23 @@ final class Root implements App {
             }
             var batch=reread.isCompletedExceptionally()?null:reread.join();
             reread=null;
-            if(batch!=null&&batch.state()==ReadState.CONFLICT){scan();return false;}
             if(batch==null||!readable(batch)){due=tick+READ_RETRY;return false;}
             // The rows changed under the scan: start it again.
-            if(readRevision>=0&&readRevision!=batch.revision()){scan();return false;}
+            if(readRevision>=0&&readRevision!=batch.revision()){due=tick+READ_RETRY;return false;}
             readRevision=batch.revision();
             for(var snap:batch.rows()){
                 if(snap.scope().equals(scope)&&snap.status().run().equals(id)){
+                    if(!accepted){
+                        if(!snap.equals(admission)){
+                            due=tick+READ_RETRY;
+                            return snap.equals(expected);
+                        }
+                        expected=new Snapshot(scope,snap.epoch()+1,snap.generation()+1,2,
+                            Lifecycle.interrupt(snap.status(),true));
+                        due=tick+READ_RETRY;
+                        repair=store.compareAndSet(scope,expected,1).toCompletableFuture();
+                        return false;
+                    }
                     if(snap.equals(expected)){publish(snap.status());return true;}
                     if(phase!=Phase.FENCED){fail(Fence.STORAGE);return true;}
                     // Reissue only the exact proposed close, and only over our own committed start.
@@ -501,6 +536,8 @@ final class Root implements App {
                 }
             }
             if(batch.cursor()<0){
+                // A timed-out asynchronous write may still land after this negative read.
+                if(!accepted && startResolvedBeforeRead)return true;
                 if(phase!=Phase.FENCED){fail(Fence.STORAGE);return true;}
                 due=tick+READ_RETRY;
                 return false;
@@ -516,7 +553,10 @@ final class Root implements App {
                 repair=null;
                 if(sent.isDone()){
                     var result=sent.join();
-                    if(match(expected,result)&&result.committed()){publish(expected.status());return true;}
+                    if(match(expected,result)&&result.committed()){
+                        if(accepted)publish(expected.status());
+                        return true;
+                    }
                 }
             }catch(RuntimeException ex){reread=null;}
             due=tick+READ_RETRY;
@@ -546,6 +586,9 @@ final class Root implements App {
                         return;
                     }
                     if(phase==Phase.CLOSING){publish(expected.status());return;}
+                    // Ownership transfers only at a matching commit in the original session.
+                    // Once admitted, settlement is server-owned across disconnects.
+                    if(!valid(source)){fail(Fence.STORAGE);return;}
                     admission=expected;
                     phase=Phase.ACTIVE;accepted=true;due=tick+delay;
                     trimHistory();
