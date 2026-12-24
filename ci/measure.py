@@ -59,6 +59,9 @@ cc.TelemetryTest.CT11Recovery()
 cc.TelemetryTest.CT11Refusal()
 cc.TelemetryTest.CT11Replay()
 cc.TelemetryTest.CT11Schema()
+test_controls.CandidateRoute.test_legacy_and_approved_route
+test_controls.CandidateRoute.test_reject_malformed_and_unfrozen_route
+test_controls.CandidateRoute.test_scoped_candidate_requires_matching_route_and_suites
 test_controls.Controls.test_archive
 test_controls.Controls.test_boundary
 test_controls.Controls.test_frozen_contracts
@@ -73,6 +76,7 @@ test_controls.Jobs.test_pending
 test_controls.Jobs.test_ready
 test_controls.Jobs.test_sign
 test_controls.Jobs.test_sign_rejections
+test_controls.Jobs.test_sign_configured_route
 test_controls.Jobs.test_unpinned
 test_controls.Verdict.test_client_controls
 test_controls.Verdict.test_client_order
