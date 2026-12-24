@@ -815,3 +815,87 @@ class Jobs(unittest.TestCase):
         self.assertRaises(SystemExit,verify.main,['--sign'],dict(env,CONTENT=encoded(),VERDICT_KEY=''))
         self.pin=None
         self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=encoded()))
+
+
+    def test_sign_configured_route(self):
+        import base64
+        from unittest.mock import patch
+        route='integration/l1-v21'
+        original=verify.json_file
+        fetch=self.hub.get
+        def configured(path):
+            data=original(path)
+            if path=='ci/requirements.json':
+                return dict(data,candidate_route=dict(ref=route,handoff=verify.HANDOFF))
+            return data
+        def get(path):
+            if path=='git/ref/heads/'+route:
+                return {'object':{'sha':self.hub.ref}}
+            return fetch(path)
+        with patch.object(verify,'json_file',side_effect=configured),patch.object(self.hub,'get',side_effect=get):
+            # Historical route cannot make a successor job ready.
+            verify.main([],self.env)
+            self.assertNotEqual(self.outputs()['state'],'ready')
+            for runs in self.hub.runs.values():
+                for run in runs:
+                    if run['head_branch']==verify.CANDIDATE:
+                        run['head_branch']=route
+            self.run['head_branch']=route
+            (self.folder/'event.json').write_text(json.dumps({'repository':{'id':verify.REPO},'workflow_run':self.run}))
+            encoded=self.content()
+            self.assertEqual(self.outputs()['state'],'ready')
+            good=verify.parse(base64.b64decode(encoded))
+            self.assertEqual(good['ref'],route)
+            env=dict(self.env,CONTENT=encoded,VERDICT_KEY=self.key.decode())
+            for change in ({'ref':verify.CANDIDATE},{'handoff':'d'*40}):
+                wrong=base64.b64encode(verify.canonical(dict(good,**change))).decode()
+                self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=wrong))
+            with patch.object(verify,'download',lambda artifact:self.fail(artifact)):
+                verify.main(['--sign'],env)
+            verdict=verify.parse((self.folder/'verdict/verdict.json').read_bytes())
+            self.assertEqual(verdict['ref'],route)
+            verify.check(verdict,base64.b64decode((self.folder/'verdict/verdict.sig').read_text()),self.pin)
+
+
+class CandidateRoute(unittest.TestCase):
+    def test_legacy_and_approved_route(self):
+        from unittest.mock import patch
+        self.assertEqual(verify.approved_route(),(verify.CANDIDATE,verify.HANDOFF))
+        with patch.object(verify,'json_file',return_value={'candidate_route':{
+                'ref':'integration/l1-v21','handoff':verify.HANDOFF}}):
+            self.assertEqual(verify.approved_route(),('integration/l1-v21',verify.HANDOFF))
+
+    def test_reject_malformed_and_unfrozen_route(self):
+        from unittest.mock import patch
+        for route in ({}, {'ref':'main','handoff':verify.HANDOFF},
+                      {'ref':'integration/../main','handoff':verify.HANDOFF},
+                      {'ref':'integration/l1-v21','handoff':'b'*40},
+                      {'ref':'integration/l1-v21','handoff':verify.HANDOFF,'extra':True}):
+            with self.subTest(route=route),patch.object(verify,'json_file',return_value={'candidate_route':route}):
+                self.assertRaises(ValueError,verify.approved_route)
+
+    def test_scoped_candidate_requires_matching_route_and_suites(self):
+        from unittest.mock import patch
+        hub=Hub()
+        route='integration/l1-v21'
+        original=verify.json_file
+        fetch=hub.get
+        def configured(path):
+            data=original(path)
+            if path=='ci/requirements.json':
+                return dict(data,candidate_route=dict(ref=route,handoff=verify.HANDOFF))
+            return data
+        def get(path):
+            if path=='git/ref/heads/'+route:
+                return {'object':{'sha':hub.ref}}
+            return fetch(path)
+        with patch.object(verify,'json_file',side_effect=configured),patch.object(hub,'get',side_effect=get):
+            self.assertIsNone(hub.verify()) # The old branch's suites cannot qualify this branch.
+            for runs in hub.runs.values():
+                for run in runs:
+                    if run['head_branch']==verify.CANDIDATE:
+                        run['head_branch']=route
+            result=hub.verify()
+            self.assertEqual((result['ref'],result['handoff']),(route,verify.HANDOFF))
+            hub.ref='b'*40
+            self.assertRaises(ValueError,hub.verify)

@@ -155,6 +155,18 @@ def client_controls(data,name,sha,run,attempt,seen):
         need(canonical(counts)==canonical(dict(public=2,blank_rejected=1,addressed=1,direct=1)))
     return data
 
+def approved_route():
+    route=json_file('ci/requirements.json').get('candidate_route')
+    if route is None:
+        return CANDIDATE,HANDOFF
+    need(isinstance(route,dict) and set(route)=={'ref','handoff'})
+    ref,handoff=route['ref'],route['handoff']
+    need(isinstance(ref,str) and len(ref)<=128 and ref!='main' and
+         re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*)*',ref))
+    # The existing frozen contract guard remains authoritative. Version it separately.
+    need(isinstance(handoff,str) and handoff==HANDOFF)
+    return ref,handoff
+
 def numbered(name):
     # Deleting a run needs no more permission than cancelling one, so every run number must still be listed.
     # This cannot see a deleted newest run.
@@ -167,13 +179,14 @@ def numbered(name):
         need(page<=50)
     need(sorted(numbers)==list(range(1,listed['total_count']+1)))
 def suite(name,sha,jobs,seen):
+    route,_=approved_route()
     path='.github/workflows/%s.yml'%name
     numbered(name)
-    listed=get('actions/workflows/%s.yml/runs?branch=%s&head_sha=%s&per_page=100'%(name,urllib.parse.quote(CANDIDATE,safe=''),sha))
+    listed=get('actions/workflows/%s.yml/runs?branch=%s&head_sha=%s&per_page=100'%(name,urllib.parse.quote(route,safe=''),sha))
     runs=listed['workflow_runs']
     need(listed['total_count']==len(runs)<=100)
     for r in runs:
-        need(r['head_sha']==sha and r['head_branch']==CANDIDATE and r['path']==path and r['event'] in ('push','workflow_dispatch'))
+        need(r['head_sha']==sha and r['head_branch']==route and r['path']==path and r['event'] in ('push','workflow_dispatch'))
         need(r['repository']['id']==REPO and r['head_repository']['id']==REPO)
     if not runs or any(r['status']!='completed' for r in runs):return None
     # One run is one attempt. Cancelled runs count, so a failure cannot be hidden. R04 allows one retry.
@@ -211,11 +224,12 @@ def suite(name,sha,jobs,seen):
                                                 last['id'],last['run_attempt'],seen)
     return result
 def candidate(sha,approved):
-    need(get('git/ref/heads/'+CANDIDATE)['object']['sha']==sha)
-    need(get('compare/%s...%s?per_page=1'%(HANDOFF,sha))['status'] in ('ahead','identical'))
+    route,handoff=approved_route()
+    need(get('git/ref/heads/'+route)['object']['sha']==sha)
+    need(get('compare/%s...%s?per_page=1'%(handoff,sha))['status'] in ('ahead','identical'))
     spec=json_file('ci/boundaries.json')
     _,main=tree(approved)
-    _,frozen=tree(HANDOFF)
+    _,frozen=tree(handoff)
     root,files=tree(sha)
     need(set(files)==set(spec['setup']+spec['contracts']+spec['implementation']+['readme.md']))
     need(all(main.get(p)==files[p] for p in spec['setup']+['readme.md']))
@@ -230,7 +244,7 @@ def candidate(sha,approved):
     jars={results[name]['jar'] for name in EVIDENCE}
     need(len(jars)==1 and results['e2e']['evidence']!=results['gameplay']['evidence'])
     need(results['e2e']['cases'].keys()==results['gameplay']['cases'].keys())
-    return dict(version=VERSION,repository=REPO,ref=CANDIDATE,commit=sha,tree=root,handoff=HANDOFF,verifier=approved,
+    return dict(version=VERSION,repository=REPO,ref=route,commit=sha,tree=root,handoff=handoff,verifier=approved,
                 manifest=hashlib.sha256(canonical({p:b for p,(_,b) in files.items()})).hexdigest(),
                 blobs={p:files[p][1] for p in sorted(files) if p.split('/')[0] in ('.github','ci','e2e')},
                 jar=jars.pop(),cohort={k:suites[k] for k in ('caseHash','count','modes','repetition','seed','version')},
@@ -251,7 +265,8 @@ def inspect(event,approved):
     jobs=get('actions/runs/%d/attempts/%d/jobs'%(data['id'],data['run_attempt']))
     need(jobs['total_count']==len(expected) and sorted(j['name'] for j in jobs['jobs'])==sorted(expected))
     need(all(j['conclusion']=='success' and j['head_sha']==sha for j in jobs['jobs']))
-    if data['head_branch']!=CANDIDATE:
+    route,_=approved_route()
+    if data['head_branch']!=route:
         return 'bootstrap',None
     need(get('git/ref/heads/main')['object']['sha']==approved)
     content=candidate(sha,approved)
@@ -306,11 +321,12 @@ def endorse(event,env):
     # Holds the key, so it parses no evidence: only the verify job's content, refs and the commit.
     content=parse(base64.b64decode(env['CONTENT'],validate=True))
     need(set(content)==CONTENT_FIELDS and content['verdict_run']==verdict_run(env))
-    need(content['version']==VERSION and content['repository']==REPO and content['ref']==CANDIDATE)
-    need(content['handoff']==HANDOFF and content['limits']==LIMITS)
+    route,handoff=approved_route()
+    need(content['version']==VERSION and content['repository']==REPO and content['ref']==route)
+    need(content['handoff']==handoff and content['limits']==LIMITS)
     need(content['commit']==event['workflow_run']['head_sha'] and content['verifier']==env['GITHUB_SHA'])
     need(get('git/ref/heads/main')['object']['sha']==env['GITHUB_SHA'])
-    need(get('git/ref/heads/'+CANDIDATE)['object']['sha']==content['commit'])
+    need(get('git/ref/heads/'+route)['object']['sha']==content['commit'])
     need(get('git/commits/'+content['commit'])['tree']['sha']==content['tree'])
     public=pinned()
     need(public is not None)
