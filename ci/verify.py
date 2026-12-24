@@ -156,9 +156,11 @@ def client_controls(data,name,sha,run,attempt,seen):
     return data
 
 def approved_route():
-    route=json_file('ci/requirements.json').get('candidate_route')
-    if route is None:
+    settings=json_file('ci/requirements.json')
+    need(type(settings) is dict)
+    if 'candidate_route' not in settings:
         return CANDIDATE,HANDOFF
+    route=settings['candidate_route']
     need(isinstance(route,dict) and set(route)=={'ref','handoff'})
     ref,handoff=route['ref'],route['handoff']
     need(isinstance(ref,str) and len(ref)<=128 and ref!='main' and
@@ -323,6 +325,7 @@ def endorse(event,env):
     need(set(content)==CONTENT_FIELDS and content['verdict_run']==verdict_run(env))
     route,handoff=approved_route()
     need(content['version']==VERSION and content['repository']==REPO and content['ref']==route)
+    need(event['workflow_run']['head_branch']==route)
     need(content['handoff']==handoff and content['limits']==LIMITS)
     need(content['commit']==event['workflow_run']['head_sha'] and content['verifier']==env['GITHUB_SHA'])
     need(get('git/ref/heads/main')['object']['sha']==env['GITHUB_SHA'])
