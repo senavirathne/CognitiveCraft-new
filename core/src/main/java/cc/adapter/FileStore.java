@@ -219,7 +219,7 @@ public final class FileStore implements Storage {
     private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
-    private record Head(long revision,Scope scope,UUID trace,byte[] fingerprint){}
+    private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,byte[] fingerprint){}
     private record Change(byte kind,byte[] payload,Snapshot row){}
     private static final class Book {
         final LinkedHashMap<UUID,Head> heads=new LinkedHashMap<>();
@@ -250,7 +250,7 @@ public final class FileStore implements Storage {
             for(var key:claims(row))if(!used.add(key))throw new IOException("duplicate execution receipt");
             var digest=MessageDigest.getInstance("SHA-256");
             var fingerprint=digest.digest(event.payload());
-            heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),fingerprint));
+            heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),row.generation(),fingerprint));
             digest.update(chain);
             digest.update(event.kind());
             chain=digest.digest(fingerprint);
@@ -449,7 +449,8 @@ public final class FileStore implements Storage {
         project(changes,List.of());
     }
 
-    private List<Path> inventory()throws Exception{
+    private List<Path> inventory()throws Exception{return inventory(false);}
+    private List<Path> inventory(boolean recovery)throws Exception{
         var files=new TreeSet<Path>();
         try(var stream=Files.list(root)){
             stream.filter(FileStore::runFile).limit(MAX_RUNS+1).forEach(files::add);
@@ -458,18 +459,18 @@ public final class FileStore implements Storage {
         var ordered=new ArrayList<Path>();
         for(var id:book.heads.keySet()){
             var path=root.resolve(id+".run");
-            if(!files.remove(path))throw new IOException("missing retained run");
+            if(!files.remove(path) && !recovery)throw new IOException("missing retained run");
             ordered.add(path);
         }
         ordered.addAll(0,files);
         return ordered;
     }
-    private ReadResult page(Optional<Scope> scope,long offset,int limit)throws IOException{
+    private ReadResult page(Optional<Scope> scope,long offset,int limit,boolean recovery)throws IOException{
         Cursor cursor=offset==0?null:cursors.remove(offset);
         if(offset!=0 && (cursor==null || !cursor.scope().equals(scope)))
             return failed(ReadState.CONFLICT,Reason.STALE_OBSERVATION);
         List<Path> page;
-        try{page=cursor==null?inventory():cursor.paths();}
+        try{page=cursor==null?inventory(recovery):cursor.paths();}
         catch(FileSystemException error){throw error;}
         catch(Exception invalid){return failed(ReadState.CORRUPT,Reason.ARTIFACT_INVALID);}
         if(page.size()>MAX_RUNS)return failed(ReadState.UNAVAILABLE,Reason.STORAGE_LIMIT_REACHED);
@@ -477,14 +478,26 @@ public final class FileStore implements Storage {
         int index=cursor==null?0:cursor.offset();
         List<Snapshot> rows=new ArrayList<>();
         for(int i=0;i<limit && index<page.size();i++){
+            var path=page.get(index++);
             try{
-                var snap=checked(page.get(index++));
+                var snap=checked(path);
                 if(scope.isEmpty()||scope.get().equals(snap.scope()))rows.add(snap);
-            }catch(UnsupportedOperationException e){
-                return failed(ReadState.UNSUPPORTED_VERSION,Reason.ARTIFACT_INCOMPATIBLE);
             }catch(FileSystemException e){
                 return failed(ReadState.UNAVAILABLE,Reason.STORAGE_UNAVAILABLE);
             }catch(Exception e){
+                // Ordinary reads still report damage. Startup may reserve one
+                // position only if the verified history proves its identity.
+                if(recovery){
+                    var id=UUID.fromString(path.getFileName().toString().substring(0,36));
+                    var head=book.heads.get(id);
+                    if(head!=null && run(id).equals(path)){
+                        var fence=Lifecycle.fenced(id,head.trace(),List.of(),0,Lifecycle.Fence.STORAGE);
+                        rows.add(new Snapshot(head.scope(),head.epoch(),head.generation(),head.revision(),fence));
+                        continue;
+                    }
+                }
+                if(e instanceof UnsupportedOperationException)
+                    return failed(ReadState.UNSUPPORTED_VERSION,Reason.ARTIFACT_INCOMPATIBLE);
                 return failed(ReadState.CORRUPT,Reason.ARTIFACT_INVALID);
             }
         }
@@ -498,13 +511,17 @@ public final class FileStore implements Storage {
         return new ReadResult(rows,next,Optional.empty(),view,result);
     }
     public synchronized CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit){
-        return read(scope,offset,limit,null);
+        return read(scope,offset,limit,null,false);
+    }
+    /** Private recovery view. Never return a damaged row as a completed result. */
+    public synchronized CompletionStage<ReadResult> recoveryPage(long offset,int limit){
+        return read(Optional.empty(),offset,limit,null,true);
     }
     /** Read only this run when settling a lost acknowledgement. */
     public synchronized CompletionStage<ReadResult> readRun(Scope scope,UUID run){
-        return read(Optional.of(scope),0,1,run);
+        return read(Optional.of(scope),0,1,run,false);
     }
-    private CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit,UUID key){
+    private CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit,UUID key,boolean recovery){
         pending=null;
         return worker.enqueue(()->{
             if(limit<1||limit>64||offset<0)return failed(ReadState.CONFLICT,Reason.REQUEST_INVALID);
@@ -514,7 +531,7 @@ public final class FileStore implements Storage {
                         var lock=channel.lock()){
                     try{
                         synchronizeView(channel);
-                        if(key==null)return page(scope,offset,limit);
+                        if(key==null)return page(scope,offset,limit,recovery);
                         var path=run(key);
                         if(Files.notExists(path,LinkOption.NOFOLLOW_LINKS)){
                             if(book.heads.containsKey(key))throw new IOException("missing retained run");
@@ -585,7 +602,7 @@ public final class FileStore implements Storage {
     private boolean room(FileChannel channel)throws Exception{
         List<Path> runs;
         try(var stream=Files.list(root)){runs=stream.filter(FileStore::runFile).limit(MAX_RUNS+1).toList();}
-        if(runs.size()<MAX_RUNS)return true;
+        if(runs.size()<MAX_RUNS && book.heads.size()<MAX_RUNS)return true;
         if(runs.size()>MAX_RUNS)return false;
         Map<Path,FileTime> written=new HashMap<>();
         for(var run:runs)written.put(run,Files.getLastModifiedTime(run,LinkOption.NOFOLLOW_LINKS));

@@ -92,10 +92,10 @@ final class Root implements App {
         // also the last. Optional read-ahead never changes application state off-thread.
         prefetched=null;
         try{
-            pages=store.read(Optional.empty(),cursor,HOT_LIMIT).toCompletableFuture();
+            pages=Composition.recoveryPage(store,cursor,HOT_LIMIT).toCompletableFuture();
             if(recorder==null && Composition.supportsReadAhead(store))prefetched=pages.thenCompose(first->{
                 if(!readable(first)||first.cursor()<0)return CompletableFuture.completedFuture(null);
-                return store.read(Optional.empty(),first.cursor(),HOT_LIMIT);
+                return Composition.recoveryPage(store,first.cursor(),HOT_LIMIT);
             });
         }catch(RuntimeException ex){pages=CompletableFuture.failedFuture(ex);}
     }
@@ -147,7 +147,10 @@ final class Root implements App {
                         if(++scanned>8192){broken=true;return;}
                         if(!world.equals(row.scope().world())||mode!=row.scope().mode())continue;
                         var old=row.status();
-                        if(old.terminal().isPresent()){
+                        if(old.phase()==Phase.FENCED && old.terminal().isEmpty()){
+                            remember(row.scope(),old);
+                            if(history.size()>HOT_LIMIT){broken=true;return;}
+                        }else if(old.terminal().isPresent()){
                             var terminal=old.terminal().orElseThrow();
                             if(terminal.owner().orElse(null)==Execution){
                                 for(var key:terminal.effects().receipts())if(!receipts.add(key)){broken=true;return;}

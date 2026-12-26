@@ -36,6 +36,10 @@ public final class Composition {
     // Only the registered file adapter accepts a continuation read on its own worker.
     // Other storage ports can require every call on the host thread.
     static boolean supportsReadAhead(Storage storage){return storage instanceof FileStore;}
+    static java.util.concurrent.CompletionStage<ReadResult> recoveryPage(Storage store,long cursor,int limit){
+        return store instanceof FileStore files ? files.recoveryPage(cursor,limit)
+            : store.read(Optional.empty(),cursor,limit);
+    }
     // Settle by run ID on the file adapter. Other stores keep their existing
     // paged interface and are called only on the host thread.
     static java.util.concurrent.CompletionStage<ReadResult> readSettlement(
