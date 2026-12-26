@@ -44,7 +44,8 @@ final class Root implements App {
     private record Closing(Snapshot row,CompletableFuture<Ack> ack){}
     private final Queue<Closing> closing=new ArrayDeque<>();
     private Set<UUID> reported=new HashSet<>();
-    private long retryAt,recoverBy=RECOVERY_LIMIT;
+    private long retryAt,pageBy;
+    private final RecoveryWindow startup;
     private int scanned,privateFences;
     // tick counts the bound clock from its reading at bind.
     private long tick,recoveryRevision=-1;
@@ -63,6 +64,7 @@ final class Root implements App {
         this.clock=Objects.requireNonNull(clock);
         this.hostTick=Objects.requireNonNull(hostTick);
         origin=clock.tick();
+        startup=new RecoveryWindow(0);
         readPage(0);
     }
     private void confined(){
@@ -87,13 +89,39 @@ final class Root implements App {
             if(it.next().status().phase()==Phase.CLOSED){it.remove();return;}
         }
     }
+    /** A new scan does not create a fresh settlement budget. Only a current
+     * observation of the failed prerequisite can reopen it. No route runs here. */
+    private final class RecoveryWindow {
+        long until,view=-1,access=Composition.accessRestorations(store);
+        boolean unreadable,writing;
+        RecoveryWindow(long start){until=start+RECOVERY_LIMIT;}
+        boolean observe(ReadResult page){
+            if(page==null){unreadable=true;return false;}
+            if(page.revision()<view)return false;
+            view=page.revision();
+            if(!readable(page)){
+                if(page.state()==ReadState.UNAVAILABLE)unreadable=true;
+                return false;
+            }
+            return true;
+        }
+        void verified(){
+            // A read outage can explain a stalled scan. Once a CAS is pending,
+            // an unchanged reread cannot demonstrate renewed write access.
+            long now=Composition.accessRestorations(store);
+            if(!writing && unreadable || writing && now>access)until=tick+RECOVERY_LIMIT;
+            access=now;
+            unreadable=false;
+        }
+    }
     private void readPage(long cursor){
+        pageBy=tick+RECOVERY_LIMIT;
         // Observe the original page future directly, including when the first page is
         // also the last. Optional read-ahead never changes application state off-thread.
         prefetched=null;
         try{
             pages=Composition.recoveryPage(store,cursor,HOT_LIMIT).toCompletableFuture();
-            if(recorder==null && Composition.supportsReadAhead(store))prefetched=pages.thenCompose(first->{
+            if(tick<startup.until && recorder==null && Composition.supportsReadAhead(store))prefetched=pages.thenCompose(first->{
                 if(!readable(first)||first.cursor()<0)return CompletableFuture.completedFuture(null);
                 return Composition.recoveryPage(store,first.cursor(),HOT_LIMIT);
             });
@@ -121,10 +149,12 @@ final class Root implements App {
         if(broken||tick<retryAt)return;
         if(retryAt!=0){
             retryAt=0;
-            recoverBy=tick+RECOVERY_LIMIT;
             readPage(0);
         }
-        if(tick>recoverBy){rescan();return;}
+        // A late acknowledgement requires a new authoritative read even if it
+        // says the write landed. Never extend the original startup measurement.
+        if(tick>startup.until && !closing.isEmpty()){rescan();return;}
+        if(pages!=null && tick>pageBy){startup.unreadable=true;rescan();return;}
         try{
             if(pages!=null){
                 if(!pages.isDone())return;
@@ -139,7 +169,7 @@ final class Root implements App {
                         broken=true;
                         return;
                     }
-                    if(!readable(batch)||recoveryRevision>=0 && batch.revision()!=recoveryRevision){
+                    if(!startup.observe(batch)||recoveryRevision>=0 && batch.revision()!=recoveryRevision){
                         rescan();
                         return;
                     }
@@ -170,6 +200,7 @@ final class Root implements App {
                 long next=results.getLast().cursor();
                 if(next>=0){readPage(next);return;}
                 pages=prefetched=null;
+                startup.verified();
             }
             // Scan the entire revision before invalidating any cursor. Observe acknowledgements
             // in publication order and keep at most one page of closures on the worker.
@@ -179,7 +210,9 @@ final class Root implements App {
                 if(!match(pending.row(),ack)||!ack.committed()){rescan();return;}
                 restore(pending.row(),true);
             }
-            while(!recovery.isEmpty() && closing.size()<HOT_LIMIT && tick<recoverBy){
+            if(tick>=startup.until && !recovery.isEmpty() && closing.isEmpty()){rescan();return;}
+            while(!recovery.isEmpty() && closing.size()<HOT_LIMIT && tick<startup.until){
+                startup.writing=true;
                 var row=recovery.remove();
                 var ack=store.compareAndSet(row.scope(),row,row.revision()-1);
                 closing.add(new Closing(row,ack.toCompletableFuture()));
@@ -188,7 +221,10 @@ final class Root implements App {
                 reported=null;
                 available=true;
             }
-        }catch(RuntimeException ex){rescan();}
+        }catch(RuntimeException ex){
+            if(pages!=null)startup.unreadable=true;
+            rescan();
+        }
     }
     private static boolean readable(ReadResult page){
         return page.failure().isEmpty() && page.rows().size()<=64 &&
@@ -370,6 +406,7 @@ final class Root implements App {
         CompletableFuture<Ack> ack;
         CompletableFuture<ReadResult> reread;
         long readRevision=-1,readBy;
+        RecoveryWindow settlement;
         Handle<?> waiting;
         Stage pendingStage;
         Fence fence;
@@ -495,6 +532,7 @@ final class Root implements App {
                     admission=expected;
                     phase=Phase.FENCED;
                     due=tick+1;
+                    settlement=new RecoveryWindow(tick);
                     unresolved.add(this);
                 }
                 var rejected=new Rejected(Reason.STORAGE_UNAVAILABLE);
@@ -514,6 +552,7 @@ final class Root implements App {
             // Release the scheduler, but keep the history reservation while durability is unknown.
             if(cause==Fence.STORAGE||cause==Fence.UNAVAILABLE||cause==Fence.CLOCK){
                 due=cause==Fence.CLOCK?tick+1:deadline;
+                settlement=new RecoveryWindow(due);
                 unresolved.add(this);
             }
             phase=Phase.FENCED;
@@ -552,7 +591,10 @@ final class Root implements App {
             }
             var batch=reread.isCompletedExceptionally()?null:reread.join();
             reread=null;
-            if(batch==null||!readable(batch)){due=tick+READ_RETRY;return false;}
+            if(settlement==null ? batch==null || !readable(batch) : !settlement.observe(batch)){
+                due=tick+READ_RETRY;
+                return false;
+            }
             // The rows changed under the scan: start it again.
             if(readRevision>=0&&readRevision!=batch.revision()){due=tick+READ_RETRY;return false;}
             readRevision=batch.revision();
@@ -562,6 +604,7 @@ final class Root implements App {
                         due=tick+READ_RETRY;
                         if(!snap.equals(admission) && !snap.equals(refusal))
                             return snap.equals(expected) && snap.status().terminal().isPresent();
+                        if(!canRetry())return false;
                         expected=Lifecycle.refuse(snap,true);
                         repair=store.compareAndSet(scope,expected,snap.revision()).toCompletableFuture();
                         return false;
@@ -570,7 +613,7 @@ final class Root implements App {
                     if(phase!=Phase.FENCED){fail(Fence.STORAGE);return true;}
                     // Reissue only the exact proposed close, and only over our own committed start.
                     // Never redispatch the route or grant a fresh execution budget.
-                    if(snap.equals(admission))
+                    if(snap.equals(admission) && canRetry())
                         repair=store.compareAndSet(scope,expected,admission.revision()).toCompletableFuture();
                     due=tick+READ_RETRY;
                     return false;
@@ -585,6 +628,12 @@ final class Root implements App {
             }
             reread=read(batch.cursor());
             return false;
+        }
+        boolean canRetry(){
+            settlement.verified();
+            if(tick>=settlement.until)return false;
+            settlement.writing=true;
+            return true;
         }
         boolean settle(){
             if(!accepted && !submission.isDone() && tick>=deadline)

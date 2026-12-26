@@ -28,6 +28,16 @@ public final class FileStore implements Storage {
     private final Map<Long,Cursor> cursors=new LinkedHashMap<>();
     private long generation=-1;
     private long nextCursor;
+    // Sample on the serialized worker only. An unchanged permission check never
+    // proves a write landed or renews a failed publication.
+    private boolean denied;
+    private volatile long accessRestorations;
+    public long accessRestorations(){return accessRestorations;}
+    private void observeAccess(){
+        boolean allowed=Files.isWritable(root) && Files.isWritable(root.resolve(".lock"));
+        if(allowed && denied)accessRestorations++;
+        denied=!allowed;
+    }
     private static final int MAX_BYTES=65536;
     private static final int MAX_RUNS=8192,EXPIRY=MAX_RUNS/8;
     private static boolean runFile(Path path){return path.getFileName().toString().endsWith(".run");}
@@ -545,6 +555,7 @@ public final class FileStore implements Storage {
                         var lock=channel.lock()){
                     try{
                         synchronizeView(channel);
+                        if(recovery || key!=null)observeAccess();
                         if(key==null)return page(scope,offset,limit,recovery);
                         var path=run(key);
                         if(Files.notExists(path,LinkOption.NOFOLLOW_LINKS)){
@@ -666,6 +677,7 @@ public final class FileStore implements Storage {
                 }catch(Exception error){
                     book=null;
                     cursors.clear();
+                    observeAccess();
                     fail(publishing?WriteState.UNCERTAIN:WriteState.FAILED);
                 }
             }
