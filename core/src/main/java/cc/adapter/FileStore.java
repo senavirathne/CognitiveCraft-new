@@ -632,8 +632,14 @@ public final class FileStore implements Storage {
             return replies.get(index);
         }
         void fail(WriteState state){
-            replies.clear();
-            for(var request:offers)replies.add(ack(request.row(),request.expected(),state));
+            // A publication fault affects tentative winners, not rejected offers.
+            for(int i=0;i<offers.size();i++){
+                var request=offers.get(i);
+                if(i<replies.size() && !replies.get(i).committed())continue;
+                var failed=ack(request.row(),request.expected(),state);
+                if(i==replies.size())replies.add(failed);
+                else replies.set(i,failed);
+            }
         }
         Ack write(FileChannel channel,Write request)throws Exception{
             var s=request.row();
@@ -647,20 +653,27 @@ public final class FileStore implements Storage {
             boolean closing=expected==1 && phase==Phase.CLOSED;
             if(!scope.equals(s.scope()) || expected+1!=s.revision() || !(opening || closing) ||
                     s.status().terminal().isPresent()!=closing)return conflict;
-            validate(s);
-            byte[] data=encode(s);
-            if(data.length+32>MAX_BYTES)return ack(s,expected,WriteState.FAILED);
-            if(Book.claims(s).stream().anyMatch(book.used::contains))return conflict;
-            Snapshot old=null;
-            if(Files.exists(target,LinkOption.NOFOLLOW_LINKS)){
-                old=checked(target);
-                if(old.revision()!=expected || !old.scope().equals(scope) || old.status().terminal().isPresent()
-                    || old.generation()>s.generation() || old.epoch()>s.epoch()
-                    || !old.status().trace().equals(s.status().trace()))return conflict;
-            }else{
-                if(expected!=0||book.heads.containsKey(id))return conflict;
-                if(!room(channel))return ack(s,expected,WriteState.FAILED);
+            // The book already reflects earlier winners in this batch, while the
+            // file still describes the preceding publication. Check both in order.
+            var head=book.heads.get(id);
+            if((head==null?0:head.revision())!=expected)return conflict;
+            byte[] data;
+            try{
+                validate(s);
+                data=encode(s);
+                if(data.length+32>MAX_BYTES)return ack(s,expected,WriteState.FAILED);
+                if(Book.claims(s).stream().anyMatch(book.used::contains))return conflict;
+                if(closing){
+                    var old=checked(target);
+                    if(old.revision()!=expected || !old.scope().equals(scope) || old.status().terminal().isPresent()
+                        || old.generation()>s.generation() || old.epoch()>s.epoch()
+                        || !old.status().trace().equals(s.status().trace()))return conflict;
+                }else if(!Files.notExists(target,LinkOption.NOFOLLOW_LINKS))return conflict;
+            }catch(Exception invalid){
+                return ack(s,expected,WriteState.FAILED);
             }
+            // Only shared operations below this point can invalidate the batch.
+            if(opening && !room(channel))return ack(s,expected,WriteState.FAILED);
             if(!publishing){
                 if(Files.notExists(root.resolve("published"))){
                     if(book.heads.isEmpty())checkpoint(-1,List.of());
@@ -673,11 +686,6 @@ public final class FileStore implements Storage {
             // A scoped continuation keeps its original ordered membership across
             // unrelated local publications. Same-scope and global views go stale.
             cursors.values().removeIf(c->c.scope().isEmpty() || c.scope().get().equals(scope));
-            if(old!=null && !book.heads.containsKey(id)){
-                var imported=new Change(LEGACY,encode(old),old);
-                book.fold(imported);
-                changes.add(imported);
-            }
             byte kind=expected==1?SETTLE:s.status().phase()==Phase.PENDING?ARM:START;
             var event=new Change(kind,data,s);
             book.fold(event);
