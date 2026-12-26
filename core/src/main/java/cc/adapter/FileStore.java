@@ -279,13 +279,16 @@ public final class FileStore implements Storage {
     // The atomic head names a committed byte prefix. A pending offset authorizes
     // redoing just its unfinished projection, never repairing an arbitrary old file.
     private void checkpoint(long pending,Collection<UUID> expired)throws Exception{
+        writeHead(root.resolve("published"),book,pending,expired);
+    }
+    private void writeHead(Path file,Book state,long pending,Collection<UUID> expired)throws Exception{
         var bytes=new ByteArrayOutputStream();
         try(var out=new DataOutputStream(bytes)){
-            out.writeInt(1);out.writeInt(book.slot);out.writeLong(book.size);out.write(book.chain);
+            out.writeInt(1);out.writeInt(state.slot);out.writeLong(state.size);out.write(state.chain);
             out.writeLong(pending);
             for(var key:expired)uuid(out,key);
         }
-        replace(root.resolve("published"),bytes.toByteArray());
+        replace(file,bytes.toByteArray());
     }
     private void project(List<Change> changes,Collection<UUID> expired)throws Exception{
         for(var key:expired)Files.deleteIfExists(run(key));
@@ -302,8 +305,12 @@ public final class FileStore implements Storage {
         if(book!=null)return;
         var state=new Book();
         var head=root.resolve("published");
-        if(Files.notExists(head,LinkOption.NOFOLLOW_LINKS)){
-            if(Files.exists(events(0)) || Files.exists(events(1)))throw new IOException("missing event head");
+        boolean absent=Files.notExists(head,LinkOption.NOFOLLOW_LINKS);
+        boolean importing=absent && Files.exists(events(0),LinkOption.NOFOLLOW_LINKS);
+        if(absent && !Files.notExists(events(1),LinkOption.NOFOLLOW_LINKS))throw new IOException("missing event head");
+        if(importing)head=root.resolve("importing");
+        else if(absent){
+            if(!Files.notExists(events(0),LinkOption.NOFOLLOW_LINKS))throw new IOException("unknown event state");
             for(var id:legacyIndex()){
                 byte[] bytes=sealed(run(id));
                 state.fold(new Change(LEGACY,bytes,decode(run(id),bytes)));
@@ -322,10 +329,13 @@ public final class FileStore implements Storage {
             while(in.available()>0)expired.add(uuid(in));
             if(state.slot<0 || state.slot>1 || end<0 || end>LOG_LIMIT || from< -1 ||
                     from>end || expired.size()>EXPIRY)throw new IOException("event head");
+            if(importing && (state.slot!=0 || from!=-1 || !expired.isEmpty() || end==0 || Files.size(events(0))!=end))
+                throw new IOException("invalid opening head");
             if(end!=0)try(var log=stream(state.slot)){
                 while(state.size<end){
                     boolean redo=from>=0 && state.size>=from;
                     Change change=next(log);
+                    if(importing && change.kind()!=LEGACY)throw new IOException("not an opening inventory");
                     state.fold(change);
                     if(redo){
                         if(pending.size()>=128)throw new IOException("unexpected batch");
@@ -336,7 +346,18 @@ public final class FileStore implements Storage {
             if(state.size!=end || !Arrays.equals(state.chain,digest))throw new IOException("event history");
         }
         book=state;
+        if(importing){
+            // No head exists yet. Only finish the exact sealed import with all
+            // original rows still present, and never infer a head from a log.
+            if(inventory().size()!=state.heads.size())throw new IOException("changed opening inventory");
+            for(var id:state.heads.keySet())checked(run(id));
+            publishOpening();
+        }
         if(!pending.isEmpty() || !expired.isEmpty())project(pending,expired);
+    }
+    private void publishOpening()throws IOException{
+        Files.move(root.resolve("importing"),root.resolve("published"),StandardCopyOption.ATOMIC_MOVE);
+        syncDirectory();
     }
     private void synchronizeView(FileChannel channel)throws Exception{
         long current=revision(channel);
@@ -394,10 +415,12 @@ public final class FileStore implements Storage {
                 }
                 out.flush();channel.force(true);
             }
+            if(legacy)writeHead(root.resolve("importing"),replacement,-1,List.of());
             Files.move(stage,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
             syncDirectory();
             book=replacement;
-            checkpoint(-1,expired);
+            if(legacy)publishOpening();
+            else checkpoint(-1,expired);
             if(!expired.isEmpty())project(List.of(),expired);
         }finally{Files.deleteIfExists(stage);}
     }
@@ -569,6 +592,8 @@ public final class FileStore implements Storage {
         cursors.clear();
         Set<UUID> removed=new HashSet<>();
         for(var file:expired)removed.add(UUID.fromString(file.getFileName().toString().substring(0,36)));
+        // Record the complete opening state before retiring any legacy rows.
+        if(Files.notExists(root.resolve("published")))compact(Set.of());
         compact(removed);
         return true;
     }
