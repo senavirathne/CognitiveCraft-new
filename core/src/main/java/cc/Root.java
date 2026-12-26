@@ -545,6 +545,8 @@ final class Root implements App {
                         store.compareAndSet(scope,refusal,admission.revision()).whenComplete(
                             (ignored,error)->submission.complete(rejected));
                     }catch(RuntimeException ex){submission.complete(rejected);}
+                    // A late start cannot borrow time from private settlement.
+                    if(tick>=publication)submission.complete(rejected);
                 }else submission.complete(rejected);
                 reply(source,"request rejected: storage unavailable");
                 return;
@@ -636,7 +638,7 @@ final class Root implements App {
             return true;
         }
         boolean settle(){
-            if(!accepted && !submission.isDone() && tick>=deadline)
+            if(!accepted && !submission.isDone() && tick>=publication)
                 submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
             try{
                 if(repair==null)return readBack();
