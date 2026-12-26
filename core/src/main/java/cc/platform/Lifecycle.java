@@ -8,7 +8,7 @@ public final class Lifecycle {
     /** Why a run is fenced. Each cause has its own text so a fence is never mislabeled. */
     public enum Fence {
         STORAGE("storage failure"),UNAVAILABLE("storage unavailable"),UNCERTAIN("effects uncertain"),
-        CLEANUP("cleanup unconfirmed");
+        CLOCK("clock regressed"),CLEANUP("cleanup unconfirmed");
         private final String text;
         Fence(String text){this.text=text;}
     }

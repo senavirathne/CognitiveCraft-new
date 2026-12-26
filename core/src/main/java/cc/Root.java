@@ -49,7 +49,7 @@ final class Root implements App {
     // tick counts the bound clock from its reading at bind.
     private long tick,recoveryRevision=-1;
     private static final long RECOVERY_LIMIT=400,READ_RETRY=20;
-    private boolean available,stopped,broken;
+    private boolean available,stopped,broken,clockFenced;
 
     Root(UUID world,Host host,Mode mode,int delay,Player player,Storage store,Clock clock,Runnable hostTick,
          Composition.Graph graph,Recorder recorder){
@@ -192,8 +192,16 @@ final class Root implements App {
     public void tick(){
         confined();
         hostTick.run();
-        long elapsed=clock.tick()-origin;
+        long reading=clock.tick();
+        long elapsed=reading-origin;
+        if(reading<origin || elapsed<tick || elapsed>Long.MAX_VALUE-1024){
+            // Keep the high-water mark and all cutoffs. This turn can revoke but never grant.
+            clockFenced=true;
+            scheduler.slice(Run::clockFault);
+            return;
+        }
         if(elapsed==tick)return;
+        clockFenced=false;
         tick=elapsed;
         if(!available){recover();return;}
         unresolved.removeIf(Run::settle);
@@ -276,6 +284,7 @@ final class Root implements App {
     public CompletionStage<Submission> submit(PrincipalSource source,Envelope input){
         confined();
         if(!valid(source))return reject(source,Reason.AUTHORITY_DENIED);
+        if(clockFenced)return reject(source,Reason.BUDGET_EXHAUSTED);
         if(!ready())return reject(source,Reason.STORAGE_UNAVAILABLE);
         Request request;
         if(input==null)return reject(source,Reason.REQUEST_INVALID);
@@ -452,6 +461,22 @@ final class Root implements App {
             }
             reply(source,result.message());
         }
+        void clockFault(){
+            if(accepted && (phase==Phase.ACTIVE || phase==Phase.CLEANUP)){
+                // No closing offer exists yet. A live handle may still have acted.
+                var interrupted=Lifecycle.interrupt(current(),true);
+                if(waiting!=null){
+                    var end=new Terminal(Shell.INTERRUPTED,Optional.empty(),Reason.INTERRUPTED,
+                        interrupted.terminal().orElseThrow().owner(),interrupted.terminal().orElseThrow().binding(),
+                        new Effects(Certainty.UNCERTAIN,0,0,List.of()));
+                    interrupted=transition(id,trace,Phase.CLOSED,stages,0,end);
+                }
+                expected=new Snapshot(scope,source.epoch()+1,++generation,2,interrupted);
+                value=null;
+            }
+            // A submitted close remains authoritative. Reconcile it before any retry.
+            fail(Fence.CLOCK);
+        }
         void fail(Fence cause){
             if(phase==Phase.FENCED)return;
             scheduler.release(source.principal(),this);
@@ -470,8 +495,8 @@ final class Root implements App {
                 return;
             }
             // Release the scheduler, but keep the history reservation while durability is unknown.
-            if(cause==Fence.STORAGE||cause==Fence.UNAVAILABLE){
-                due=deadline;
+            if(cause==Fence.STORAGE||cause==Fence.UNAVAILABLE||cause==Fence.CLOCK){
+                due=cause==Fence.CLOCK?tick+1:deadline;
                 unresolved.add(this);
             }
             phase=Phase.FENCED;
