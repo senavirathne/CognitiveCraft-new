@@ -301,7 +301,7 @@ public final class FileStore implements Storage {
         }
     }
     private Book book;
-    // A verified final head specifies the one committed prefix missing at bind.
+    // A sealed publication specifies the one committed prefix missing at bind.
     // Never fall back to import or an empty world while that proof is outstanding.
     private byte[] requiredHead;
     private record RejectedStream(Map<String,Object> stamp,boolean unsupported){}
@@ -380,8 +380,6 @@ public final class FileStore implements Storage {
         var pending=new ArrayList<Change>();
         var expired=new ArrayList<UUID>();
         byte[] publication=sealed(head);
-        if(requiredHead!=null && !Arrays.equals(publication,requiredHead))
-            throw new IOException("different publication during recovery");
         try(var in=new DataInputStream(new ByteArrayInputStream(publication))){
             if(in.readInt()!=1)throw new IOException("unknown event format");
             state.slot=in.readInt();
@@ -393,8 +391,14 @@ public final class FileStore implements Storage {
                     from>end || expired.size()>EXPIRY)throw new IOException("event head");
             if(importing && (state.slot!=0 || from!=-1 || !expired.isEmpty() || end==0 || Files.size(events(0))!=end))
                 throw new IOException("invalid opening head");
-            if(recovery && !importing && from==-1 && expired.isEmpty() && end>0)
-                requiredHead=publication;
+            if(requiredHead!=null && !Arrays.equals(publication,requiredHead)){
+                // A second owner may have finished this exact projection. A final
+                // head ends in the offset alone after version, slot, size and digest.
+                int prefix=publication.length-Long.BYTES;
+                if(from!=-1 || !expired.isEmpty() || !Arrays.equals(publication,0,prefix,requiredHead,0,prefix))
+                    throw new IOException("different publication during recovery");
+            }
+            if(recovery && !importing && end>0)requiredHead=publication;
             var stamp=requiredHead==null?null:streamVersion(state.slot);
             if(stamp!=null && invalidStream!=null && stamp.equals(invalidStream.stamp())){
                 if(invalidStream.unsupported())throw new UnsupportedOperationException();
