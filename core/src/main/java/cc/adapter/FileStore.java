@@ -19,6 +19,7 @@ import java.nio.file.attribute.FileTime;
 import java.security.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import static java.nio.file.StandardOpenOption.*;
 
 public final class FileStore implements Storage {
@@ -704,7 +705,9 @@ public final class FileStore implements Storage {
         compact(removed);
         return true;
     }
-    private record Write(Scope scope,Snapshot row,long expected){}
+    private record Write(Scope scope,Snapshot row,long expected,AtomicBoolean withdrawal){
+        boolean withdrawn(){return withdrawal!=null && withdrawal.get();}
+    }
     private final class Batch {
         final List<Write> offers=new ArrayList<>();
         final List<Ack> replies=new ArrayList<>();
@@ -786,7 +789,9 @@ public final class FileStore implements Storage {
                 return ack(s,expected,WriteState.FAILED);
             }
             // Only shared operations below this point can invalidate the batch.
-            if(opening && !room(channel))return ack(s,expected,WriteState.FAILED);
+            // Authority may have ended during the lock wait or the capacity check.
+            if(opening && (request.withdrawn() || !room(channel) || request.withdrawn()))
+                return ack(s,expected,WriteState.FAILED);
             if(!publishing){
                 if(Files.notExists(root.resolve("published"))){
                     if(book.heads.isEmpty())checkpoint(-1,List.of());
@@ -836,12 +841,18 @@ public final class FileStore implements Storage {
             }
         });
     }
-    public synchronized CompletionStage<Ack> compareAndSet(Scope scope,Snapshot s,long expected){
+    public CompletionStage<Ack> compareAndSet(Scope scope,Snapshot s,long expected){
+        return offer(scope,s,expected,null);
+    }
+    public CompletionStage<Ack> opening(Scope scope,Snapshot row,AtomicBoolean withdrawn){
+        return offer(scope,row,0,withdrawn);
+    }
+    private synchronized CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,AtomicBoolean withdrawn){
         // Group only adjacent closures. Each offer still consumes its own worker slot.
         var batch=expected==1 && pending!=null?pending:new Batch();
         int index=batch.offers.size();
         var result=worker.enqueue(()->batch.process(index));
-        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected));
+        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn));
         pending=expected==1 && batch.offers.size()<64?batch:null;
         return result;
     }

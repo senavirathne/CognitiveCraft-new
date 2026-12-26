@@ -2,6 +2,7 @@ package cc;
 
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.nio.charset.StandardCharsets;
 import cc.contract.Types.*;
 import cc.contract.Outcomes.*;
@@ -416,6 +417,7 @@ final class Root implements App {
         final Recorder.Trace events=recorder==null?null:recorder.trace(id,trace);
         final List<Stage> stages=new ArrayList<>();
         final CompletableFuture<Submission> submission=new CompletableFuture<>();
+        final AtomicBoolean withdrawn=new AtomicBoolean();
         Phase phase=Phase.PENDING;
         long generation=1,due,publication;
         boolean accepted,refusalPending;
@@ -442,7 +444,8 @@ final class Root implements App {
         void write(Status status,long revision){
             expected=new Snapshot(scope,source.epoch(),generation,revision+1,status);
             publication=Math.min(tick+100,deadline);
-            ack=store.compareAndSet(scope,expected,revision).toCompletableFuture();
+            ack=(revision==0?Composition.opening(store,scope,expected,withdrawn)
+                :store.compareAndSet(scope,expected,revision)).toCompletableFuture();
         }
         void finish(Shell shell,Reason reason){
             seal(end(shell,reason,stages));
@@ -544,6 +547,8 @@ final class Root implements App {
             if(phase==Phase.FENCED)return;
             scheduler.release(source.principal(),this);
             if(!accepted){
+                // Withdraw a queued opening. Only readback can settle a write already underway.
+                withdrawn.set(true);
                 if(events!=null)events.rejected(Reason.STORAGE_UNAVAILABLE);
                 // Rejection is final. A possibly committed start still needs a private,
                 // bounded settlement slot. It must never enter the route or publish an ID.

@@ -43,6 +43,11 @@ public final class Composition {
         return store instanceof FileStore files ? files.recoveryPage(cursor,limit)
             : store.read(Optional.empty(),cursor,limit);
     }
+    static java.util.concurrent.CompletionStage<Ack> opening(Storage storage,Scope scope,Snapshot row,
+            java.util.concurrent.atomic.AtomicBoolean withdrawn){
+        return storage instanceof FileStore files ? files.opening(scope,row,withdrawn)
+            : storage.compareAndSet(scope,row,0);
+    }
     // Settle by run ID on the file adapter. Other stores keep their existing
     // paged interface and are called only on the host thread.
     static java.util.concurrent.CompletionStage<ReadResult> readSettlement(
