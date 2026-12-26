@@ -1,4 +1,8 @@
 {
+  "candidate_route": {
+    "ref": "l1-v21",
+    "handoff": "3905b1223f31c0ba08b645443c85bafda2e46a8b"
+  },
   "downloads": {
     "asm-9.10.1.jar": [
       "https://maven.fabricmc.net/org/ow2/asm/asm/9.10.1/asm-9.10.1.jar",
