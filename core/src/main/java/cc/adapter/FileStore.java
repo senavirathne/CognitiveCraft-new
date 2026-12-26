@@ -87,9 +87,18 @@ public final class FileStore implements Storage {
     }
     private static byte[] sealed(Path path)throws Exception{return sealed(path,MAX_BYTES);}
     private static byte[] sealed(Path path,int limit)throws Exception{
-        if(!Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS)||Files.size(path)>limit)throw new IOException();
-        byte[] all=Files.readAllBytes(path);
-        if(all.length<=32)throw new IOException();
+        byte[] all;
+        try{
+            var attrs=Files.readAttributes(path,java.nio.file.attribute.BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+            all=attrs.isRegularFile() && attrs.size()<=limit?Files.readAllBytes(path):null;
+        }catch(NoSuchFileException absent){
+            throw new IOException("missing stored data",absent);
+        }catch(IOException failure){
+            // Only failed physical I/O is retryable. Decode and integrity failures
+            // below this boundary must never be mistaken for a temporary outage.
+            throw (FileSystemException)new FileSystemException(path.toString()).initCause(failure);
+        }
+        if(all==null || all.length<=32 || all.length>limit)throw new IOException();
         byte[] payload=Arrays.copyOf(all,all.length-32);
         if(!MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(payload),
             Arrays.copyOfRange(all,payload.length,all.length)))throw new IOException();
