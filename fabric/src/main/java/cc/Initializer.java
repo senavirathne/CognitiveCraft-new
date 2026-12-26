@@ -29,7 +29,7 @@ public final class Initializer implements DedicatedServerModInitializer {
     private CompletableFuture<UUID> identity;
     private int idle;
     private boolean warned;
-    private FabricPlayer channel;
+    private FabricPlayer channel,retiring;
     public void onInitializeServer(){
         mode=Mode.valueOf(System.getProperty("cc.mode","production").toUpperCase(Locale.ROOT));
         ticks=Integer.parseInt(System.getProperty("cc.ticks","1"));
@@ -52,11 +52,23 @@ public final class Initializer implements DedicatedServerModInitializer {
             if(channel!=null){
                 channel.app.tick();
                 store.flushTelemetry();
-            }else bind(server);
+            }else if(identity!=null)bind(server);
+        });
+        ServerLifecycleEvents.SERVER_STOPPING.register(server->{
+            // Retire ingress and late binding before world saving. The worker
+            // drains accepted jobs in order without blocking the server here.
+            identity=null;
+            if(channel!=null){
+                retiring=channel;
+                channel=null;
+            }
+            if(store!=null)store.beginClose();
         });
         ServerLifecycleEvents.SERVER_STOPPED.register(server->{
-            var closing=channel;
-            channel=null;
+            // Keep the bounded completion check, including partial startup.
+            var closing=retiring!=null?retiring:channel;
+            channel=retiring=null;
+            identity=null;
             if(closing!=null)closing.app.close();
             else if(store!=null)store.close();
         });
