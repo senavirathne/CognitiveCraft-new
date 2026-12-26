@@ -43,6 +43,10 @@ final class Root implements App {
     private CompletableFuture<ReadResult> pages,prefetched;
     private record Closing(Snapshot row,CompletableFuture<Ack> ack){}
     private final Queue<Closing> closing=new ArrayDeque<>();
+    // Exact proposals since the preceding stable inventory. A later scan can
+    // prove completion even after a whole batch lost its acknowledgements.
+    private final Map<UUID,Snapshot> proposed=new HashMap<>();
+    private int verifiedClosures;
     private Set<UUID> reported=new HashSet<>();
     private long retryAt,pageBy;
     private final RecoveryWindow startup;
@@ -134,7 +138,7 @@ final class Root implements App {
         receipts.clear();
         closing.clear();
         history.clear();
-        scanned=privateFences=0;
+        scanned=privateFences=verifiedClosures=0;
         recoveryRevision=-1;
         retryAt=tick+READ_RETRY;
     }
@@ -185,6 +189,7 @@ final class Root implements App {
                         }else if(old.phase()==Phase.RECONCILING && Lifecycle.refused(old)){
                             recovery.add(Lifecycle.refuse(row,true));
                         }else if(old.terminal().isPresent()){
+                            if(row.equals(proposed.get(old.run())))verifiedClosures++;
                             var terminal=old.terminal().orElseThrow();
                             if(terminal.owner().orElse(null)==Execution){
                                 for(var key:terminal.effects().receipts())if(!receipts.add(key)){broken=true;return;}
@@ -201,6 +206,14 @@ final class Root implements App {
                 if(next>=0){readPage(next);return;}
                 pages=prefetched=null;
                 startup.verified();
+                // Consume a verified batch only once. This authorizes settlement
+                // of the next rows, never a retry of an unchanged failed write.
+                if(!proposed.isEmpty() && verifiedClosures==proposed.size()){
+                    proposed.clear();
+                    verifiedClosures=0;
+                    startup.writing=false;
+                    if(tick>=startup.until)startup.until=tick+RECOVERY_LIMIT;
+                }
             }
             // Scan the entire revision before invalidating any cursor. Observe acknowledgements
             // in publication order and keep at most one page of closures on the worker.
@@ -214,10 +227,16 @@ final class Root implements App {
             while(!recovery.isEmpty() && closing.size()<HOT_LIMIT && tick<startup.until){
                 startup.writing=true;
                 var row=recovery.remove();
+                var prior=proposed.putIfAbsent(row.status().run(),row);
+                if(prior!=null && !row.equals(prior) || proposed.size()>8192){
+                    broken=true;
+                    return;
+                }
                 var ack=store.compareAndSet(row.scope(),row,row.revision()-1);
                 closing.add(new Closing(row,ack.toCompletableFuture()));
             }
             if(recovery.isEmpty() && closing.isEmpty()){
+                proposed.clear();
                 reported=null;
                 available=true;
             }
