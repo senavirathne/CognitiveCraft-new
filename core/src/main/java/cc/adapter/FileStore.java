@@ -23,6 +23,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static java.nio.file.StandardOpenOption.*;
 
 public final class FileStore implements Storage {
+    // Closing any descriptor for a POSIX lock file can drop this process's
+    // lock, even after a failed overlapping lock attempt. Claim the real
+    // directory before opening the channel and release it after close.
+    private record LocalOwner(Path directory) implements AutoCloseable {
+        private static final Set<Path> active=ConcurrentHashMap.newKeySet();
+        LocalOwner {
+            if(!active.add(directory))throw new java.nio.channels.OverlappingFileLockException();
+        }
+        public void close(){active.remove(directory);}
+    }
     private final Path root;
     private final StorageWorker worker=new StorageWorker();
     private record Cursor(Optional<Scope> scope,int offset,List<Path> paths,long view) {}
@@ -635,7 +645,8 @@ public final class FileStore implements Storage {
             if(limit<1||limit>64||offset<0)return failed(ReadState.CONFLICT,Reason.REQUEST_INVALID);
             try{
                 if(requiredHead==null)Files.createDirectories(root);
-                try(var channel=requiredHead==null
+                try(var owner=new LocalOwner(root.toRealPath());
+                        var channel=requiredHead==null
                         ?FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS)
                         :FileChannel.open(root.resolve(".lock"),READ,WRITE,LinkOption.NOFOLLOW_LINKS);
                         var lock=channel.lock()){
@@ -770,7 +781,8 @@ public final class FileStore implements Storage {
                 boolean verified=false;
                 try{
                     Files.createDirectories(root);
-                    try(var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
+                    try(var owner=new LocalOwner(root.toRealPath());
+                            var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
                             var lock=channel.lock()){
                         synchronizeView(channel,null);
                         verified=true;
@@ -873,7 +885,8 @@ public final class FileStore implements Storage {
         pending=null;
         return worker.enqueue(()->{
             Files.createDirectories(root);
-            try(var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
+            try(var owner=new LocalOwner(root.toRealPath());
+                    var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
                     var lock=channel.lock()){
                 Path file=root.resolve("world");
                 if(!Files.exists(file,LinkOption.NOFOLLOW_LINKS)){
