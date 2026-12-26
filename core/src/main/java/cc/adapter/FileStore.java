@@ -291,6 +291,11 @@ public final class FileStore implements Storage {
         }
     }
     private Book book;
+    // A verified final head specifies the one committed prefix missing at bind.
+    // Never fall back to import or an empty world while that proof is outstanding.
+    private byte[] requiredHead;
+    private record RejectedStream(Map<String,Object> stamp,boolean unsupported){}
+    private RejectedStream invalidStream;
     private Path events(int slot){return root.resolve("events."+slot);}
     private Path run(UUID id){return root.resolve(id+".run");}
     private Snapshot checked(Path file)throws Exception{
@@ -307,10 +312,13 @@ public final class FileStore implements Storage {
     private static Change next(DataInputStream in)throws Exception{
         byte kind=in.readByte();
         int size=in.readInt();
-        if(size<1 || size>MAX_BYTES-32)throw new IOException("event length");
+        if(size<1 || size>MAX_BYTES-32)throw new IllegalArgumentException("event length");
         byte[] data=new byte[size];
         in.readFully(data);
-        return new Change(kind,data,decode(null,data));
+        // Decoding only sees bytes already read. A transport error above must
+        // remain retryable even when file metadata has not changed.
+        try{return new Change(kind,data,decode(null,data));}
+        catch(IOException invalid){throw new IllegalArgumentException("event data",invalid);}
     }
     // The atomic head names a committed byte prefix. A pending offset authorizes
     // redoing just its unfinished projection, never repairing an arbitrary old file.
@@ -341,11 +349,12 @@ public final class FileStore implements Storage {
     private DataInputStream stream(int slot)throws IOException{
         return new DataInputStream(new BufferedInputStream(Files.newInputStream(events(slot),READ,LinkOption.NOFOLLOW_LINKS)));
     }
-    private void load()throws Exception{
+    private void load(boolean recovery)throws Exception{
         if(book!=null)return;
         var state=new Book();
         var head=root.resolve("published");
         boolean absent=Files.notExists(head,LinkOption.NOFOLLOW_LINKS);
+        if(absent && requiredHead!=null)throw new IOException("missing publication");
         boolean importing=absent && Files.exists(events(0),LinkOption.NOFOLLOW_LINKS);
         if(absent && !Files.notExists(events(1),LinkOption.NOFOLLOW_LINKS))throw new IOException("missing event head");
         if(importing)head=root.resolve("importing");
@@ -360,7 +369,10 @@ public final class FileStore implements Storage {
         }
         var pending=new ArrayList<Change>();
         var expired=new ArrayList<UUID>();
-        try(var in=new DataInputStream(new ByteArrayInputStream(sealed(head)))){
+        byte[] publication=sealed(head);
+        if(requiredHead!=null && !Arrays.equals(publication,requiredHead))
+            throw new IOException("different publication during recovery");
+        try(var in=new DataInputStream(new ByteArrayInputStream(publication))){
             if(in.readInt()!=1)throw new IOException("unknown event format");
             state.slot=in.readInt();
             long end=in.readLong();
@@ -371,19 +383,36 @@ public final class FileStore implements Storage {
                     from>end || expired.size()>EXPIRY)throw new IOException("event head");
             if(importing && (state.slot!=0 || from!=-1 || !expired.isEmpty() || end==0 || Files.size(events(0))!=end))
                 throw new IOException("invalid opening head");
+            if(recovery && !importing && from==-1 && expired.isEmpty() && end>0)
+                requiredHead=publication;
+            var stamp=requiredHead==null?null:streamVersion(state.slot);
+            if(stamp!=null && invalidStream!=null && stamp.equals(invalidStream.stamp())){
+                if(invalidStream.unsupported())throw new UnsupportedOperationException();
+                throw new IOException("unverified committed stream");
+            }
+            if(stamp!=null && (long)stamp.get("size")<end)throw new IOException("short committed stream");
             if(end!=0)try(var log=stream(state.slot)){
                 while(state.size<end){
                     boolean redo=from>=0 && state.size>=from;
                     Change change=next(log);
                     if(importing && change.kind()!=LEGACY)throw new IOException("not an opening inventory");
-                    state.fold(change);
+                    try{state.fold(change);}
+                    catch(IOException invalid){throw new IllegalArgumentException("event order",invalid);}
                     if(redo){
                         if(pending.size()>=128)throw new IOException("unexpected batch");
                         pending.add(change);
                     }
                 }
+            }catch(EOFException|IllegalArgumentException|UnsupportedOperationException invalid){
+                if(stamp!=null)invalidStream=new RejectedStream(stamp,invalid instanceof UnsupportedOperationException);
+                throw invalid;
             }
-            if(state.size!=end || !Arrays.equals(state.chain,digest))throw new IOException("event history");
+            if(state.size!=end || !Arrays.equals(state.chain,digest)){
+                if(stamp!=null)invalidStream=new RejectedStream(stamp,false);
+                throw new IOException("event history");
+            }
+            invalidStream=null;
+            requiredHead=null;
         }
         book=state;
         if(importing){
@@ -404,8 +433,11 @@ public final class FileStore implements Storage {
     // The lock generation tracks other writers. A damaged head or event file
     // can change independently, even while this owner holds a verified view.
     private Map<String,Object> streamVersion()throws IOException{
-        if(book.size==0 || !root.getFileSystem().supportedFileAttributeViews().contains("unix"))return null;
-        return Files.readAttributes(events(book.slot),"unix:dev,ino,size,ctime,lastModifiedTime",LinkOption.NOFOLLOW_LINKS);
+        return book.size==0?null:streamVersion(book.slot);
+    }
+    private Map<String,Object> streamVersion(int slot)throws IOException{
+        if(!root.getFileSystem().supportedFileAttributeViews().contains("unix"))return null;
+        return Files.readAttributes(events(slot),"unix:dev,ino,size,ctime,lastModifiedTime",LinkOption.NOFOLLOW_LINKS);
     }
     private void verifyPublication()throws Exception{
         if(!Arrays.equals(sealed(root.resolve("published")),headBytes(book,-1,List.of())))
@@ -424,7 +456,7 @@ public final class FileStore implements Storage {
             throw new IOException("changed committed events");
         book.streamVersion=current;
     }
-    private void synchronizeView(FileChannel channel)throws Exception{
+    private void synchronizeView(FileChannel channel,AtomicBoolean waitingForStream)throws Exception{
         long current=revision(channel);
         if(generation!=current){
             cursors.clear();
@@ -436,9 +468,13 @@ public final class FileStore implements Storage {
             return;
         }
         try{
-            load();
+            load(waitingForStream!=null);
             if(book.published)book.streamVersion=streamVersion();
-        }catch(Exception bad){book=null;throw bad;}
+        }catch(Exception bad){
+            book=null;
+            if(waitingForStream!=null && requiredHead!=null)waitingForStream.set(true);
+            throw bad;
+        }
     }
     // Under the publication lock, bind every retained projection before checking
     // admission, expiry or receipt ownership. The signed writer had no index.
@@ -579,26 +615,32 @@ public final class FileStore implements Storage {
         return new ReadResult(rows,next,Optional.empty(),view,result);
     }
     public synchronized CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit){
-        return read(scope,offset,limit,null,false);
+        return read(scope,offset,limit,null,null);
     }
     /** Private recovery view. Never return a damaged row as a completed result. */
     public synchronized CompletionStage<ReadResult> recoveryPage(long offset,int limit){
-        return read(Optional.empty(),offset,limit,null,true);
+        return recoveryPage(offset,limit,new AtomicBoolean());
+    }
+    public synchronized CompletionStage<ReadResult> recoveryPage(long offset,int limit,AtomicBoolean waitingForStream){
+        return read(Optional.empty(),offset,limit,null,Objects.requireNonNull(waitingForStream));
     }
     /** Read only this run when settling a lost acknowledgement. */
     public synchronized CompletionStage<ReadResult> readRun(Scope scope,UUID run){
-        return read(Optional.of(scope),0,1,run,false);
+        return read(Optional.of(scope),0,1,run,null);
     }
-    private CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit,UUID key,boolean recovery){
+    private CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit,UUID key,AtomicBoolean waitingForStream){
+        boolean recovery=waitingForStream!=null;
         pending=null;
         return worker.enqueue(()->{
             if(limit<1||limit>64||offset<0)return failed(ReadState.CONFLICT,Reason.REQUEST_INVALID);
             try{
-                Files.createDirectories(root);
-                try(var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
+                if(requiredHead==null)Files.createDirectories(root);
+                try(var channel=requiredHead==null
+                        ?FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS)
+                        :FileChannel.open(root.resolve(".lock"),READ,WRITE,LinkOption.NOFOLLOW_LINKS);
                         var lock=channel.lock()){
                     try{
-                        synchronizeView(channel);
+                        synchronizeView(channel,waitingForStream);
                         // Only a failed writer can arm this observation. Check the
                         // current append target after validating the published view.
                         if(denied && (recovery || key!=null) && publicationAccess()){
@@ -730,7 +772,7 @@ public final class FileStore implements Storage {
                     Files.createDirectories(root);
                     try(var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
                             var lock=channel.lock()){
-                        synchronizeView(channel);
+                        synchronizeView(channel,null);
                         verified=true;
                         collectOpeningState();
                         for(var request:offers)replies.add(write(channel,request));

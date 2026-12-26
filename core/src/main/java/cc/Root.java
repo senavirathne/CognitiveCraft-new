@@ -42,6 +42,8 @@ final class Root implements App {
     // Each unresolved save owns a protected status or a private pending-start slot.
     private final List<Run> unresolved=new ArrayList<>(HOT_LIMIT);
     private CompletableFuture<ReadResult> pages,prefetched;
+    private AtomicBoolean waitingForStream;
+    private boolean checkingStream;
     private record Closing(Snapshot row,CompletableFuture<Ack> ack){}
     private final Queue<Closing> closing=new ArrayDeque<>();
     // Exact proposals since the preceding stable inventory. A later scan can
@@ -126,20 +128,26 @@ final class Root implements App {
     }
     private void readPage(long cursor){
         pageBy=tick+RECOVERY_LIMIT;
+        var waiting=new AtomicBoolean();
+        waitingForStream=waiting;
         // Observe the original page future directly, including when the first page is
         // also the last. Optional read-ahead never changes application state off-thread.
         prefetched=null;
         try{
-            pages=Composition.recoveryPage(store,cursor,HOT_LIMIT).toCompletableFuture();
-            if(tick<startup.until && recorder==null && Composition.supportsReadAhead(store))prefetched=pages.thenCompose(first->{
+            pages=Composition.recoveryPage(store,cursor,HOT_LIMIT,waiting).toCompletableFuture();
+            // A continuation cursor here means the worker verified the missing
+            // prefix and returned its first page. Only the reads can run ahead.
+            boolean readAhead=tick<startup.until || checkingStream && cursor!=0 && !startup.writing;
+            if(readAhead && recorder==null && Composition.supportsReadAhead(store))prefetched=pages.thenCompose(first->{
                 if(!readable(first)||first.cursor()<0)return CompletableFuture.completedFuture(null);
-                return Composition.recoveryPage(store,first.cursor(),HOT_LIMIT);
+                return Composition.recoveryPage(store,first.cursor(),HOT_LIMIT,waiting);
             });
         }catch(RuntimeException ex){pages=CompletableFuture.failedFuture(ex);}
     }
     private void rescan(){
         // Restart only the inventory. A fresh read observes the outcome of prior CAS operations.
         pages=prefetched=null;
+        checkingStream=false;
         recovery.clear();
         receipts.clear();
         closing.clear();
@@ -175,8 +183,14 @@ final class Root implements App {
                     results=List.of(first,prefetched.join());
                 }
                 for(var batch:results){
+                    // Only a surviving publication can identify a missing stream.
+                    // The signal permits a paced observation, never a write.
                     if(batch.state()==ReadState.CORRUPT||batch.state()==ReadState.UNSUPPORTED_VERSION){
-                        broken=true;
+                        if(waitingForStream.get()){
+                            startup.unreadable=true;
+                            rescan();
+                            checkingStream=true;
+                        }else broken=true;
                         return;
                     }
                     if(!startup.observe(batch)||recoveryRevision>=0 && batch.revision()!=recoveryRevision){

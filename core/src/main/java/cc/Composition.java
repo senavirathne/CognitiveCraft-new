@@ -39,8 +39,9 @@ public final class Composition {
         return storage instanceof FileStore files?files.accessRestorations():0;
     }
     static boolean supportsReadAhead(Storage storage){return storage instanceof FileStore;}
-    static java.util.concurrent.CompletionStage<ReadResult> recoveryPage(Storage store,long cursor,int limit){
-        return store instanceof FileStore files ? files.recoveryPage(cursor,limit)
+    static java.util.concurrent.CompletionStage<ReadResult> recoveryPage(Storage store,long cursor,int limit,
+            java.util.concurrent.atomic.AtomicBoolean waitingForStream){
+        return store instanceof FileStore files ? files.recoveryPage(cursor,limit,waitingForStream)
             : store.read(Optional.empty(),cursor,limit);
     }
     static java.util.concurrent.CompletionStage<Ack> opening(Storage storage,Scope scope,Snapshot row,
