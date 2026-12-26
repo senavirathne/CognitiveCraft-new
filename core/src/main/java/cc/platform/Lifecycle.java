@@ -33,6 +33,19 @@ public final class Lifecycle {
                 Optional.empty(),Binding.REAL,new Effects(Certainty.UNCERTAIN,0,0,List.of()));
         return transition(start.run(),start.trace(),Phase.CLOSED,start.stages(),0,terminal);
     }
+    /** A refusal never grants the server permission to dispatch or expose the ID. */
+    public static Snapshot refuse(Snapshot prior,boolean settle){
+        var old=prior.status();
+        var terminal=settle?end(Shell.INTERRUPTED,Reason.AUTHORITY_DENIED,List.of()):null;
+        var status=transition(old.run(),old.trace(),settle?Phase.CLOSED:Phase.RECONCILING,List.of(),0,terminal);
+        return new Snapshot(prior.scope(),prior.epoch()+1,prior.generation()+1,prior.revision()+1,status);
+    }
+    public static boolean refused(Status status){
+        return status.stages().isEmpty() && status.remaining()==0 &&
+            (status.phase()==Phase.RECONCILING && status.terminal().isEmpty() ||
+             status.phase()==Phase.CLOSED && status.terminal().filter(
+                t->t.equals(end(Shell.INTERRUPTED,Reason.AUTHORITY_DENIED,List.of()))).isPresent());
+    }
     /** A durable interrupted snapshot can still have unresolved effects. */
     public static Status visible(Status saved){
         if(saved.terminal().orElseThrow().effects().certainty()!=Certainty.UNCERTAIN)return saved;

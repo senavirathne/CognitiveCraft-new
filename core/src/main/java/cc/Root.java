@@ -45,7 +45,7 @@ final class Root implements App {
     private final Queue<Closing> closing=new ArrayDeque<>();
     private Set<UUID> reported=new HashSet<>();
     private long retryAt,recoverBy=RECOVERY_LIMIT;
-    private int scanned;
+    private int scanned,privateFences;
     // tick counts the bound clock from its reading at bind.
     private long tick,recoveryRevision=-1;
     private static final long RECOVERY_LIMIT=400,READ_RETRY=20;
@@ -70,7 +70,7 @@ final class Root implements App {
     }
     private boolean hasRoom(){
         // Every scheduled run, even a pending start, may still need a fence.
-        int protectedSlots=scheduler.size();
+        int protectedSlots=scheduler.size()+privateFences;
         for(var run:unresolved)if(!run.accepted)protectedSlots++;
         for(var entry:history.values())if(entry.status().phase()!=Phase.CLOSED)protectedSlots++;
         return protectedSlots<HOT_LIMIT;
@@ -106,11 +106,12 @@ final class Root implements App {
         receipts.clear();
         closing.clear();
         history.clear();
-        scanned=0;
+        scanned=privateFences=0;
         recoveryRevision=-1;
         retryAt=tick+READ_RETRY;
     }
     private void restore(Snapshot row,boolean interrupted){
+        if(Lifecycle.refused(row.status()))return;
         remember(row.scope(),visible(row.status()));
         if(history.size()>HOT_LIMIT){broken=true;return;}
         if(recorder!=null && reported.size()<8192 && reported.add(row.status().run()))
@@ -148,8 +149,11 @@ final class Root implements App {
                         if(!world.equals(row.scope().world())||mode!=row.scope().mode())continue;
                         var old=row.status();
                         if(old.phase()==Phase.FENCED && old.terminal().isEmpty()){
-                            remember(row.scope(),old);
-                            if(history.size()>HOT_LIMIT){broken=true;return;}
+                            if(old.run()==null)privateFences++;
+                            else remember(row.scope(),old);
+                            if(history.size()>HOT_LIMIT || privateFences>HOT_LIMIT){broken=true;return;}
+                        }else if(old.phase()==Phase.RECONCILING && Lifecycle.refused(old)){
+                            recovery.add(Lifecycle.refuse(row,true));
                         }else if(old.terminal().isPresent()){
                             var terminal=old.terminal().orElseThrow();
                             if(terminal.owner().orElse(null)==Execution){
@@ -361,7 +365,7 @@ final class Root implements App {
         long generation=1,due,publication;
         boolean accepted;
         Object value;
-        Snapshot expected,admission;
+        Snapshot expected,admission,refusal;
         CompletableFuture<Ack> repair;
         CompletableFuture<Ack> ack;
         CompletableFuture<ReadResult> reread;
@@ -493,7 +497,17 @@ final class Root implements App {
                     due=tick+1;
                     unresolved.add(this);
                 }
-                submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
+                var rejected=new Rejected(Reason.STORAGE_UNAVAILABLE);
+                var answer=ack==null || ack.isCompletedExceptionally()?null:ack.getNow(null);
+                if(answer!=null && match(admission,answer) && answer.committed()){
+                    // The owner has revoked admission. Serialize this fact before returning
+                    // the refusal. Only the immutable rejection may leave the worker.
+                    refusal=Lifecycle.refuse(admission,false);
+                    try{
+                        store.compareAndSet(scope,refusal,admission.revision()).whenComplete(
+                            (ignored,error)->submission.complete(rejected));
+                    }catch(RuntimeException ex){submission.complete(rejected);}
+                }else submission.complete(rejected);
                 reply(source,"request rejected: storage unavailable");
                 return;
             }
@@ -545,14 +559,11 @@ final class Root implements App {
             for(var snap:batch.rows()){
                 if(snap.scope().equals(scope)&&snap.status().run().equals(id)){
                     if(!accepted){
-                        if(!snap.equals(admission)){
-                            due=tick+READ_RETRY;
-                            return snap.equals(expected);
-                        }
-                        expected=new Snapshot(scope,snap.epoch()+1,snap.generation()+1,2,
-                            Lifecycle.interrupt(snap.status(),true));
                         due=tick+READ_RETRY;
-                        repair=store.compareAndSet(scope,expected,1).toCompletableFuture();
+                        if(!snap.equals(admission) && !snap.equals(refusal))
+                            return snap.equals(expected) && snap.status().terminal().isPresent();
+                        expected=Lifecycle.refuse(snap,true);
+                        repair=store.compareAndSet(scope,expected,snap.revision()).toCompletableFuture();
                         return false;
                     }
                     if(snap.equals(expected)){publish(snap.status());return true;}
@@ -576,6 +587,8 @@ final class Root implements App {
             return false;
         }
         boolean settle(){
+            if(!accepted && !submission.isDone() && tick>=deadline)
+                submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
             try{
                 if(repair==null)return readBack();
                 if(!repair.isDone() && tick<due)return false;

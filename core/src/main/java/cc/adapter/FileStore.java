@@ -57,7 +57,8 @@ public final class FileStore implements Storage {
                 || terminal.get().last().isPresent());
             // v3 distinguishes an armed start or its unresolved, zero-stage interruption.
             boolean intent=status.phase()==Phase.PENDING || extended && status.stages().isEmpty();
-            out.writeInt(intent?3:extended?2:1);
+            // v4 records refusal independently of interruption before the first step.
+            out.writeInt(Lifecycle.refused(status)?4:intent?3:extended?2:1);
             uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());out.writeUTF(scope.mode().name());
             out.writeLong(s.epoch());out.writeLong(s.generation());out.writeLong(s.revision());
             uuid(out,status.run());uuid(out,status.trace());out.writeLong(status.remaining());
@@ -143,7 +144,7 @@ public final class FileStore implements Storage {
     private static Snapshot decode(Path path,byte[] data)throws Exception{
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
-            if(version<1 || version>3)throw new UnsupportedOperationException();
+            if(version<1 || version>4)throw new UnsupportedOperationException();
             var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
             long epoch=in.readLong(), generation=in.readLong(),revision=in.readLong();
             var id=uuid(in);var trace=uuid(in);long left=in.readLong();
@@ -175,9 +176,14 @@ public final class FileStore implements Storage {
                 terminal=new Terminal(terminal.shell(),Optional.ofNullable(last),terminal.reason(),
                     terminal.owner(),terminal.binding(),new Effects(certainty,confirmed,remaining,receipts));
             }
-            if(in.available()!=0 || revision!=(terminal==null?1:2))throw new IOException();
-            var row=new Snapshot(scope,epoch,generation,revision,Lifecycle.transition(id,trace,
-                terminal==null?(version==3?Phase.PENDING:Phase.ACTIVE):Phase.CLOSED,stages,left,terminal));
+            var open=version==4?Phase.RECONCILING:version==3?Phase.PENDING:Phase.ACTIVE;
+            var status=Lifecycle.transition(id,trace,terminal==null?open:Phase.CLOSED,stages,left,terminal);
+            if(in.available()!=0)throw new IOException();
+            if(version==4){
+                if(!Lifecycle.refused(status) || revision!=2 && !(revision==3 && terminal!=null))
+                    throw new IOException("invalid refusal");
+            }else if(revision!=(terminal==null?1:2))throw new IOException();
+            var row=new Snapshot(scope,epoch,generation,revision,status);
             validate(row);
             return row;
         }
@@ -214,12 +220,12 @@ public final class FileStore implements Storage {
         }
         replace(root.resolve("retained"),buf.toByteArray());
     }
-    // A run has at most two durable changes. The log owns their order and payload.
-    // v1/v2 files remain readable projections. Never invoke ports or issue credit on replay.
-    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4;
+    // Start and settlement, plus a small zero-stage refusal when admission is revoked.
+    // All three refusal records together fit inside the original two-record allowance.
+    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
-    private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,byte[] fingerprint){}
+    private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,boolean refused,byte[] fingerprint){}
     private record Change(byte kind,byte[] payload,Snapshot row){}
     private static final class Book {
         final LinkedHashMap<UUID,Head> heads=new LinkedHashMap<>();
@@ -242,15 +248,20 @@ public final class FileStore implements Storage {
                 case LEGACY -> before==null;
                 case START -> before==null && row.revision()==1 && status.phase()==Phase.ACTIVE;
                 case ARM -> before==null && row.revision()==1 && status.phase()==Phase.PENDING;
-                case SETTLE -> before!=null && before.revision()==1 && row.revision()==2
-                    && before.trace().equals(status.trace()) && before.scope().equals(row.scope());
+                case REFUSE,SETTLE -> before!=null && before.phase()!=Phase.CLOSED
+                    && before.revision()+1==row.revision() && before.trace().equals(status.trace())
+                    && before.scope().equals(row.scope()) && before.epoch()<=row.epoch()
+                    && before.generation()<=row.generation()
+                    && (event.kind()==REFUSE ? before.revision()==1 && status.phase()==Phase.RECONCILING
+                        : status.phase()==Phase.CLOSED && (!before.refused() || Lifecycle.refused(status)));
                 default -> false;
             };
             if(!legal || before==null && heads.size()>=MAX_RUNS)throw new IOException("invalid transition");
             for(var key:claims(row))if(!used.add(key))throw new IOException("duplicate execution receipt");
             var digest=MessageDigest.getInstance("SHA-256");
             var fingerprint=digest.digest(event.payload());
-            heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),row.generation(),fingerprint));
+            heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
+                row.generation(),status.phase(),Lifecycle.refused(status),fingerprint));
             digest.update(chain);
             digest.update(event.kind());
             chain=digest.digest(fingerprint);
@@ -491,7 +502,10 @@ public final class FileStore implements Storage {
                     var id=UUID.fromString(path.getFileName().toString().substring(0,36));
                     var head=book.heads.get(id);
                     if(head!=null && run(id).equals(path)){
-                        var fence=Lifecycle.fenced(id,head.trace(),List.of(),0,Lifecycle.Fence.STORAGE);
+                        // A refused ID stays private even when its projection is lost.
+                        var fence=head.refused()
+                            ?new Status(null,null,Phase.FENCED,List.of(),0,Optional.empty(),"run unavailable")
+                            :Lifecycle.fenced(id,head.trace(),List.of(),0,Lifecycle.Fence.STORAGE);
                         rows.add(new Snapshot(head.scope(),head.epoch(),head.generation(),head.revision(),fence));
                         continue;
                     }
@@ -676,8 +690,9 @@ public final class FileStore implements Storage {
             Path target=root.resolve(id+".run");
             Phase phase=s.status().phase();
             boolean opening=expected==0 && (phase==Phase.ACTIVE || phase==Phase.PENDING);
-            boolean closing=expected==1 && phase==Phase.CLOSED;
-            if(!scope.equals(s.scope()) || expected+1!=s.revision() || !(opening || closing) ||
+            boolean refusing=expected==1 && phase==Phase.RECONCILING && Lifecycle.refused(s.status());
+            boolean closing=phase==Phase.CLOSED && (expected==1 || expected==2 && Lifecycle.refused(s.status()));
+            if(!scope.equals(s.scope()) || expected+1!=s.revision() || !(opening || closing || refusing) ||
                     s.status().terminal().isPresent()!=closing)return conflict;
             // The book already reflects earlier winners in this batch, while the
             // file still describes the preceding publication. Check both in order.
@@ -689,7 +704,7 @@ public final class FileStore implements Storage {
                 data=encode(s);
                 if(data.length+32>MAX_BYTES)return ack(s,expected,WriteState.FAILED);
                 if(Book.claims(s).stream().anyMatch(book.used::contains))return conflict;
-                if(closing){
+                if(!opening){
                     var old=checked(target);
                     if(old.revision()!=expected || !old.scope().equals(scope) || old.status().terminal().isPresent()
                         || old.generation()>s.generation() || old.epoch()>s.epoch()
@@ -712,7 +727,7 @@ public final class FileStore implements Storage {
             // A scoped continuation keeps its original ordered membership across
             // unrelated local publications. Same-scope and global views go stale.
             cursors.values().removeIf(c->c.scope().isEmpty() || c.scope().get().equals(scope));
-            byte kind=expected==1?SETTLE:s.status().phase()==Phase.PENDING?ARM:START;
+            byte kind=refusing?REFUSE:closing?SETTLE:phase==Phase.PENDING?ARM:START;
             var event=new Change(kind,data,s);
             book.fold(event);
             changes.add(event);
