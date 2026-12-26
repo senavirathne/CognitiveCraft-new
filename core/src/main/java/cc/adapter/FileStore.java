@@ -433,7 +433,18 @@ public final class FileStore implements Storage {
             publishOpening();
         }
         book.published=true;
-        if(!pending.isEmpty() || !expired.isEmpty())project(pending,expired);
+        if(!pending.isEmpty() || !expired.isEmpty()){
+            // A paced read can encounter an unfinished projection. Check every
+            // destination before rewriting any file while another is blocked.
+            checkProjectionTarget(root.resolve("retained"));
+            for(var change:pending)checkProjectionTarget(run(change.row().status().run()));
+            for(var id:expired)checkProjectionTarget(run(id));
+            project(pending,expired);
+        }
+    }
+    private static void checkProjectionTarget(Path path)throws FileSystemException{
+        if(!Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS) && !Files.notExists(path,LinkOption.NOFOLLOW_LINKS))
+            throw new FileSystemException(path.toString(),null,"blocked projection");
     }
     private void publishOpening()throws IOException{
         Files.move(root.resolve("importing"),root.resolve("published"),StandardCopyOption.ATOMIC_MOVE);
