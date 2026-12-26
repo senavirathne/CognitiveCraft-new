@@ -347,6 +347,19 @@ public final class FileStore implements Storage {
         }
         try{load();}catch(Exception bad){book=null;throw bad;}
     }
+    // Under the publication lock, bind every retained projection before checking
+    // admission, expiry or receipt ownership. The signed writer had no index.
+    private void collectOpeningState()throws Exception{
+        if(Files.exists(root.resolve("published"),LinkOption.NOFOLLOW_LINKS))return;
+        var opening=new Book();
+        for(var path:inventory()){
+            var data=sealed(path);
+            var row=decode(path,data);
+            book.verify(row,data);
+            opening.fold(new Change(LEGACY,data,row));
+        }
+        book=opening;
+    }
     // Compaction changes slots atomically. Only settled, uncredited, expired
     // runs leave the stream. All events for each survivor keep their order.
     private void compact(Set<UUID> expired)throws Exception{
@@ -362,6 +375,7 @@ public final class FileStore implements Storage {
                     for(var id:book.heads.keySet())if(!expired.contains(id)){
                         byte[] bytes=sealed(run(id));
                         var change=new Change(LEGACY,bytes,decode(run(id),bytes));
+                        book.verify(change.row(),bytes);
                         replacement.fold(change);
                         append(out,change);
                     }
@@ -575,6 +589,7 @@ public final class FileStore implements Storage {
                     try(var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
                             var lock=channel.lock()){
                         synchronizeView(channel);
+                        collectOpeningState();
                         for(var request:offers)replies.add(write(channel,request));
                         if(publishing){
                             commit(changes,prior);
