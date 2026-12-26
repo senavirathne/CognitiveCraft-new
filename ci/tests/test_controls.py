@@ -153,6 +153,9 @@ class Hub:
     def __init__(self):
         from e2e import draw
         import uuid
+        # Read the expected input independently of the verifier under test.
+        settings=json.loads((verify.ROOT/'ci/requirements.json').read_text())
+        self.branch=settings.get('candidate_route',{}).get('ref','claude/tender-johnson-cstoom')
         self.sha,self.main='c'*40,'a'*40
         spec=limits.spec()
         names=sorted(spec['setup']+spec['contracts']+spec['implementation']+['readme.md'])
@@ -188,7 +191,7 @@ class Hub:
                     content['telemetry.json']=json.dumps(example(rows)).encode()
                 self.pack(run,content)
     def run(self,run,name,conclusion='success'):
-        return dict(id=run,head_sha=self.sha,head_branch=verify.CANDIDATE,path='.github/workflows/%s.yml'%name,
+        return dict(id=run,head_sha=self.sha,head_branch=self.branch,path='.github/workflows/%s.yml'%name,
                     event='push' if name=='fast' else 'workflow_dispatch',repository={'id':verify.REPO},
                     head_repository={'id':verify.REPO},status='completed',conclusion=conclusion,run_attempt=1)
     def pack(self,run,content):
@@ -202,9 +205,9 @@ class Hub:
     def rows(self,name):
         return json.loads(verify.entries(self.zips[5000+self.mine(name)[0]['id']],verify.EVIDENCE[name])['observations.json'])
     def mine(self,name):
-        return [r for r in self.runs[name] if r['head_branch']==verify.CANDIDATE]
+        return [r for r in self.runs[name] if r['head_branch']==self.branch]
     def get(self,path):
-        if path=='git/ref/heads/'+verify.CANDIDATE:return {'object':{'sha':self.ref}}
+        if path=='git/ref/heads/'+self.branch:return {'object':{'sha':self.ref}}
         if path.startswith('compare/'):return {'status':self.status}
         if path.startswith('git/commits/'):return {'tree':{'sha':self.commits[path.split('/')[2]]}}
         if path.startswith('git/trees/'):
@@ -314,7 +317,7 @@ class Verdict(unittest.TestCase):
     def test_complete(self):
         hub=Hub()
         content=hub.verify()
-        self.assertEqual((content['commit'],content['jar'],content['ref']),(hub.sha,Hub.JAR,verify.CANDIDATE))
+        self.assertEqual((content['commit'],content['jar'],content['ref']),(hub.sha,Hub.JAR,hub.branch))
         self.assertEqual(content['tree'],hub.commits[hub.sha])
         self.assertEqual(sorted(content['suites']),['e2e','fast','gameplay','native'])
         self.assertEqual(len(content['suites']['e2e']['cases']),108)
@@ -430,7 +433,7 @@ class Verdict(unittest.TestCase):
             fork=lambda h:h.mine('e2e')[0]['head_repository'].update(id=2),
             other_repository=lambda h:h.mine('e2e')[0]['repository'].update(id=2),
             unfiltered=lambda h:h.loose.add('e2e'),
-            unfiltered_sha=lambda h:(h.loose.add('e2e'),h.runs['e2e'][0].update(head_branch=verify.CANDIDATE)),
+            unfiltered_sha=lambda h:(h.loose.add('e2e'),h.runs['e2e'][0].update(head_branch=h.branch)),
             unfiltered_branch=lambda h:(h.loose.add('e2e'),h.runs['e2e'][0].update(head_sha=h.sha)),
             unbounded_paging=lambda h:setattr(h,'stuck',True),
             runs_count=lambda h:h.skew.update(runs=1),
@@ -591,8 +594,9 @@ class Verdict(unittest.TestCase):
     def test_event(self):
         from unittest.mock import patch
         hub=Hub()
+        foreign='setup/x' if hub.branch!='setup/x' else 'setup/y'
         run=dict(id=100,head_sha=hub.sha,event='push',workflow_id=7,run_attempt=1,path='.github/workflows/e2e.yml',
-                 conclusion='success',status='completed',head_branch='setup/x',repository={'id':verify.REPO},
+                 conclusion='success',status='completed',head_branch=foreign,repository={'id':verify.REPO},
                  head_repository={'id':verify.REPO})
         event={'repository':{'id':verify.REPO},'workflow_run':run}
         api,listing={},{}
@@ -605,7 +609,7 @@ class Verdict(unittest.TestCase):
             return hub.get(path)
         with patch.object(verify,'get',get),patch.object(verify,'download',hub.download):
             self.assertEqual(verify.inspect(event,hub.main),('bootstrap',None))
-            run['head_branch']=verify.CANDIDATE
+            run['head_branch']=hub.branch
             state,content=verify.inspect(event,hub.main)
             self.assertEqual((state,content['commit']),('ready',hub.sha))
             for change in [{'conclusion':'failure'},{'status':'in_progress'},{'event':'pull_request'},{'head_repository':{'id':2}},
@@ -619,12 +623,12 @@ class Verdict(unittest.TestCase):
                 self.assertRaises(ValueError,verify.inspect,event,hub.main)
                 event['repository']={'id':verify.REPO}
             for change in [{'head_sha':'d'*40},{'event':'workflow_dispatch'},{'workflow_id':8},{'run_attempt':2},
-                           {'path':'.github/workflows/fast.yml'},{'conclusion':'failure'},{'head_branch':'setup/x'}]:
+                           {'path':'.github/workflows/fast.yml'},{'conclusion':'failure'},{'head_branch':foreign}]:
                 with self.subTest(api=change):
                     api.update(change)
                     self.assertRaises(ValueError,verify.inspect,event,hub.main)
                     api.clear()
-            run['head_branch']='setup/x'
+            run['head_branch']=foreign
             jobs=lambda **job:[dict(dict(name='matrix',conclusion='success',head_sha=hub.sha),**job)]
             for change in [{'total_count':2},{'jobs':jobs(name='other')},{'jobs':jobs()*2},
                            {'jobs':jobs(conclusion='skipped')},{'jobs':jobs(head_sha='d'*40)}]:
@@ -637,7 +641,7 @@ class Verdict(unittest.TestCase):
                 self.assertRaises(ValueError,verify.inspect,event,hub.main)
                 run.clear();run.update(original)
             self.assertEqual(verify.inspect(event,hub.main),('bootstrap',None))
-            run['head_branch']=verify.CANDIDATE
+            run['head_branch']=hub.branch
             hub.runs['e2e'].clear()
             self.assertEqual(verify.inspect(event,hub.main),('pending',None))
             self.assertRaises(ValueError,verify.inspect,event,'b'*40)
@@ -733,7 +737,7 @@ class Jobs(unittest.TestCase):
         self.pin=subprocess.run(['openssl','pkey','-in',str(key),'-pubout','-outform','DER'],check=True,capture_output=True).stdout
         self.hub=hub=Hub()
         self.run=dict(id=100,head_sha=hub.sha,event='workflow_dispatch',workflow_id=7,run_attempt=1,path='.github/workflows/e2e.yml',
-                      conclusion='success',status='completed',head_branch=verify.CANDIDATE,repository={'id':verify.REPO},
+                      conclusion='success',status='completed',head_branch=hub.branch,repository={'id':verify.REPO},
                       head_repository={'id':verify.REPO})
         (self.folder/'event.json').write_text(json.dumps({'repository':{'id':verify.REPO},'workflow_run':self.run}))
         self.main_sha=hub.main
@@ -781,7 +785,7 @@ class Jobs(unittest.TestCase):
         env=dict(self.env,CONTENT=self.content(),VERDICT_KEY=self.key.decode())
         from unittest.mock import patch
         # The signing job parses no candidate evidence: it reads only refs and the commit.
-        allowed=('git/ref/heads/main','git/ref/heads/'+verify.CANDIDATE,'git/commits/'+self.hub.sha)
+        allowed=('git/ref/heads/main','git/ref/heads/'+self.hub.branch,'git/commits/'+self.hub.sha)
         get=self.get
         self.get=lambda path:get(path) if path in allowed else self.fail(path)
         with patch.object(verify,'download',lambda artifact:self.fail(artifact)):
@@ -815,3 +819,111 @@ class Jobs(unittest.TestCase):
         self.assertRaises(SystemExit,verify.main,['--sign'],dict(env,CONTENT=encoded(),VERDICT_KEY=''))
         self.pin=None
         self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=encoded()))
+
+
+    def test_sign_configured_route(self):
+        import base64
+        from unittest.mock import patch
+        previous=self.hub.branch
+        route='integration/l1-v21' if previous!='integration/l1-v21' else 'integration/next'
+        original=verify.json_file
+        fetch=self.hub.get
+        def configured(path):
+            data=original(path)
+            if path=='ci/requirements.json':
+                return dict(data,candidate_route=dict(ref=route,handoff=verify.HANDOFF))
+            return data
+        def get(path):
+            if path=='git/ref/heads/'+route:
+                return {'object':{'sha':self.hub.ref}}
+            return fetch(path)
+        with patch.object(verify,'json_file',side_effect=configured),patch.object(self.hub,'get',side_effect=get):
+            # A run from the previous route cannot make a successor job ready.
+            verify.main([],self.env)
+            self.assertNotEqual(self.outputs()['state'],'ready')
+            for runs in self.hub.runs.values():
+                for run in runs:
+                    if run['head_branch']==previous:
+                        run['head_branch']=route
+            self.run['head_branch']=route
+            (self.folder/'event.json').write_text(json.dumps({'repository':{'id':verify.REPO},'workflow_run':self.run}))
+            encoded=self.content()
+            self.assertEqual(self.outputs()['state'],'ready')
+            good=verify.parse(base64.b64decode(encoded))
+            self.assertEqual(good['ref'],route)
+            env=dict(self.env,CONTENT=encoded,VERDICT_KEY=self.key.decode())
+            # Same SHA on a different triggering branch must never be endorsed.
+            stale=dict(workflow_run=dict(self.run,head_branch=verify.CANDIDATE))
+            self.assertRaises(ValueError,verify.endorse,stale,env)
+            self.assertFalse((self.folder/'verdict').exists())
+            for change in ({'ref':verify.CANDIDATE},{'ref':previous},{'handoff':'d'*40}):
+                wrong=base64.b64encode(verify.canonical(dict(good,**change))).decode()
+                self.assertRaises(ValueError,verify.main,['--sign'],dict(env,CONTENT=wrong))
+            with patch.object(verify,'download',lambda artifact:self.fail(artifact)):
+                verify.main(['--sign'],env)
+            verdict=verify.parse((self.folder/'verdict/verdict.json').read_bytes())
+            self.assertEqual(verdict['ref'],route)
+            verify.check(verdict,base64.b64decode((self.folder/'verdict/verdict.sig').read_text()),self.pin)
+
+
+class CandidateRoute(unittest.TestCase):
+    def test_legacy_and_approved_route(self):
+        from unittest.mock import patch
+        with patch.object(verify,'json_file',return_value={}):
+            self.assertEqual(verify.approved_route(),(verify.CANDIDATE,verify.HANDOFF))
+        self.assertEqual(verify.approved_route(),(Hub().branch,verify.HANDOFF))
+        with patch.object(verify,'json_file',return_value={'candidate_route':{
+                'ref':'integration/l1-v21','handoff':verify.HANDOFF}}):
+            self.assertEqual(verify.approved_route(),('integration/l1-v21',verify.HANDOFF))
+
+        # Exercise the real requirements loader on disk for both approved configurations.
+        import tempfile,shutil
+        with tempfile.TemporaryDirectory() as directory:
+            root=pathlib.Path(directory)
+            (root/'ci').mkdir()
+            for name in ('suites.json','boundaries.json'):
+                shutil.copyfile(verify.ROOT/'ci'/name,root/'ci'/name)
+            for expected,config in [
+                ('claude/tender-johnson-cstoom',{}),
+                ('integration/l1-v21',{'candidate_route':dict(ref='integration/l1-v21',handoff=verify.HANDOFF)})
+            ]:
+                with self.subTest(expected=expected),patch.object(verify,'ROOT',root),patch.object(sys,'path',sys.path.copy()):
+                    (root/'ci/requirements.json').write_text(json.dumps(config))
+                    self.assertEqual(verify.approved_route(),(expected,verify.HANDOFF))
+                    self.assertEqual(Hub().verify()['ref'],expected)
+
+    def test_reject_malformed_and_unfrozen_route(self):
+        from unittest.mock import patch
+        for route in (None, {}, {'ref':'main','handoff':verify.HANDOFF},
+                      {'ref':'integration/../main','handoff':verify.HANDOFF},
+                      {'ref':'integration/l1-v21','handoff':'b'*40},
+                      {'ref':'integration/l1-v21','handoff':verify.HANDOFF,'extra':True}):
+            with self.subTest(route=route),patch.object(verify,'json_file',return_value={'candidate_route':route}):
+                self.assertRaises(ValueError,verify.approved_route)
+
+    def test_scoped_candidate_requires_matching_route_and_suites(self):
+        from unittest.mock import patch
+        hub=Hub()
+        previous=hub.branch
+        route='integration/l1-v21' if previous!='integration/l1-v21' else 'integration/next'
+        original=verify.json_file
+        fetch=hub.get
+        def configured(path):
+            data=original(path)
+            if path=='ci/requirements.json':
+                return dict(data,candidate_route=dict(ref=route,handoff=verify.HANDOFF))
+            return data
+        def get(path):
+            if path=='git/ref/heads/'+route:
+                return {'object':{'sha':hub.ref}}
+            return fetch(path)
+        with patch.object(verify,'json_file',side_effect=configured),patch.object(hub,'get',side_effect=get):
+            self.assertIsNone(hub.verify()) # The old branch's suites cannot qualify this branch.
+            for runs in hub.runs.values():
+                for run in runs:
+                    if run['head_branch']==previous:
+                        run['head_branch']=route
+            result=hub.verify()
+            self.assertEqual((result['ref'],result['handoff']),(route,verify.HANDOFF))
+            hub.ref='b'*40
+            self.assertRaises(ValueError,hub.verify)
