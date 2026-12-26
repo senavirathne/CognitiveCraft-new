@@ -418,7 +418,7 @@ final class Root implements App {
         final CompletableFuture<Submission> submission=new CompletableFuture<>();
         Phase phase=Phase.PENDING;
         long generation=1,due,publication;
-        boolean accepted;
+        boolean accepted,refusalPending;
         Object value;
         Snapshot expected,admission,refusal;
         CompletableFuture<Ack> repair;
@@ -566,6 +566,13 @@ final class Root implements App {
                     }catch(RuntimeException ex){submission.complete(rejected);}
                     // A late start cannot borrow time from private settlement.
                     if(tick>=publication)submission.complete(rejected);
+                }else if(cause==Fence.STORAGE && tick<publication &&
+                        (answer==null || !match(admission,answer) || answer.state()==WriteState.UNCERTAIN)){
+                    // The write may have landed. Use the remaining admission time to
+                    // read the exact intent and record its interruption before replying.
+                    refusalPending=true;
+                    scan();
+                    return;
                 }else submission.complete(rejected);
                 reply(source,"request rejected: storage unavailable");
                 return;
@@ -626,8 +633,13 @@ final class Root implements App {
                         if(!snap.equals(admission) && !snap.equals(refusal))
                             return snap.equals(expected) && snap.status().terminal().isPresent();
                         if(!canRetry())return false;
-                        expected=Lifecycle.refuse(snap,true);
-                        repair=store.compareAndSet(scope,expected,snap.revision()).toCompletableFuture();
+                        var close=Lifecycle.refuse(snap,true);
+                        expected=close;
+                        repair=store.compareAndSet(scope,close,snap.revision()).toCompletableFuture();
+                        if(refusalPending)repair.thenAccept(result->{
+                            if(match(close,result) && result.committed())
+                                submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
+                        });
                         return false;
                     }
                     if(snap.equals(expected)){publish(snap.status());return true;}
@@ -657,8 +669,16 @@ final class Root implements App {
             return true;
         }
         boolean settle(){
-            if(!accepted && !submission.isDone() && tick>=publication)
+            boolean done=settleWrite();
+            if(!accepted && !submission.isDone() && (done || tick>=publication))
                 submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
+            if(refusalPending && submission.isDone()){
+                refusalPending=false;
+                reply(source,"request rejected: storage unavailable");
+            }
+            return done;
+        }
+        boolean settleWrite(){
             try{
                 if(repair==null)return readBack();
                 if(!repair.isDone() && tick<due)return false;
@@ -693,7 +713,10 @@ final class Root implements App {
                     }
                     if(!ack.isDone())return;
                     var answer=ack.join();
-                    if(!match(expected,answer))return;
+                    if(!match(expected,answer)){
+                        if(!accepted)fail(Fence.STORAGE);
+                        return;
+                    }
                     if(!answer.committed()){
                         if(accepted && answer.state()==WriteState.UNCERTAIN)reconcile();
                         else fail(Fence.STORAGE);
