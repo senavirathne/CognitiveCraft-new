@@ -550,13 +550,20 @@ final class Root implements App {
                 if(expected!=null){
                     admission=expected;
                     phase=Phase.FENCED;
-                    due=tick+1;
+                    due=Math.max(due,tick+1);
                     settlement=new RecoveryWindow(tick);
                     unresolved.add(this);
                 }
                 var rejected=new Rejected(Reason.STORAGE_UNAVAILABLE);
                 var answer=ack==null || ack.isCompletedExceptionally()?null:ack.getNow(null);
-                if(answer!=null && match(admission,answer) && answer.committed()){
+                if(repair!=null){
+                    // The last admission turn already offered private interruption.
+                    // A late start response cannot authorize a second publication.
+                    expected=Lifecycle.refuse(admission,true);
+                    settlement.writing=true;
+                    due=tick+READ_RETRY;
+                    submission.complete(rejected);
+                }else if(answer!=null && match(admission,answer) && answer.committed()){
                     // The owner has revoked admission. Serialize this fact before returning
                     // the refusal. Only the immutable rejection may leave the worker.
                     refusal=Lifecycle.refuse(admission,false);
@@ -593,6 +600,23 @@ final class Root implements App {
         void reconcile(){
             phase=Phase.RECONCILING;
             scan();
+        }
+        void checkExpiringStart(){
+            // One scoped observation while the final acknowledgement is still eligible.
+            if(tick==publication-1){
+                scan();
+                due=tick+READ_RETRY;
+            }
+            if(tick!=publication || reread==null || !reread.isDone())return;
+            var proof=reread.isCompletedExceptionally()?null:reread.getNow(null);
+            reread=null;
+            // This turn saw no reply. Only a publication newer than the startup
+            // inventory and matching the whole opening can retire this intent.
+            if(proof==null || !readable(proof) || proof.state()!=ReadState.FOUND ||
+                    proof.revision()<=recoveryRevision || !proof.rows().contains(expected))return;
+            var close=Lifecycle.refuse(expected,true);
+            try{repair=store.compareAndSet(scope,close,expected.revision()).toCompletableFuture();}
+            catch(RuntimeException failure){repair=CompletableFuture.failedFuture(failure);}
         }
         boolean startResolvedBeforeRead;
         void scan(){
@@ -715,6 +739,7 @@ final class Root implements App {
                         // A lost session revokes admission even while the reply is outstanding.
                         // Reconcile the opening while its original publication budget remains.
                         if(!accepted && !valid(source))fail(Fence.STORAGE);
+                        else if(!accepted)checkExpiringStart();
                         return;
                     }
                     var answer=ack.join();
@@ -731,6 +756,8 @@ final class Root implements App {
                     // Ownership transfers only at a matching commit in the original session.
                     // Once admitted, settlement is server-owned across disconnects.
                     if(!valid(source)){fail(Fence.STORAGE);return;}
+                    // An admission read can never prove the result of a later close.
+                    reread=null;
                     admission=expected;
                     phase=Phase.ACTIVE;accepted=true;due=tick+delay;
                     trimHistory();
