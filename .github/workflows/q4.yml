@@ -1,0 +1,74 @@
+name: Q4 release archive
+on:
+  push:
+    branches: ['trial/q4-e52b3ff']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: e52b3ff446062379521db187d9a5f5064da107ad
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Verify revision and prepare one-use certificate
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = e52b3ff446062379521db187d9a5f5064da107ad
+          git rev-parse HEAD
+          umask 077
+          mkdir "$RUNNER_TEMP/measurement"
+          cd "$RUNNER_TEMP/measurement"
+          openssl req -new -newkey rsa:3072 -x509 -nodes -subj "/CN=trial-$GITHUB_RUN_ID/" -days 1 -keyout runner.key -out runner.pem 2>/dev/null
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: runner-cert
+          path: ${{ runner.temp }}/measurement/runner.pem
+          retention-days: 1
+      - name: Verify the packaged build
+        run: |
+          set -eu
+          python3 e2e/runtime.py
+          ./gradlew --offline :fabric:jar :core:testClasses
+          echo 'cfe1a242151b8d7bf36d89ad8f14d0540b04a3ed8ecb38f81a16219569402dab  fabric/build/libs/cognitivecraft.jar' | sha256sum -c -
+      - name: Prepare runtime
+        run: |
+          docker build -t measurement - <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 zlib1g libstdc++6
+          DOCKER
+      - name: Receive and verify fixed inputs
+        run: |
+          set -eu
+          umask 077
+          cd "$RUNNER_TEMP/measurement"
+          for i in {1..60}; do
+            if curl -fsS --max-time 10 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/trial/q4-input-$GITHUB_RUN_ID/input.cms?attempt=$i" -o input.cms 2>/dev/null; then break; fi
+            sleep 5
+          done
+          openssl cms -decrypt -binary -inform DER -in input.cms -inkey runner.key -out bundle
+          echo '797e448ffbe9f26109f0ad89f32be1c1f027ec848a6c06d708cebb92b422ad3b  bundle' | sha256sum -c -
+          mkdir inputs work
+          tar xzf bundle -C inputs
+      - name: Measure in isolation
+        run: |
+          set -eu
+          umask 077
+          cd "$RUNNER_TEMP/measurement"
+          code=0
+          docker run --rm --cgroupns private --network none --cpus 2 --cpuset-cpus 0,1 --memory 8g --memory-swap 8g --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" -v "$JAVA_HOME:/jdk:ro" -v "$GITHUB_WORKSPACE/core:/app/core:ro" -v "$PWD/inputs:/inputs:ro" -v "$GITHUB_WORKSPACE/fabric/build/libs:/app/fabric/build/libs:ro" -v "$GITHUB_WORKSPACE/build/sdk:/app/build/sdk:ro" -v "$PWD/work:/tmp" -w /tmp -e GITHUB_ACTIONS=true -e PATH=/jdk/bin:/usr/bin:/bin measurement bash /inputs/run > report 2>&1 || code=$?
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER -in report -out report.cms inputs/result.pem
+          exit "$code"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: timing-result
+          path: ${{ runner.temp }}/measurement/report.cms
+          if-no-files-found: error
+          retention-days: 1
