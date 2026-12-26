@@ -192,7 +192,9 @@ final class Root implements App {
     public void tick(){
         confined();
         hostTick.run();
-        tick=clock.tick()-origin;
+        long elapsed=clock.tick()-origin;
+        if(elapsed==tick)return;
+        tick=elapsed;
         if(!available){recover();return;}
         unresolved.removeIf(Run::settle);
         scheduler.slice(Run::advance);
