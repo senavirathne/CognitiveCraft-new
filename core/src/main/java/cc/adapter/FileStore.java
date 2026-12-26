@@ -33,10 +33,12 @@ public final class FileStore implements Storage {
     private boolean denied;
     private volatile long accessRestorations;
     public long accessRestorations(){return accessRestorations;}
-    private void observeAccess(){
-        boolean allowed=Files.isWritable(root) && Files.isWritable(root.resolve(".lock"));
-        if(allowed && denied)accessRestorations++;
-        denied=!allowed;
+    private boolean publicationAccess(){
+        if(!Files.isWritable(root) || !Files.isWritable(root.resolve(".lock")))return false;
+        if(book==null)return true;
+        var log=events(book.slot);
+        return Files.notExists(log,LinkOption.NOFOLLOW_LINKS)
+            || Files.isRegularFile(log,LinkOption.NOFOLLOW_LINKS) && Files.isWritable(log);
     }
     private static final int MAX_BYTES=65536;
     private static final int MAX_RUNS=8192,EXPIRY=MAX_RUNS/8;
@@ -555,7 +557,12 @@ public final class FileStore implements Storage {
                         var lock=channel.lock()){
                     try{
                         synchronizeView(channel);
-                        if(recovery || key!=null)observeAccess();
+                        // Only a failed writer can arm this observation. Check the
+                        // current append target after validating the published view.
+                        if(denied && (recovery || key!=null) && publicationAccess()){
+                            denied=false;
+                            accessRestorations++;
+                        }
                         if(key==null)return page(scope,offset,limit,recovery);
                         var path=run(key);
                         if(Files.notExists(path,LinkOption.NOFOLLOW_LINKS)){
@@ -675,9 +682,9 @@ public final class FileStore implements Storage {
                 }catch(java.nio.channels.OverlappingFileLockException busy){
                     fail(WriteState.CONFLICT);
                 }catch(Exception error){
+                    if(!publicationAccess())denied=true;
                     book=null;
                     cursors.clear();
-                    observeAccess();
                     fail(publishing?WriteState.UNCERTAIN:WriteState.FAILED);
                 }
             }
