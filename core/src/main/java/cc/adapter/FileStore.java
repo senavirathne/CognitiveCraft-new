@@ -609,16 +609,24 @@ public final class FileStore implements Storage {
         try(var dir=FileChannel.open(root,READ)){dir.force(true);}
     }
     private void publish(Path target,byte[] data)throws Exception{
-        Path temp=Files.createTempFile(root,"pending-",".tmp");
+        Path temp=root.resolve("pending-"+UUID.randomUUID()+".tmp");
+        var bytes=ByteBuffer.allocate(data.length+32).put(data)
+            .put(MessageDigest.getInstance("SHA-256").digest(data)).flip();
+        // Create and write through one exclusive handle. A failed create
+        // owns nothing, and a completed move leaves no temporary to remove.
+        var channel=root.getFileSystem().supportedFileAttributeViews().contains("posix")
+            ?FileChannel.open(temp,EnumSet.of(CREATE_NEW,WRITE),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
+            :FileChannel.open(temp,CREATE_NEW,WRITE);
+        boolean moved=false;
         try{
-            var bytes=ByteBuffer.allocate(data.length+32).put(data)
-                .put(MessageDigest.getInstance("SHA-256").digest(data)).flip();
-            try(var channel=FileChannel.open(temp,WRITE)){
+            try(channel){
                 while(bytes.hasRemaining())channel.write(bytes);
                 channel.force(true);
             }
             Files.move(temp,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
-        }finally{Files.deleteIfExists(temp);}
+            moved=true;
+        }finally{if(!moved)Files.deleteIfExists(temp);}
     }
     private static void invalidate(FileChannel channel)throws IOException{
         var bytes=ByteBuffer.allocate(Long.BYTES).putLong(Math.incrementExact(revision(channel))).flip();
