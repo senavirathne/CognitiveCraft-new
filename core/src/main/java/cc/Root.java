@@ -711,7 +711,12 @@ final class Root implements App {
                         if(accepted)reconcile();else fail(Fence.STORAGE);
                         return;
                     }
-                    if(!ack.isDone())return;
+                    if(!ack.isDone()){
+                        // A lost session revokes admission even while the reply is outstanding.
+                        // Reconcile the opening while its original publication budget remains.
+                        if(!accepted && !valid(source))fail(Fence.STORAGE);
+                        return;
+                    }
                     var answer=ack.join();
                     if(!match(expected,answer)){
                         if(!accepted)fail(Fence.STORAGE);
