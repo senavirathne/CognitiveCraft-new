@@ -241,6 +241,7 @@ public final class FileStore implements Storage {
     private record Change(byte kind,byte[] payload,Snapshot row){}
     private static final class Book {
         boolean published;
+        Map<String,Object> streamVersion;
         final LinkedHashMap<UUID,Head> heads=new LinkedHashMap<>();
         final Set<Receipt> used=new HashSet<>();
         int slot;
@@ -317,13 +318,16 @@ public final class FileStore implements Storage {
         book.published=true;
     }
     private void writeHead(Path file,Book state,long pending,Collection<UUID> expired)throws Exception{
+        replace(file,headBytes(state,pending,expired));
+    }
+    private static byte[] headBytes(Book state,long pending,Collection<UUID> expired)throws IOException{
         var bytes=new ByteArrayOutputStream();
         try(var out=new DataOutputStream(bytes)){
             out.writeInt(1);out.writeInt(state.slot);out.writeLong(state.size);out.write(state.chain);
             out.writeLong(pending);
             for(var key:expired)uuid(out,key);
         }
-        replace(file,bytes.toByteArray());
+        return bytes.toByteArray();
     }
     private void project(List<Change> changes,Collection<UUID> expired)throws Exception{
         for(var key:expired)Files.deleteIfExists(run(key));
@@ -396,6 +400,29 @@ public final class FileStore implements Storage {
         syncDirectory();
         book.published=true;
     }
+    // The lock generation tracks other writers. A damaged head or event file
+    // can change independently, even while this owner holds a verified view.
+    private Map<String,Object> streamVersion()throws IOException{
+        if(book.size==0 || !root.getFileSystem().supportedFileAttributeViews().contains("unix"))return null;
+        return Files.readAttributes(events(book.slot),"unix:dev,ino,size,ctime,lastModifiedTime",LinkOption.NOFOLLOW_LINKS);
+    }
+    private void verifyPublication()throws Exception{
+        if(!Arrays.equals(sealed(root.resolve("published")),headBytes(book,-1,List.of())))
+            throw new IOException("changed publication");
+        if(book.size==0)return;
+        // A changed inode, length or change stamp invalidates the cached prefix.
+        // Without a change stamp, always check the committed bytes. Ignore only
+        // uncommitted suffix data, exactly as on a cold open.
+        var current=streamVersion();
+        if(current!=null && current.equals(book.streamVersion))return;
+        var check=new Book();
+        try(var log=stream(book.slot)){
+            while(check.size<book.size)check.fold(next(log));
+        }
+        if(check.size!=book.size || !Arrays.equals(check.chain,book.chain))
+            throw new IOException("changed committed events");
+        book.streamVersion=current;
+    }
     private void synchronizeView(FileChannel channel)throws Exception{
         long current=revision(channel);
         if(generation!=current){
@@ -403,7 +430,14 @@ public final class FileStore implements Storage {
             book=null;
             generation=current;
         }
-        try{load();}catch(Exception bad){book=null;throw bad;}
+        if(book!=null){
+            if(book.published)verifyPublication();
+            return;
+        }
+        try{
+            load();
+            if(book.published)book.streamVersion=streamVersion();
+        }catch(Exception bad){book=null;throw bad;}
     }
     // Under the publication lock, bind every retained projection before checking
     // admission, expiry or receipt ownership. The signed writer had no index.
@@ -682,15 +716,18 @@ public final class FileStore implements Storage {
             // Detach on the one file worker. Never hold the submission monitor during I/O.
             if(index==0){
                 synchronized(FileStore.this){if(pending==this)pending=null;}
+                boolean verified=false;
                 try{
                     Files.createDirectories(root);
                     try(var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
                             var lock=channel.lock()){
                         synchronizeView(channel);
+                        verified=true;
                         collectOpeningState();
                         for(var request:offers)replies.add(write(channel,request));
                         if(publishing){
                             commit(changes,prior);
+                            book.streamVersion=streamVersion();
                             generation=revision(channel);
                         }
                     }
@@ -698,7 +735,8 @@ public final class FileStore implements Storage {
                     fail(WriteState.CONFLICT);
                 }catch(Exception error){
                     if(!publicationAccess())denied=true;
-                    book=null;
+                    // A failed check must not erase the last confirmed boundary.
+                    if(verified)book=null;
                     cursors.clear();
                     fail(publishing?WriteState.UNCERTAIN:WriteState.FAILED);
                 }
