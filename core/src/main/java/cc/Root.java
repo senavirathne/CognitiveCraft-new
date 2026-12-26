@@ -98,8 +98,12 @@ final class Root implements App {
      * observation of the failed prerequisite can reopen it. No route runs here. */
     private final class RecoveryWindow {
         long until,view=-1,access=Composition.accessRestorations(store);
+        final AtomicBoolean readDenied=new AtomicBoolean();
         boolean unreadable,writing;
         RecoveryWindow(long start){until=start+RECOVERY_LIMIT;}
+        CompletionStage<Ack> save(Snapshot row,long prior){
+            return Composition.settlement(store,row,prior,readDenied);
+        }
         boolean observe(ReadResult page){
             if(page==null){unreadable=true;return false;}
             if(page.revision()<view)return false;
@@ -111,10 +115,11 @@ final class Root implements App {
             return true;
         }
         void verified(){
-            // A read outage can explain a stalled scan. Once a CAS is pending,
-            // an unchanged reread cannot demonstrate renewed write access.
+            // A verified inventory or exact scoped read also restores a read
+            // denied inside this window's CAS. It cannot prove a write landed.
             long now=Composition.accessRestorations(store);
-            if(!writing && unreadable || writing && now>access)until=tick+RECOVERY_LIMIT;
+            boolean restoredRead=readDenied.getAndSet(false);
+            if(!writing && unreadable || writing && (now>access || restoredRead))until=tick+RECOVERY_LIMIT;
             access=now;
             unreadable=false;
         }
@@ -233,7 +238,7 @@ final class Root implements App {
                     broken=true;
                     return;
                 }
-                var ack=store.compareAndSet(row.scope(),row,row.revision()-1);
+                var ack=startup.save(row,row.revision()-1);
                 closing.add(new Closing(row,ack.toCompletableFuture()));
             }
             if(recovery.isEmpty() && closing.isEmpty()){
@@ -664,7 +669,7 @@ final class Root implements App {
                         if(!canRetry())return false;
                         var close=Lifecycle.refuse(snap,true);
                         expected=close;
-                        repair=store.compareAndSet(scope,close,snap.revision()).toCompletableFuture();
+                        repair=settlement.save(close,snap.revision()).toCompletableFuture();
                         if(refusalPending)repair.thenAccept(result->{
                             if(match(close,result) && result.committed())
                                 submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
@@ -676,7 +681,7 @@ final class Root implements App {
                     // Reissue only the exact proposed close, and only over our own committed start.
                     // Never redispatch the route or grant a fresh execution budget.
                     if(snap.equals(admission) && canRetry())
-                        repair=store.compareAndSet(scope,expected,admission.revision()).toCompletableFuture();
+                        repair=settlement.save(expected,admission.revision()).toCompletableFuture();
                     due=tick+READ_RETRY;
                     return false;
                 }

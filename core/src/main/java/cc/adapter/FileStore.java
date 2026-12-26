@@ -705,8 +705,14 @@ public final class FileStore implements Storage {
         compact(removed);
         return true;
     }
-    private record Write(Scope scope,Snapshot row,long expected,AtomicBoolean withdrawal){
+    private record Write(Scope scope,Snapshot row,long expected,AtomicBoolean withdrawal,AtomicBoolean readDenied){
         boolean withdrawn(){return withdrawal!=null && withdrawal.get();}
+        void deniedRead(){if(readDenied!=null)readDenied.set(true);}
+    }
+    // Only a physical read denial on a required file can be cleared by rereading it.
+    private static boolean unreadable(Exception error,Path path){
+        return error instanceof FileSystemException io && path.toString().equals(io.getFile())
+            && Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS) && !Files.isReadable(path);
     }
     private final class Batch {
         final List<Write> offers=new ArrayList<>();
@@ -738,6 +744,10 @@ public final class FileStore implements Storage {
                     fail(WriteState.CONFLICT);
                 }catch(Exception error){
                     if(!publicationAccess())denied=true;
+                    else if(!verified && (unreadable(error,root.resolve(".lock"))
+                            || unreadable(error,root.resolve("published"))
+                            || unreadable(error,events(0)) || unreadable(error,events(1))))
+                        offers.forEach(Write::deniedRead);
                     // A failed check must not erase the last confirmed boundary.
                     if(verified)book=null;
                     cursors.clear();
@@ -786,6 +796,7 @@ public final class FileStore implements Storage {
                         || !old.status().trace().equals(s.status().trace()))return conflict;
                 }else if(!Files.notExists(target,LinkOption.NOFOLLOW_LINKS))return conflict;
             }catch(Exception invalid){
+                if(!opening && unreadable(invalid,target))request.deniedRead();
                 return ack(s,expected,WriteState.FAILED);
             }
             // Only shared operations below this point can invalidate the batch.
@@ -842,17 +853,21 @@ public final class FileStore implements Storage {
         });
     }
     public CompletionStage<Ack> compareAndSet(Scope scope,Snapshot s,long expected){
-        return offer(scope,s,expected,null);
+        return offer(scope,s,expected,null,null);
     }
     public CompletionStage<Ack> opening(Scope scope,Snapshot row,AtomicBoolean withdrawn){
-        return offer(scope,row,0,withdrawn);
+        return offer(scope,row,0,withdrawn,null);
     }
-    private synchronized CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,AtomicBoolean withdrawn){
+    public CompletionStage<Ack> settlement(Scope scope,Snapshot row,long expected,AtomicBoolean readDenied){
+        return offer(scope,row,expected,null,readDenied);
+    }
+    private synchronized CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
+            AtomicBoolean withdrawn,AtomicBoolean readDenied){
         // Group only adjacent closures. Each offer still consumes its own worker slot.
         var batch=expected==1 && pending!=null?pending:new Batch();
         int index=batch.offers.size();
         var result=worker.enqueue(()->batch.process(index));
-        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn));
+        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn,readDenied));
         pending=expected==1 && batch.offers.size()<64?batch:null;
         return result;
     }
