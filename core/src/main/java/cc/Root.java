@@ -422,17 +422,17 @@ final class Root implements App {
             seal(new Terminal(Shell.INTERRUPTED,Optional.empty(),Reason.INTERRUPTED,
                 Optional.of(owner.owner()),owner.binding(),effects));
         }
-        void lostCleanup(){
+        void lostOutcome(){
             uncertain(new Effects(Certainty.UNCERTAIN,0,0,List.of()));
         }
         void clean(){
-            if(tick>cleanup.deadline()){lostCleanup();return;}
+            if(tick>cleanup.deadline()){lostOutcome();return;}
             if(tick<due)return;
             var port=graph.continuation(waiting);
             Step<?> result=stopIssued ? port.pollCleanup(cleanup,waiting) : port.stop(cleanup,waiting);
             stopIssued=true;
             if(result instanceof Waiting<?> pending){
-                if(!waiting.equals(pending.handle()) || tick>=cleanup.deadline()){lostCleanup();return;}
+                if(!waiting.equals(pending.handle()) || tick>=cleanup.deadline()){lostOutcome();return;}
                 due=Math.min(cleanup.deadline(),Math.max(tick+1,pending.nextTick()));
                 return;
             }
@@ -590,6 +590,7 @@ final class Root implements App {
             return false;
         }
         void advance(){
+            boolean executionAttempted=false;
             try{
                 if(phase==Phase.CLEANUP){clean();return;}
                 if(phase==Phase.RECONCILING){
@@ -636,6 +637,7 @@ final class Root implements App {
                 Context context=new Context(scope,source.epoch(),id,generation,deadline,
                     new Budget(start,deadline,120),i+1,link,tick,preview);
                 long started=events==null?0:System.nanoTime();
+                executionAttempted=owner==Execution && graph.needsIntent();
                 Step<?> step=waiting==null ? graph.invoke(owner,context,value)
                     : graph.continuation(waiting).pollWork(context,waiting);
                 long elapsed=events==null?0:System.nanoTime()-started;
@@ -659,6 +661,14 @@ final class Root implements App {
                 }
                 waiting=null;
                 stages.add(s);
+                // A successful L1 preview must not claim or imply any work.
+                if(executionAttempted && step instanceof Ready<?> ready &&
+                    (!(ready.value() instanceof Progress p) || !p.simulated() || p.requested()!=0 ||
+                     p.confirmed()!=0 || p.remaining()!=0 || p.phase()!=Phase.ACTIVE ||
+                     p.reason()!=Reason.NONE || !NONE.equals(p.effects()))){
+                    lostOutcome();
+                    return;
+                }
                 if(step instanceof Halt<?> halt){
                     var failure=halt.failure();
                     var effects=distinct(failure.effects());
@@ -675,8 +685,9 @@ final class Root implements App {
                     if(stages.size()==route.size())finish(Shell.PREVIEW_COMPLETE,Reason.NONE);
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);
             }catch(RuntimeException ex){
-                if(phase==Phase.ACTIVE)finish(Shell.FAILED,Reason.ACTION_FAILED);
-                else if(phase==Phase.CLEANUP)lostCleanup();
+                // An invalid or missing reply does not disprove the persisted intent.
+                if(phase==Phase.CLEANUP || phase==Phase.ACTIVE && executionAttempted)lostOutcome();
+                else if(phase==Phase.ACTIVE)finish(Shell.FAILED,Reason.ACTION_FAILED);
                 else fail(Fence.STORAGE);
             }
         }
