@@ -240,6 +240,7 @@ public final class FileStore implements Storage {
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,boolean refused,byte[] fingerprint){}
     private record Change(byte kind,byte[] payload,Snapshot row){}
     private static final class Book {
+        boolean published;
         final LinkedHashMap<UUID,Head> heads=new LinkedHashMap<>();
         final Set<Receipt> used=new HashSet<>();
         int slot;
@@ -282,6 +283,7 @@ public final class FileStore implements Storage {
         }
         void verify(Snapshot row,byte[] payload)throws Exception{
             var head=heads.get(row.status().run());
+            if(published && head==null)throw new IOException("run outside committed inventory");
             if(head!=null && !Arrays.equals(head.fingerprint(),MessageDigest.getInstance("SHA-256").digest(payload)))
                 throw new IOException("snapshot differs from the committed event");
         }
@@ -312,6 +314,7 @@ public final class FileStore implements Storage {
     // redoing just its unfinished projection, never repairing an arbitrary old file.
     private void checkpoint(long pending,Collection<UUID> expired)throws Exception{
         writeHead(root.resolve("published"),book,pending,expired);
+        book.published=true;
     }
     private void writeHead(Path file,Book state,long pending,Collection<UUID> expired)throws Exception{
         var bytes=new ByteArrayOutputStream();
@@ -385,11 +388,13 @@ public final class FileStore implements Storage {
             for(var id:state.heads.keySet())checked(run(id));
             publishOpening();
         }
+        book.published=true;
         if(!pending.isEmpty() || !expired.isEmpty())project(pending,expired);
     }
     private void publishOpening()throws IOException{
         Files.move(root.resolve("importing"),root.resolve("published"),StandardCopyOption.ATOMIC_MOVE);
         syncDirectory();
+        book.published=true;
     }
     private void synchronizeView(FileChannel channel)throws Exception{
         long current=revision(channel);
@@ -485,7 +490,9 @@ public final class FileStore implements Storage {
             if(!files.remove(path) && !recovery)throw new IOException("missing retained run");
             ordered.add(path);
         }
-        ordered.addAll(0,files);
+        // Only the opening import may discover runs from files. Ordinary reads
+        // still report stray files, but recovery cannot give them authority.
+        if(!recovery || !book.published)ordered.addAll(0,files);
         return ordered;
     }
     private ReadResult page(Optional<Scope> scope,long offset,int limit,boolean recovery)throws IOException{
