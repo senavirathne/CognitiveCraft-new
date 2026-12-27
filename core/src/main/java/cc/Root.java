@@ -180,7 +180,9 @@ final class Root implements App {
         if(Lifecycle.refused(row.status()))return;
         remember(row.scope(),visible(row.status()));
         if(history.size()>HOT_LIMIT){broken=true;return;}
-        if(recorder!=null && reported!=null && reported.size()<8192 && reported.add(row.status().run()))
+        var id=row.status().run();
+        if(recorder!=null && reported!=null && (!available || damaged.containsKey(id))
+                && reported.size()<8192 && reported.add(id))
             recorder.recovered(row.status(),interrupted);
     }
     private void recover(){
@@ -277,8 +279,15 @@ final class Root implements App {
             }
             if(recovery.isEmpty() && closing.isEmpty()){
                 proposed.clear();
-                reported=null;
                 damaged.values().removeIf(row->!world.equals(row.scope().world()) || mode!=row.scope().mode());
+                // A verified return may arrive after readiness. Keep only the
+                // outstanding positions already reported on an earlier scan.
+                if(recorder==null || damaged.isEmpty())reported=null;
+                else{
+                    var seen=new HashSet<>(damaged.keySet());
+                    seen.retainAll(reported);
+                    reported=seen;
+                }
                 checkAt=tick+READ_RETRY;
                 available=true;
             }
@@ -331,6 +340,7 @@ final class Root implements App {
             else if(Lifecycle.refused(s))history.remove(s.run());
             else restore(row,false);
             damaged.remove(s.run());
+            if(damaged.isEmpty())reported=null;
             repairs.remove(s.run());
             return;
         }
