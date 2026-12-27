@@ -30,7 +30,10 @@ final class Root implements App {
     private final Runnable hostTick;
     private final long origin;
     private final Recorder recorder;
-    private final Map<UUID,PrincipalSource> connected=new HashMap<>();
+    // One high-water mark per authenticated player for this binding. A delayed
+    // join must not revive a departed connection or its pending submission.
+    private record Session(long epoch,boolean connected){}
+    private final Map<UUID,Session> sessions=new HashMap<>();
     private static final int HOT_LIMIT=64;
     // Closed and fenced runs, oldest first.
     private final SequencedMap<UUID,Entry> history=new LinkedHashMap<>();
@@ -289,16 +292,24 @@ final class Root implements App {
         unresolved.removeIf(Run::settle);
         scheduler.slice(Run::advance);
     }
-    public void close(){confined();stopped=true;connected.clear();store.close();}
+    public void close(){confined();stopped=true;sessions.clear();store.close();}
     public void connect(PrincipalSource who){
         confined();
         if(who.host()!=host||!world.equals(who.world())||who.principal()==null||who.epoch()<0)
             throw new IllegalArgumentException();
-        var current=connected.get(who.principal());
-        if(current==null||current.epoch()<who.epoch())connected.put(who.principal(),who);
+        var current=sessions.get(who.principal());
+        if(current==null||current.epoch()<who.epoch())
+            sessions.put(who.principal(),new Session(who.epoch(),true));
     }
-    public void disconnect(PrincipalSource who){confined();connected.remove(who.principal(),who);}
-    private boolean valid(PrincipalSource who){return who!=null&&who.equals(connected.get(who.principal()));}
+    public void disconnect(PrincipalSource who){
+        confined();
+        if(valid(who))sessions.put(who.principal(),new Session(who.epoch(),false));
+    }
+    private boolean valid(PrincipalSource who){
+        if(who==null || who.host()!=host || !world.equals(who.world()))return false;
+        var session=sessions.get(who.principal());
+        return session!=null && session.connected() && session.epoch()==who.epoch();
+    }
     private void reply(PrincipalSource who,String text){if(valid(who))player.reply(who,text);}
     private static void require(boolean ok){if(!ok)throw new IllegalArgumentException();}
     private static int bytes(String s){
