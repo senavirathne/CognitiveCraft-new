@@ -98,7 +98,13 @@ final class Root implements App {
         history.putLast(status.run(),new Entry(scope,status));
         trimHistory();
     }
+    private boolean retained(Entry entry){
+        return Composition.retained(store,entry.scope(),entry.status());
+    }
     private void trimHistory(){
+        // File age and lookup order may differ. Spend expired positions before
+        // displacing any surviving answer. Fences are never pruned here.
+        if(available)history.values().removeIf(entry->!retained(entry));
         // Pending starts reserve capacity but only an accepted start displaces a closed result.
         if(history.size()+scheduler.count(run->run.accepted)<=HOT_LIMIT)return;
         // A fence is an unresolved fact, so only closed runs are evicted.
@@ -499,7 +505,7 @@ final class Root implements App {
             var run=scheduler.find(who.principal());
             if(run!=null&&run.accepted&&run.id.equals(key))return run.current();
             var stored=history.get(key);
-            if(stored!=null&&stored.scope().equals(scope(who,mode)))return stored.status();
+            if(stored!=null&&stored.scope().equals(scope(who,mode))&&retained(stored))return stored.status();
         }
         return new Status(null,null,Phase.FENCED,List.of(),0,Optional.empty(),"run unavailable");
     }
@@ -521,7 +527,7 @@ final class Root implements App {
         if(run!=null&&run.accepted&&(!cancellable||run.phase==Phase.ACTIVE))ids.add(run.id);
         if(!cancellable)for(var item:history.values()){
             if(ids.size()==16)break;
-            if(item.scope().equals(scope(who,mode)))ids.add(item.status().run());
+            if(item.scope().equals(scope(who,mode))&&retained(item))ids.add(item.status().run());
         }
         return List.copyOf(ids);
     }

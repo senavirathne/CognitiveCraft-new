@@ -279,6 +279,17 @@ public final class FileStore implements AdmissionStore {
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,boolean refused,byte[] fingerprint){}
+    // A host lookup must never touch the filesystem or observe the worker's
+    // tentative Book. Replace this view at verified reload and committed expiry.
+    // Between replacements the same single writer updates only published rows.
+    private volatile ConcurrentMap<UUID,Head> publishedHeads;
+    public boolean retainsClosure(Scope scope,Status status){
+        var view=publishedHeads;
+        if(view==null)return true; // No committed expiry in an unindexed world.
+        var head=view.get(status.run());
+        return head!=null && head.phase()==Phase.CLOSED && !head.refused()
+            && head.scope().equals(scope) && head.trace().equals(status.trace());
+    }
     private record Change(byte kind,byte[] payload,Snapshot row){}
     private static final class Book {
         boolean published;
@@ -372,6 +383,7 @@ public final class FileStore implements AdmissionStore {
     private void checkpoint(long pending,Collection<UUID> expired)throws Exception{
         writeHead(root.resolve("published"),book,pending,expired);
         book.published=true;
+        if(!expired.isEmpty())publishedHeads=new ConcurrentHashMap<>(book.heads);
     }
     private void writeHead(Path file,Book state,long pending,Collection<UUID> expired)throws Exception{
         replace(file,headBytes(state,pending,expired));
@@ -487,6 +499,7 @@ public final class FileStore implements AdmissionStore {
             publishOpening();
         }
         book.published=true;
+        publishedHeads=new ConcurrentHashMap<>(book.heads);
         if(!pending.isEmpty() || !expired.isEmpty()){
             // The verified head may extend a previously missing prefix. Keep it
             // across projection failures so an older marker cannot hide a run.
@@ -624,6 +637,11 @@ public final class FileStore implements AdmissionStore {
             channel.force(true);
         }
         checkpoint(prior,List.of());
+        var view=publishedHeads;
+        if(view!=null)for(var event:changes){
+            var id=event.row().status().run();
+            view.put(id,book.heads.get(id));
+        }
         project(changes,List.of());
     }
 
