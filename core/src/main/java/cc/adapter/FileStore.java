@@ -303,8 +303,9 @@ public final class FileStore implements Storage {
     private Book book;
     // A sealed publication specifies the one committed prefix missing at bind.
     // Never fall back to import or an empty world while that proof is outstanding.
-    private byte[] requiredHead;
-    private record RejectedStream(Map<String,Object> stamp,boolean unsupported){}
+    private record RequiredHead(byte[] marker,int slot,long end,byte[] digest){}
+    private RequiredHead requiredHead;
+    private record RejectedStream(Map<String,Object> stamp,byte[] marker,boolean unsupported){}
     private RejectedStream invalidStream;
     private Path events(int slot){return root.resolve("events."+slot);}
     private Path run(UUID id){return root.resolve(id+".run");}
@@ -391,16 +392,21 @@ public final class FileStore implements Storage {
                     from>end || expired.size()>EXPIRY)throw new IOException("event head");
             if(importing && (state.slot!=0 || from!=-1 || !expired.isEmpty() || end==0 || Files.size(events(0))!=end))
                 throw new IOException("invalid opening head");
-            if(requiredHead!=null && !Arrays.equals(publication,requiredHead)){
-                // A second owner may have finished this exact projection. A final
-                // head ends in the offset alone after version, slot, size and digest.
-                int prefix=publication.length-Long.BYTES;
-                if(from!=-1 || !expired.isEmpty() || !Arrays.equals(publication,0,prefix,requiredHead,0,prefix))
+            var prior=requiredHead;
+            boolean extended=prior!=null && end>prior.end();
+            if(prior!=null && !Arrays.equals(publication,prior.marker())){
+                // Another writer can finish the projection and append to the same
+                // stream. A later save cannot re-project the original prefix.
+                boolean completed=end==prior.end() && from==-1 && Arrays.equals(digest,prior.digest());
+                boolean appended=extended && (from==-1 || from>=prior.end());
+                if(state.slot!=prior.slot() || !expired.isEmpty() || !(completed || appended))
                     throw new IOException("different publication during recovery");
             }
-            if(recovery && !importing && end>0)requiredHead=publication;
+            if(recovery && !importing && end>0 && !extended)
+                requiredHead=new RequiredHead(publication,state.slot,end,digest);
             var stamp=requiredHead==null?null:streamVersion(state.slot);
-            if(stamp!=null && invalidStream!=null && stamp.equals(invalidStream.stamp())){
+            if(stamp!=null && invalidStream!=null && stamp.equals(invalidStream.stamp())
+                    && Arrays.equals(publication,invalidStream.marker())){
                 if(invalidStream.unsupported())throw new UnsupportedOperationException();
                 throw new IOException("unverified committed stream");
             }
@@ -412,17 +418,23 @@ public final class FileStore implements Storage {
                     if(importing && change.kind()!=LEGACY)throw new IOException("not an opening inventory");
                     try{state.fold(change);}
                     catch(IOException invalid){throw new IllegalArgumentException("event order",invalid);}
+                    if(extended && state.size>=prior.end()){
+                        // Verify the exact original event boundary before trusting the suffix.
+                        if(state.size!=prior.end() || !Arrays.equals(state.chain,prior.digest()))
+                            throw new IllegalArgumentException("different committed prefix");
+                        extended=false;
+                    }
                     if(redo){
                         if(pending.size()>=128)throw new IOException("unexpected batch");
                         pending.add(change);
                     }
                 }
             }catch(EOFException|IllegalArgumentException|UnsupportedOperationException invalid){
-                if(stamp!=null)invalidStream=new RejectedStream(stamp,invalid instanceof UnsupportedOperationException);
+                if(stamp!=null)invalidStream=new RejectedStream(stamp,publication,invalid instanceof UnsupportedOperationException);
                 throw invalid;
             }
             if(state.size!=end || !Arrays.equals(state.chain,digest)){
-                if(stamp!=null)invalidStream=new RejectedStream(stamp,false);
+                if(stamp!=null)invalidStream=new RejectedStream(stamp,publication,false);
                 throw new IOException("event history");
             }
             invalidStream=null;
