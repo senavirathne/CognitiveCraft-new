@@ -779,6 +779,10 @@ public final class FileStore implements AdmissionStore {
         pending=null;
         return submit(()->{
             if(limit<1||limit>64||offset<0)return failed(ReadState.CONFLICT,Reason.REQUEST_INVALID);
+            // The host records one page before requesting the next. Its end-of-tick
+            // flush may still be behind this read. Drain on this same worker before
+            // taking the storage lock, without consuming another queue position.
+            if(recovery && offset!=0 && export!=null)export.beforePage();
             try{
                 if(requiredHead==null)Files.createDirectories(root);
                 try(var owner=claimDirectory();
@@ -1220,6 +1224,14 @@ public final class FileStore implements AdmissionStore {
                 }
                 writer.flush();
             }catch(IOException e){failed=true;throw e;}
+        }
+        private void beforePage(){
+            if(failed || queue.isEmpty())return;
+            try{flush();}
+            catch(IOException|RuntimeException unavailable){
+                // Keep export failure visible at shutdown, independent of recovery.
+                failed=true;
+            }
         }
         private void finish()throws IOException{
             try(writer){
