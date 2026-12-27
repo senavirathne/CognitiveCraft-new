@@ -361,7 +361,20 @@ final class Root implements App {
         scheduler.slice(Run::advance);
         if(!damaged.isEmpty())checkRepairs();
     }
-    public void close(){confined();stopped=true;sessions.clear();store.close();}
+    private Throwable closeFailure;
+    public void close(){
+        if(Thread.currentThread()!=thread)throw new IllegalStateException();
+        if(stopped){
+            // Reusing the original throwable can cause self-suppression when
+            // try-with-resources follows an explicit close that failed.
+            if(closeFailure!=null)throw new IllegalStateException(closeFailure.getMessage(),closeFailure);
+            return;
+        }
+        stopped=true;
+        sessions.clear();
+        try{store.close();}
+        catch(RuntimeException|Error failure){closeFailure=failure;throw failure;}
+    }
     private boolean localSession(PrincipalSource who){
         return who!=null && who.host()==host && world.equals(who.world())
             && who.principal()!=null && who.epoch()>=0;

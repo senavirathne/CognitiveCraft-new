@@ -272,7 +272,7 @@ public final class FileStore implements AdmissionStore {
             out.writeInt(1);
             for(var id:ids)uuid(out,id);
         }
-        replace(root.resolve("retained"),buf.toByteArray());
+        publish(root.resolve("retained"),buf.toByteArray());
     }
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
     private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7;
@@ -389,8 +389,11 @@ public final class FileStore implements AdmissionStore {
         for(var key:expired)Files.deleteIfExists(run(key));
         for(var event:changes)if(event.kind()!=LEGACY)
             publish(run(event.row().status().run()),event.payload());
-        syncDirectory();
         save(book.heads.keySet());
+        // All projected files and the inventory were individually forced.
+        // Persist their renames together while the committed marker still
+        // names this pending batch. Only then clear its recovery obligation.
+        syncDirectory();
         checkpoint(-1,List.of());
     }
     private DataInputStream stream(int slot)throws IOException{
@@ -1027,12 +1030,16 @@ public final class FileStore implements AdmissionStore {
     }
     private synchronized CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
             AtomicBoolean withdrawn,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision){
-        // Group only adjacent closures. Each offer still consumes its own worker slot.
-        var batch=expected==1 && pending!=null?pending:new Batch();
+        // A private preparation closes at 0 -> 1 and an older refusal at 2 -> 3.
+        // Neither needs a separate publication. Never group a new opening or an
+        // acceptance with these settlements, even when its expected revision is 0.
+        boolean grouped=expected==1 || decision==null && (expected==0 || expected==2)
+            && s.status().phase()==Phase.CLOSED;
+        var batch=grouped && pending!=null?pending:new Batch();
         int index=batch.offers.size();
         var result=submit(()->batch.process(index));
         if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn,readDenied,decision));
-        pending=expected==1 && batch.offers.size()<64?batch:null;
+        pending=grouped && batch.offers.size()<64?batch:null;
         return result;
     }
 
