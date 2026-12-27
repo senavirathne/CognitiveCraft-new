@@ -26,12 +26,39 @@ public final class FileStore implements AdmissionStore {
     // Closing any descriptor for a POSIX lock file can drop this process's
     // lock, even after a failed overlapping lock attempt. Claim the real
     // directory before opening the channel and release it after close.
-    private record LocalOwner(Path directory) implements AutoCloseable {
-        private static final Set<Path> active=ConcurrentHashMap.newKeySet();
-        LocalOwner {
-            if(!active.add(directory))throw new java.nio.channels.OverlappingFileLockException();
+    private static final int DRAIN_SECONDS=5;
+    private record LocalOwner(Path directory,FileStore store) implements AutoCloseable {
+        private static final ConcurrentMap<Path,LocalOwner> active=new ConcurrentHashMap<>();
+        public void close(){
+            synchronized(store){
+                if(!store.closing)active.remove(directory,this);
+            }
         }
-        public void close(){active.remove(directory);}
+    }
+    private final CountDownLatch released=new CountDownLatch(1);
+    private LocalOwner lastClaim;
+    private LocalOwner claimDirectory()throws IOException{
+        var path=root.toRealPath();
+        var owner=new LocalOwner(path,this);
+        LocalOwner previous;
+        synchronized(this){
+            if(closing && lastClaim!=null && !lastClaim.directory.equals(path))
+                throw new IOException("store moved during shutdown");
+            previous=LocalOwner.active.putIfAbsent(path,owner);
+            if(previous==null || previous.store==this)return lastClaim=owner;
+        }
+        // A closing worker retains its claim through every accepted operation.
+        // Only the new worker waits. A live or intervening owner still conflicts.
+        try{
+            if(previous.store.closing && previous.store.released.await(DRAIN_SECONDS,TimeUnit.SECONDS)){
+                synchronized(this){
+                    if(LocalOwner.active.putIfAbsent(path,owner)==null)return lastClaim=owner;
+                }
+            }
+        }catch(InterruptedException interrupted){
+            Thread.currentThread().interrupt();
+        }
+        throw new java.nio.channels.OverlappingFileLockException();
     }
     private final Path root;
     private final StorageWorker worker=new StorageWorker();
@@ -57,7 +84,7 @@ public final class FileStore implements AdmissionStore {
     private final Path telemetryDirectory;
     private volatile Export export;
     private CompletableFuture<Void> flushing,drain;
-    private boolean closing;
+    private volatile boolean closing;
     public FileStore(Path root){this(root,null);}
     private FileStore(Path root,Path telemetryDirectory){
         this.root=root.toAbsolutePath().normalize();
@@ -709,11 +736,11 @@ public final class FileStore implements AdmissionStore {
             AtomicBoolean waitingForStream,Map<UUID,Snapshot> damaged){
         boolean recovery=waitingForStream!=null;
         pending=null;
-        return worker.enqueue(()->{
+        return submit(()->{
             if(limit<1||limit>64||offset<0)return failed(ReadState.CONFLICT,Reason.REQUEST_INVALID);
             try{
                 if(requiredHead==null)Files.createDirectories(root);
-                try(var owner=new LocalOwner(root.toRealPath());
+                try(var owner=claimDirectory();
                         var channel=requiredHead==null
                         ?FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS)
                         :FileChannel.open(root.resolve(".lock"),READ,WRITE,LinkOption.NOFOLLOW_LINKS);
@@ -850,7 +877,7 @@ public final class FileStore implements AdmissionStore {
                 boolean verified=false;
                 try{
                     Files.createDirectories(root);
-                    try(var owner=new LocalOwner(root.toRealPath());
+                    try(var owner=claimDirectory();
                             var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
                             var lock=channel.lock()){
                         synchronizeView(channel,null);
@@ -962,9 +989,9 @@ public final class FileStore implements AdmissionStore {
      */
     public synchronized CompletionStage<UUID> world(){
         pending=null;
-        return worker.enqueue(()->{
+        return submit(()->{
             Files.createDirectories(root);
-            try(var owner=new LocalOwner(root.toRealPath());
+            try(var owner=claimDirectory();
                     var channel=FileChannel.open(root.resolve(".lock"),CREATE,READ,WRITE,LinkOption.NOFOLLOW_LINKS);
                     var lock=channel.lock()){
                 Path file=root.resolve("world");
@@ -1003,7 +1030,7 @@ public final class FileStore implements AdmissionStore {
         // Group only adjacent closures. Each offer still consumes its own worker slot.
         var batch=expected==1 && pending!=null?pending:new Batch();
         int index=batch.offers.size();
-        var result=worker.enqueue(()->batch.process(index));
+        var result=submit(()->batch.process(index));
         if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn,readDenied,decision));
         pending=expected==1 && batch.offers.size()<64?batch:null;
         return result;
@@ -1017,27 +1044,53 @@ public final class FileStore implements AdmissionStore {
     public void flushTelemetry(){
         Export out=export;
         if(out!=null && !out.queue.isEmpty() && (flushing==null || flushing.isDone())){
-            flushing=worker.enqueue(()->{out.flush();return null;});
+            flushing=submit(()->{out.flush();return null;});
         }
     }
-    // An invalid configuration can surface on a late bind during a tick.
-    // Queue the finalizer behind any in-flight world() call, without waiting here.
+    // Count only accepted jobs. The worker must reacquire this monitor before
+    // completing, so only an immediate queue refusal can be done on submission.
+    private int outstanding;
+    private synchronized <T> CompletableFuture<T> submit(Callable<T> job){
+        var result=worker.enqueue(()->{
+            try{return job.call();}
+            finally{
+                boolean last;
+                synchronized(FileStore.this){last=--outstanding==0 && closing;}
+                if(last)finishClose();
+            }
+        });
+        if(!result.isCompletedExceptionally())outstanding++;
+        return result;
+    }
+    private void finishClose(){
+        try{
+            if(export!=null)export.finish();
+            if(drain!=null)drain.complete(null);
+        }catch(Exception failure){
+            drain.completeExceptionally(failure);
+        }finally{
+            if(lastClaim!=null)LocalOwner.active.remove(lastClaim.directory,lastClaim);
+            released.countDown();
+        }
+    }
+    // Never wait on the host. When the queue is full the last accepted job
+    // performs the finalization itself, without requiring a 97th queue slot.
     public synchronized void beginClose(){
         if(closing)return;
         closing=true;
-        if(telemetryDirectory!=null){
-            drain=worker.enqueue(()->{
-                if(export!=null)export.finish();
-                return null;
-            });
-        }
+        if(telemetryDirectory!=null)drain=new CompletableFuture<>();
+        if(outstanding!=0){
+            if(lastClaim!=null)LocalOwner.active.putIfAbsent(lastClaim.directory,lastClaim);
+        }else if(drain!=null){
+            worker.enqueue(()->{finishClose();return null;});
+        }else released.countDown();
         worker.close();
     }
     public void close(){
         beginClose();
         // The server waits for its last batch only at SERVER_STOPPED.
         if(drain==null)return;
-        try{drain.get(5,TimeUnit.SECONDS);}
+        try{drain.get(DRAIN_SECONDS,TimeUnit.SECONDS);}
         catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
         catch(ExecutionException|TimeoutException failure){throw new IllegalStateException("telemetry shutdown failed");}
     }
