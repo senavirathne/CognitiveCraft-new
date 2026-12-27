@@ -312,6 +312,9 @@ public final class FileStore implements AdmissionStore {
     private record Change(byte kind,byte[] payload,Snapshot row){}
     private static final class Book {
         boolean published;
+        // Only an unindexed source can have a tentative scan. It owns no
+        // payloads and disappears with that source on generation change.
+        Book scan;
         Map<String,Object> streamVersion;
         final LinkedHashMap<UUID,Head> heads=new LinkedHashMap<>();
         final Set<Receipt> used=new HashSet<>();
@@ -359,10 +362,13 @@ public final class FileStore implements AdmissionStore {
             size+=5L+event.payload().length;
             if(size>LOG_LIMIT)throw new IOException("event capacity");
         }
+        static boolean matches(Head head,byte[] payload)throws Exception{
+            return Arrays.equals(head.fingerprint(),MessageDigest.getInstance("SHA-256").digest(payload));
+        }
         void verify(Snapshot row,byte[] payload)throws Exception{
             var head=heads.get(row.status().run());
             if(published && head==null)throw new IOException("run outside committed inventory");
-            if(head!=null && !Arrays.equals(head.fingerprint(),MessageDigest.getInstance("SHA-256").digest(payload)))
+            if(head!=null && !matches(head,payload))
                 throw new IOException("snapshot differs from the committed event");
         }
     }
@@ -376,15 +382,25 @@ public final class FileStore implements AdmissionStore {
     private Path events(int slot){return root.resolve("events."+slot);}
     private Path run(UUID id){return root.resolve(id+".run");}
     private Snapshot checked(Path file)throws Exception{
+        return checked(file,false);
+    }
+    private Snapshot checked(Path file,boolean recovery)throws Exception{
         byte[] data=sealed(file);
         var row=decode(file,data);
         book.verify(row,data);
+        if(recovery && book.scan!=null){
+            try{book.scan.fold(new Change(LEGACY,data,row));}
+            catch(Exception invalid){book.scan=null;} // Full validation remains mandatory on save.
+        }
         return row;
     }
     private static void append(DataOutputStream out,Change event)throws IOException{
-        out.writeByte(event.kind());
-        out.writeInt(event.payload().length);
-        out.write(event.payload());
+        append(out,event.kind(),event.payload());
+    }
+    private static void append(DataOutputStream out,byte kind,byte[] payload)throws IOException{
+        out.writeByte(kind);
+        out.writeInt(payload.length);
+        out.write(payload);
     }
     private static Change next(DataInputStream in)throws Exception{
         byte kind=in.readByte();
@@ -587,12 +603,30 @@ public final class FileStore implements AdmissionStore {
             throw bad;
         }
     }
+    // The scan can save parsing, never a disk read. Both the ordered membership
+    // and every sealed payload have to match under the publication lock.
+    private boolean sameOpening(Book scan,List<Path> paths)throws Exception{
+        if(scan.heads.size()!=paths.size())return false;
+        var ordered=scan.heads.entrySet().iterator();
+        for(var path:paths){
+            var entry=ordered.next();
+            if(!run(entry.getKey()).equals(path) || !Book.matches(entry.getValue(),sealed(path)))return false;
+        }
+        return true;
+    }
     // Under the publication lock, bind every retained projection before checking
     // admission, expiry or receipt ownership. The signed writer had no index.
     private void collectOpeningState()throws Exception{
         if(Files.exists(root.resolve("published"),LinkOption.NOFOLLOW_LINKS))return;
+        var paths=inventory();
+        var scan=book.scan;
+        book.scan=null;
+        if(scan!=null && book.heads.isEmpty() && sameOpening(scan,paths)){
+            book=scan;
+            return;
+        }
         var opening=new Book();
-        for(var path:inventory()){
+        for(var path:paths){
             var data=sealed(path);
             var row=decode(path,data);
             book.verify(row,data);
@@ -604,20 +638,22 @@ public final class FileStore implements AdmissionStore {
     // runs leave the stream. All events for each survivor keep their order.
     private void compact(Set<UUID> expired)throws Exception{
         boolean legacy=Files.notExists(root.resolve("published"));
-        var replacement=new Book();
-        replacement.slot=legacy?0:1-book.slot;
+        if(legacy && (book.published || book.slot!=0 || !expired.isEmpty()))
+            throw new IOException("incomplete opening");
+        var replacement=legacy?book:new Book();
+        if(!legacy)replacement.slot=1-book.slot;
         Path target=events(replacement.slot);
         Path stage=Files.createTempFile(root,"compact-",".tmp");
         try{
             try(var channel=FileChannel.open(stage,WRITE);
                 var out=new DataOutputStream(new BufferedOutputStream(Channels.newOutputStream(channel)))){
                 if(legacy){
-                    for(var id:book.heads.keySet())if(!expired.contains(id)){
-                        byte[] bytes=sealed(run(id));
-                        var change=new Change(LEGACY,bytes,decode(run(id),bytes));
-                        book.verify(change.row(),bytes);
-                        replacement.fold(change);
-                        append(out,change);
+                    // The just-validated opening already contains every claim
+                    // and the complete ordered chain. Reject a change between reads.
+                    for(var entry:book.heads.entrySet()){
+                        byte[] bytes=sealed(run(entry.getKey()));
+                        if(!Book.matches(entry.getValue(),bytes))throw new IOException("changed opening projection");
+                        append(out,LEGACY,bytes);
                     }
                 }else if(book.size>0)try(var in=stream(book.slot)){
                     var check=new Book();
@@ -632,7 +668,9 @@ public final class FileStore implements AdmissionStore {
                     if(check.size!=book.size || !Arrays.equals(check.chain,book.chain))
                         throw new IOException("invalid pre-compaction stream");
                 }
-                out.flush();channel.force(true);
+                out.flush();
+                if(channel.position()!=replacement.size)throw new IOException("compaction offset");
+                channel.force(true);
             }
             if(legacy)writeHead(root.resolve("importing"),replacement,-1,List.of());
             Files.move(stage,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
@@ -692,13 +730,14 @@ public final class FileStore implements AdmissionStore {
         catch(FileSystemException error){throw error;}
         catch(Exception invalid){return failed(ReadState.CORRUPT,Reason.ARTIFACT_INVALID);}
         if(page.size()>MAX_RUNS)return failed(ReadState.UNAVAILABLE,Reason.STORAGE_LIMIT_REACHED);
+        if(recovery && cursor==null && !book.published && book.heads.isEmpty())book.scan=new Book();
         long view=cursor==null?generation:cursor.view();
         int index=cursor==null?0:cursor.offset();
         List<Snapshot> rows=new ArrayList<>();
         for(int i=0;i<limit && index<page.size();i++){
             var path=page.get(index++);
             try{
-                var snap=checked(path);
+                var snap=checked(path,recovery);
                 if(scope.isEmpty()||scope.get().equals(snap.scope()))rows.add(snap);
             }catch(FileSystemException e){
                 return failed(ReadState.UNAVAILABLE,Reason.STORAGE_UNAVAILABLE);
