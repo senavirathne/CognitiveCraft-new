@@ -2,6 +2,9 @@ package cc.platform;
 import cc.contract.Types.*;
 import cc.contract.Outcomes.*;
 import java.util.*;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicBoolean;
+import cc.contract.Ports.Storage;
 
 public final class Lifecycle {
     public static final Effects NONE = new Effects(Certainty.UNTOUCHED,0,0,List.of());
@@ -11,6 +14,17 @@ public final class Lifecycle {
         CLOCK("clock regressed"),CLEANUP("cleanup unconfirmed");
         private final String text;
         Fence(String text){this.text=text;}
+    }
+    /** A live host uses the same serialized writer for both decisions. A raw
+     * Driver port can still model the original single-publication contract. */
+    public interface AdmissionStore extends Storage {
+        CompletionStage<Ack> prepare(Snapshot row,AtomicBoolean withdrawn);
+        CompletionStage<Ack> accept(Snapshot row,AdmissionOffer decision);
+    }
+    /** Only one of the owner and the writer can take the outstanding offer. */
+    public static final class AdmissionOffer {
+        private final AtomicBoolean available=new AtomicBoolean(true);
+        public boolean claim(){return available.compareAndSet(true,false);}
     }
     private Lifecycle(){}
     public static Status transition(UUID run,UUID trace,Phase phase,List<Stage> stages,long left,Terminal terminal){

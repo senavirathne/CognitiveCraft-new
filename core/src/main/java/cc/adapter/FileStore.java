@@ -1,6 +1,6 @@
 package cc.adapter;
 
-import cc.contract.Ports.Storage;
+import cc.platform.Lifecycle.AdmissionStore;
 import cc.contract.Ports.Telemetry;
 import cc.platform.Recorder;
 import cc.contract.Types.*;
@@ -22,7 +22,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import static java.nio.file.StandardOpenOption.*;
 
-public final class FileStore implements Storage {
+public final class FileStore implements AdmissionStore {
     // Closing any descriptor for a POSIX lock file can drop this process's
     // lock, even after a failed overlapping lock attempt. Claim the real
     // directory before opening the channel and release it after close.
@@ -81,7 +81,8 @@ public final class FileStore implements Storage {
             // v3 distinguishes an armed start or its unresolved, zero-stage interruption.
             boolean intent=status.phase()==Phase.PENDING || extended && status.stages().isEmpty();
             // v4 records refusal independently of interruption before the first step.
-            out.writeInt(Lifecycle.refused(status)?4:intent?3:extended?2:1);
+            // v5 is private from its first byte. Only a separate decision opens the run.
+            out.writeInt(Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
             uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());out.writeUTF(scope.mode().name());
             out.writeLong(s.epoch());out.writeLong(s.generation());out.writeLong(s.revision());
             uuid(out,status.run());uuid(out,status.trace());out.writeLong(status.remaining());
@@ -167,7 +168,7 @@ public final class FileStore implements Storage {
     private static Snapshot decode(Path path,byte[] data)throws Exception{
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
-            if(version<1 || version>4)throw new UnsupportedOperationException();
+            if(version<1 || version>5)throw new UnsupportedOperationException();
             var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
             long epoch=in.readLong(), generation=in.readLong(),revision=in.readLong();
             var id=uuid(in);var trace=uuid(in);long left=in.readLong();
@@ -199,10 +200,13 @@ public final class FileStore implements Storage {
                 terminal=new Terminal(terminal.shell(),Optional.ofNullable(last),terminal.reason(),
                     terminal.owner(),terminal.binding(),new Effects(certainty,confirmed,remaining,receipts));
             }
-            var open=version==4?Phase.RECONCILING:version==3?Phase.PENDING:Phase.ACTIVE;
+            var open=version>=4?Phase.RECONCILING:version==3?Phase.PENDING:Phase.ACTIVE;
             var status=Lifecycle.transition(id,trace,terminal==null?open:Phase.CLOSED,stages,left,terminal);
             if(in.available()!=0)throw new IOException();
-            if(version==4){
+            if(version==5){
+                if(!Lifecycle.refused(status) || revision!=(terminal==null?0:1))
+                    throw new IOException("invalid preparation");
+            }else if(version==4){
                 if(!Lifecycle.refused(status) || revision!=2 && !(revision==3 && terminal!=null))
                     throw new IOException("invalid refusal");
             }else if(revision!=(terminal==null?1:2))throw new IOException();
@@ -243,9 +247,8 @@ public final class FileStore implements Storage {
         }
         replace(root.resolve("retained"),buf.toByteArray());
     }
-    // Start and settlement, plus a small zero-stage refusal when admission is revoked.
-    // All three refusal records together fit inside the original two-record allowance.
-    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5;
+    // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
+    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,boolean refused,byte[] fingerprint){}
@@ -270,7 +273,13 @@ public final class FileStore implements Storage {
             var status=row.status();
             var before=heads.get(status.run());
             boolean legal=switch(event.kind()){
-                case LEGACY -> before==null;
+                case LEGACY -> before==null && row.revision()>0;
+                case PREPARE -> before==null && row.revision()==0 && Lifecycle.refused(status);
+                case ACCEPT -> before!=null && before.revision()==0 && before.refused()
+                    && row.revision()==1 && before.trace().equals(status.trace())
+                    && before.scope().equals(row.scope()) && before.epoch()==row.epoch()
+                    && before.generation()==row.generation() && status.stages().isEmpty()
+                    && status.remaining()==400 && (status.phase()==Phase.ACTIVE || status.phase()==Phase.PENDING);
                 case START -> before==null && row.revision()==1 && status.phase()==Phase.ACTIVE;
                 case ARM -> before==null && row.revision()==1 && status.phase()==Phase.PENDING;
                 case REFUSE,SETTLE -> before!=null && before.phase()!=Phase.CLOSED
@@ -788,7 +797,7 @@ public final class FileStore implements Storage {
         compact(removed);
         return true;
     }
-    private record Write(Scope scope,Snapshot row,long expected,AtomicBoolean withdrawal,AtomicBoolean readDenied){
+    private record Write(Scope scope,Snapshot row,long expected,AtomicBoolean withdrawal,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision){
         boolean withdrawn(){return withdrawal!=null && withdrawal.get();}
         void deniedRead(){if(readDenied!=null)readDenied.set(true);}
     }
@@ -858,15 +867,22 @@ public final class FileStore implements Storage {
             var conflict=ack(s,expected,WriteState.CONFLICT);
             Path target=root.resolve(id+".run");
             Phase phase=s.status().phase();
-            boolean opening=expected==0 && (phase==Phase.ACTIVE || phase==Phase.PENDING);
+            boolean preparing=expected==-1 && phase==Phase.RECONCILING && Lifecycle.refused(s.status());
+            boolean deciding=request.decision()!=null;
+            boolean start=expected==0 && (phase==Phase.ACTIVE || phase==Phase.PENDING);
+            boolean opening=preparing || start && !deciding;
+            boolean abort=expected==0 && phase==Phase.CLOSED && Lifecycle.refused(s.status());
             boolean refusing=expected==1 && phase==Phase.RECONCILING && Lifecycle.refused(s.status());
-            boolean closing=phase==Phase.CLOSED && (expected==1 || expected==2 && Lifecycle.refused(s.status()));
-            if(!scope.equals(s.scope()) || expected+1!=s.revision() || !(opening || closing || refusing) ||
+            boolean closing=abort || phase==Phase.CLOSED && (expected==1 || expected==2 && Lifecycle.refused(s.status()));
+            if(!scope.equals(s.scope()) || expected+1!=s.revision() || !(opening || start || closing || refusing) || deciding && !start ||
                     s.status().terminal().isPresent()!=closing)return conflict;
             // The book already reflects earlier winners in this batch, while the
             // file still describes the preceding publication. Check both in order.
             var head=book.heads.get(id);
-            if((head==null?0:head.revision())!=expected)return conflict;
+            if(opening ? head!=null : head==null || head.revision()!=expected)return conflict;
+            if(head!=null && head.refused() && !deciding && !Lifecycle.refused(s.status()))return conflict;
+            if(deciding && (head.epoch()!=s.epoch() || head.generation()!=s.generation()
+                    || !s.status().stages().isEmpty() || s.status().remaining()!=400))return conflict;
             byte[] data;
             try{
                 validate(s);
@@ -887,6 +903,9 @@ public final class FileStore implements Storage {
             // Authority may have ended during the lock wait or the capacity check.
             if(opening && (request.withdrawn() || !room(channel) || request.withdrawn()))
                 return ack(s,expected,WriteState.FAILED);
+            // Claim only after the lock, validation and all local admission checks.
+            // A timeout that takes this offer first prevents any later conversion.
+            if(deciding && !request.decision().claim())return ack(s,expected,WriteState.FAILED);
             if(!publishing){
                 if(Files.notExists(root.resolve("published"))){
                     if(book.heads.isEmpty())checkpoint(-1,List.of());
@@ -899,7 +918,7 @@ public final class FileStore implements Storage {
             // A scoped continuation keeps its original ordered membership across
             // unrelated local publications. Same-scope and global views go stale.
             cursors.values().removeIf(c->c.scope().isEmpty() || c.scope().get().equals(scope));
-            byte kind=refusing?REFUSE:closing?SETTLE:phase==Phase.PENDING?ARM:START;
+            byte kind=preparing?PREPARE:deciding?ACCEPT:refusing?REFUSE:closing?SETTLE:phase==Phase.PENDING?ARM:START;
             var event=new Change(kind,data,s);
             book.fold(event);
             changes.add(event);
@@ -938,21 +957,24 @@ public final class FileStore implements Storage {
         });
     }
     public CompletionStage<Ack> compareAndSet(Scope scope,Snapshot s,long expected){
-        return offer(scope,s,expected,null,null);
+        return offer(scope,s,expected,null,null,null);
     }
-    public CompletionStage<Ack> opening(Scope scope,Snapshot row,AtomicBoolean withdrawn){
-        return offer(scope,row,0,withdrawn,null);
+    public CompletionStage<Ack> prepare(Snapshot row,AtomicBoolean withdrawn){
+        return offer(row.scope(),row,-1,withdrawn,null,null);
+    }
+    public CompletionStage<Ack> accept(Snapshot row,Lifecycle.AdmissionOffer decision){
+        return offer(row.scope(),row,0,null,null,Objects.requireNonNull(decision));
     }
     public CompletionStage<Ack> settlement(Scope scope,Snapshot row,long expected,AtomicBoolean readDenied){
-        return offer(scope,row,expected,null,readDenied);
+        return offer(scope,row,expected,null,readDenied,null);
     }
     private synchronized CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
-            AtomicBoolean withdrawn,AtomicBoolean readDenied){
+            AtomicBoolean withdrawn,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision){
         // Group only adjacent closures. Each offer still consumes its own worker slot.
         var batch=expected==1 && pending!=null?pending:new Batch();
         int index=batch.offers.size();
         var result=worker.enqueue(()->batch.process(index));
-        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn,readDenied));
+        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn,readDenied,decision));
         pending=expected==1 && batch.offers.size()<64?batch:null;
         return result;
     }

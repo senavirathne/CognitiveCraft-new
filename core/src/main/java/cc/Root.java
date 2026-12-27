@@ -160,7 +160,7 @@ final class Root implements App {
         if(Lifecycle.refused(row.status()))return;
         remember(row.scope(),visible(row.status()));
         if(history.size()>HOT_LIMIT){broken=true;return;}
-        if(recorder!=null && reported.size()<8192 && reported.add(row.status().run()))
+        if(recorder!=null && reported!=null && reported.size()<8192 && reported.add(row.status().run()))
             recorder.recovered(row.status(),interrupted);
     }
     private void recover(){
@@ -376,7 +376,7 @@ final class Root implements App {
         if(!scheduler.admit(source.principal(),run))return reject(source,Reason.BUDGET_EXHAUSTED);
         // The immutable run/trace pair is also the intent ID. No request text goes to disk.
         Phase open=request.route().contains(Execution) && graph.needsIntent()?Phase.PENDING:Phase.ACTIVE;
-        try{run.write(transition(run.id,run.trace,open,List.of(),400,null),0);}
+        try{run.start(open);}
         catch(RuntimeException ex){run.fail(Fence.STORAGE);}
         return run.submission;
     }
@@ -441,7 +441,8 @@ final class Root implements App {
         long generation=1,due,publication;
         boolean accepted,refusalPending;
         Object value;
-        Snapshot expected,admission,refusal;
+        Snapshot expected,admission,refusal,prepared,offer;
+        AdmissionOffer decision;
         CompletableFuture<Ack> repair;
         CompletableFuture<Ack> ack;
         CompletableFuture<ReadResult> reread;
@@ -460,11 +461,70 @@ final class Root implements App {
         Status current(){
             return phase==Phase.FENCED?fenced(id,trace,stages,deadline-tick,fence):transition(id,trace,phase,stages,deadline-tick,null);
         }
+        void start(Phase open){
+            var status=transition(id,trace,open,List.of(),400,null);
+            if(!(store instanceof AdmissionStore writer)){
+                write(status,0);
+                return;
+            }
+            publication=start+100;
+            offer=new Snapshot(scope,source.epoch(),generation,1,status);
+            var privateStart=transition(id,trace,Phase.RECONCILING,List.of(),0,null);
+            expected=prepared=new Snapshot(scope,source.epoch(),generation,0,privateStart);
+            ack=writer.prepare(prepared,withdrawn).toCompletableFuture();
+        }
         void write(Status status,long revision){
             expected=new Snapshot(scope,source.epoch(),generation,revision+1,status);
             publication=Math.min(tick+100,deadline);
-            ack=(revision==0?Composition.opening(store,scope,expected,withdrawn)
-                :store.compareAndSet(scope,expected,revision)).toCompletableFuture();
+            ack=store.compareAndSet(scope,expected,revision).toCompletableFuture();
+        }
+        /** A preparation is never a grant. The second publication shares its deadline. */
+        void advanceDecision(){
+            if(tick>publication || decision==null && !valid(source)){fail(Fence.STORAGE);return;}
+            if(!ack.isDone()){
+                if(tick==publication)fail(Fence.STORAGE);
+                return;
+            }
+            var answer=ack.join();
+            if(!match(expected,answer) || !answer.committed()){fail(Fence.STORAGE);return;}
+            if(decision==null){
+                if(tick==publication){fail(Fence.STORAGE);return;}
+                // This owner turn has validated both the original epoch and the exact
+                // preparation. The server now owns resolution even across disconnect.
+                decision=new AdmissionOffer();
+                expected=offer;
+                ack=((AdmissionStore)store).accept(offer,decision).toCompletableFuture();
+                return;
+            }
+            admit();
+        }
+        void admit(){
+            reread=null;
+            admission=expected;
+            phase=Phase.ACTIVE;accepted=true;due=tick+delay;
+            trimHistory();
+            if(events!=null)events.accepted(operation,value instanceof Envelope input?input.form():Form.COMMAND,host);
+            submission.complete(new Accepted(id));
+            reply(source,"accepted run "+id);
+        }
+        void stopDecision(){
+            withdrawn.set(true);
+            boolean revoked=decision==null || decision.claim();
+            value=null;
+            phase=Phase.FENCED;
+            due=tick+1;
+            settlement=new RecoveryWindow(tick);
+            unresolved.add(this);
+            if(revoked){
+                if(events!=null)events.rejected(Reason.STORAGE_UNAVAILABLE);
+                submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
+                reply(source,"request rejected: storage unavailable");
+            }else{
+                // The worker won the claim. Only durable evidence can settle this
+                // outcome. Never turn a lost response into a definitive refusal.
+                submission.completeExceptionally(new TimeoutException("admission unconfirmed"));
+                reply(source,"request unconfirmed: check saved requests");
+            }
         }
         void finish(Shell shell,Reason reason){
             seal(end(shell,reason,stages));
@@ -566,6 +626,7 @@ final class Root implements App {
             if(phase==Phase.FENCED)return;
             scheduler.release(source.principal(),this);
             if(!accepted){
+                if(prepared!=null){stopDecision();return;}
                 // Withdraw a queued opening. Only readback can settle a write already underway.
                 withdrawn.set(true);
                 if(events!=null)events.rejected(Reason.STORAGE_UNAVAILABLE);
@@ -681,6 +742,21 @@ final class Root implements App {
             readRevision=batch.revision();
             for(var snap:batch.rows()){
                 if(snap.scope().equals(scope)&&snap.status().run().equals(id)){
+                    if(!accepted && prepared!=null){
+                        due=tick+READ_RETRY;
+                        if(snap.equals(expected) && snap.status().terminal().isPresent()){
+                            restore(snap,true);
+                            return true;
+                        }
+                        if(!snap.equals(prepared) && !snap.equals(offer) || !canRetry())return false;
+                        // No route can have started here. Settle only the version
+                        // actually found, under its original scope and trace.
+                        expected=snap.equals(prepared)?Lifecycle.refuse(snap,true):
+                            new Snapshot(scope,snap.epoch()+1,snap.generation()+1,2,
+                                Lifecycle.interrupt(snap.status(),true));
+                        repair=settlement.save(expected,snap.revision()).toCompletableFuture();
+                        return false;
+                    }
                     if(!accepted){
                         due=tick+READ_RETRY;
                         if(!snap.equals(admission) && !snap.equals(refusal))
@@ -741,6 +817,7 @@ final class Root implements App {
                     var result=sent.join();
                     if(match(expected,result)&&result.committed()){
                         if(accepted)publish(expected.status());
+                        else if(prepared!=null)restore(expected,true);
                         return true;
                     }
                 }
@@ -759,6 +836,7 @@ final class Root implements App {
                     }
                     return;
                 }
+                if(phase==Phase.PENDING && prepared!=null){advanceDecision();return;}
                 if(phase==Phase.PENDING||phase==Phase.CLOSING){
                     if(tick>publication||ack.isCompletedExceptionally()){
                         if(accepted)reconcile();else fail(Fence.STORAGE);
@@ -785,14 +863,7 @@ final class Root implements App {
                     // Ownership transfers only at a matching commit in the original session.
                     // Once admitted, settlement is server-owned across disconnects.
                     if(!valid(source)){fail(Fence.STORAGE);return;}
-                    // An admission read can never prove the result of a later close.
-                    reread=null;
-                    admission=expected;
-                    phase=Phase.ACTIVE;accepted=true;due=tick+delay;
-                    trimHistory();
-                    if(events!=null)events.accepted(operation,value instanceof Envelope input?input.form():Form.COMMAND,host);
-                    submission.complete(new Accepted(id));
-                    reply(source,"accepted run "+id);
+                    admit();
                     return;
                 }
                 if(tick>=deadline-120){cancel(Reason.BUDGET_EXHAUSTED);return;}
