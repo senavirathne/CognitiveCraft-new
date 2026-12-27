@@ -288,13 +288,15 @@ final class Root implements App {
             rechecking=null;
             if(!observation.isCompletedExceptionally()){
                 var page=observation.join();
-                if(readable(page) && page.revision()>=recoveryRevision){
+                boolean verified=readable(page) && page.revision()>=recoveryRevision;
+                if(verified)
                     for(var row:page.rows())if(checking.remove(row.status().run())!=null)repair(row);
-                    // Only these positions were observed and were no longer
-                    // verifiable. A later exact return starts a new settlement
-                    // window. An unchanged failed save never gets one.
+                // An omitted row or loss of the shared publication prevents
+                // verification. Preserve the reservation until an exact return.
+                // A stale view or queue conflict cannot renew a failed save.
+                if(verified || page.state()==ReadState.CORRUPT || page.state()==ReadState.UNAVAILABLE
+                        || page.state()==ReadState.UNSUPPORTED_VERSION)
                     for(var id:checking.keySet())repairs.remove(id);
-                }
             }
             checking.clear();
         }
