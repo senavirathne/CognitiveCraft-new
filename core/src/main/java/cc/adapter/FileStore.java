@@ -282,11 +282,26 @@ public final class FileStore implements AdmissionStore {
     // A host lookup must never touch the filesystem or observe the worker's
     // tentative Book. Replace membership and corrected opening answers together.
     // Between replacements the same single writer updates only published rows.
-    private record Published(ConcurrentMap<UUID,Head> heads,Map<UUID,Status> opening){}
+    private record Window(UUID world,Mode mode,Set<UUID> ids){
+        boolean includes(Scope scope){return world.equals(scope.world()) && mode==scope.mode();}
+    }
+    private record Published(ConcurrentMap<UUID,Head> heads,Map<UUID,Status> opening,
+            Window window,int unlisted) implements Lifecycle.Reservations {
+        public boolean reserved(Status status){
+            if(status.phase()!=Phase.CLOSED)return true;
+            // Absence here is a verified membership decision. A damaged file
+            // still has a head. A live or damaged fence never reaches here.
+            var head=heads.get(status.run());
+            if(head==null || window!=null && !window.includes(head.scope()))return false;
+            if(head.phase()!=Phase.CLOSED)return true;
+            return !head.refused() && Lifecycle.reserved(opening.getOrDefault(status.run(),status));
+        }
+    }
     private volatile Published published;
-    private volatile Set<UUID> watched=Set.of();
+    private volatile Window watched;
     private void publishView(){
-        published=new Published(new ConcurrentHashMap<>(book.heads),Map.copyOf(book.answers));
+        published=new Published(new ConcurrentHashMap<>(book.heads),Map.copyOf(book.answers),
+            book.watched,book.unlisted);
     }
     // A Driver may forward prepare and delay or lose its acknowledgement.
     // Pair the binding with the actual writer before it can retire any rows.
@@ -297,20 +312,19 @@ public final class FileStore implements AdmissionStore {
         public AtomicBoolean withdrawal(){
             return owner.get()==null ? new Withdrawal(this) : new AtomicBoolean();
         }
-        private Set<UUID> window=Set.of();
-        public void watch(Set<UUID> ids){
-            window=Set.copyOf(ids);
+        private Window window;
+        public void watch(UUID world,Mode mode,Set<UUID> ids){
+            window=new Window(world,mode,Set.copyOf(ids));
             var files=owner.get();
             if(files!=null)files.watched=window;
         }
         private void bind(FileStore files){
             if(owner.compareAndSet(null,files))files.watched=window;
         }
-        public boolean reserved(Status status){
-            if(status.phase()!=Phase.CLOSED)return true;
+        public Lifecycle.Reservations reservations(){
             var files=owner.get();
             var view=files==null?null:files.published;
-            return Lifecycle.reserved(view==null ? status : view.opening().getOrDefault(status.run(),status));
+            return view==null ? Lifecycle::reserved : view;
         }
         public Status current(Scope scope,Status status){
             var files=owner.get();
@@ -335,10 +349,11 @@ public final class FileStore implements AdmissionStore {
         boolean published;
         // Only a revalidated import or replay can replace a startup answer.
         // The matched fast path already proved every original byte identical.
-        final Set<UUID> watched;
+        final Window watched;
         final Map<UUID,Status> answers=new HashMap<>();
-        Book(){this(Set.of());}
-        Book(Set<UUID> watched){this.watched=watched;}
+        int unlisted;
+        Book(){this(null);}
+        Book(Window watched){this.watched=watched;}
         // Only an unindexed source can have a tentative scan. It owns no
         // payloads and disappears with that source on generation change.
         Book scan;
@@ -383,9 +398,13 @@ public final class FileStore implements AdmissionStore {
             var fingerprint=digest.digest(event.payload());
             heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
                 row.generation(),status.phase(),Lifecycle.refused(status),fingerprint));
-            if(event.kind()==LEGACY && watched.contains(status.run())
-                    && status.phase()==Phase.CLOSED && !Lifecycle.refused(status))
-                answers.put(status.run(),status);
+            if(event.kind()==LEGACY && watched!=null && watched.includes(row.scope())
+                    && status.phase()==Phase.CLOSED && !Lifecycle.refused(status)){
+                if(watched.ids().contains(status.run()))answers.put(status.run(),status);
+                // A new unresolved identity consumes a position without being
+                // added to any player's cached answers or suggestion list.
+                else if(Lifecycle.reserved(status))unlisted++;
+            }
             digest.update(chain);
             digest.update(event.kind());
             chain=digest.digest(fingerprint);

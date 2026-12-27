@@ -21,15 +21,20 @@ public final class Lifecycle {
         CompletionStage<Ack> prepare(Snapshot row,AtomicBoolean withdrawn);
         CompletionStage<Ack> accept(Snapshot row,AdmissionOffer decision);
     }
+    /** Inspect one publication for the entire bounded reservation count. */
+    public interface Reservations {
+        default int unlisted(){return 0;}
+        boolean reserved(Status status);
+    }
     /** One view per binding. Each preparation gets its own withdrawal flag. */
     public interface Retention {
         AtomicBoolean withdrawal();
         /** Only the bounded startup window can need corrections at first publication. */
-        void watch(Set<UUID> ids);
+        void watch(UUID world,Mode mode,Set<UUID> ids);
         /** Null means the cached answer no longer belongs to this scope and trace. */
         Status current(Scope scope,Status status);
         /** A position may need protection even when the old owner cannot see it. */
-        boolean reserved(Status status);
+        Reservations reservations();
         default boolean retained(Scope scope,Status status){return current(scope,status)!=null;}
     }
     /** Only one of the owner and the writer can take the outstanding offer. */

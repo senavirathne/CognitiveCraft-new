@@ -93,13 +93,9 @@ final class Root implements App {
         // Every scheduled run, even a pending start, may still need a fence.
         int protectedSlots=scheduler.size()+privateFences;
         for(var run:unresolved)if(!run.accepted)protectedSlots++;
-        for(var entry:history.values())if(reserved(entry))protectedSlots++;
-        return protectedSlots;
-    }
-    private boolean reserved(Entry entry){
-        // Before readiness the current scan owns these positions. Afterwards a
-        // verified opening can change a terminal, even into an uncertain one.
-        return available ? retention.reserved(entry.status()) : Lifecycle.reserved(entry.status());
+        var positions=retention.reservations();
+        for(var entry:history.values())if(positions.reserved(entry.status()))protectedSlots++;
+        return protectedSlots+positions.unlisted();
     }
     private void remember(Scope scope,Status status){
         history.putLast(status.run(),new Entry(scope,status));
@@ -111,12 +107,15 @@ final class Root implements App {
     private void trimHistory(){
         // File age and lookup order may differ. Spend expired positions before
         // displacing any surviving answer. Fences are never pruned here.
-        if(available)history.values().removeIf(entry->!retained(entry) && !reserved(entry));
+        // Until the complete startup inventory is verified, the scan itself
+        // owns these reservations. Never release a temporary storage fence.
+        Reservations positions=available ? retention.reservations() : Lifecycle::reserved;
+        if(available)history.values().removeIf(entry->!retained(entry) && !positions.reserved(entry.status()));
         // Pending starts reserve capacity but only an accepted start displaces a closed result.
         if(history.size()+scheduler.count(run->run.accepted)<=HOT_LIMIT)return;
         // A fence is an unresolved fact, so only closed runs are evicted.
         for(var it=history.values().iterator();it.hasNext();){
-            if(!reserved(it.next())){it.remove();return;}
+            if(!positions.reserved(it.next().status())){it.remove();return;}
         }
     }
     /** A new scan does not create a fresh settlement budget. Only a current
@@ -254,7 +253,7 @@ final class Root implements App {
                 long next=results.getLast().cursor();
                 if(next>=0){readPage(next);return;}
                 pages=prefetched=null;
-                retention.watch(Set.copyOf(history.keySet()));
+                retention.watch(world,mode,history.keySet());
                 startup.verified();
                 // Consume a verified batch only once. This authorizes settlement
                 // of the next rows, never a retry of an unchanged failed write.
