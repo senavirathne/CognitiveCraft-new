@@ -293,20 +293,27 @@ final class Root implements App {
         scheduler.slice(Run::advance);
     }
     public void close(){confined();stopped=true;sessions.clear();store.close();}
+    private boolean localSession(PrincipalSource who){
+        return who!=null && who.host()==host && world.equals(who.world())
+            && who.principal()!=null && who.epoch()>=0;
+    }
     public void connect(PrincipalSource who){
         confined();
-        if(who.host()!=host||!world.equals(who.world())||who.principal()==null||who.epoch()<0)
-            throw new IllegalArgumentException();
+        if(!localSession(who))throw new IllegalArgumentException();
         var current=sessions.get(who.principal());
         if(current==null||current.epoch()<who.epoch())
             sessions.put(who.principal(),new Session(who.epoch(),true));
     }
     public void disconnect(PrincipalSource who){
         confined();
-        if(valid(who))sessions.put(who.principal(),new Session(who.epoch(),false));
+        if(!localSession(who))return;
+        // A leave can precede its join. Retire that epoch even if the join was lost.
+        var current=sessions.get(who.principal());
+        if(current==null||current.epoch()<=who.epoch())
+            sessions.put(who.principal(),new Session(who.epoch(),false));
     }
     private boolean valid(PrincipalSource who){
-        if(who==null || who.host()!=host || !world.equals(who.world()))return false;
+        if(!localSession(who))return false;
         var session=sessions.get(who.principal());
         return session!=null && session.connected() && session.epoch()==who.epoch();
     }
