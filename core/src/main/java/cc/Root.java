@@ -89,12 +89,17 @@ final class Root implements App {
     private void confined(){
         if(Thread.currentThread()!=thread||stopped)throw new IllegalStateException();
     }
-    private boolean hasRoom(){
+    private int protectedSlots(){
         // Every scheduled run, even a pending start, may still need a fence.
         int protectedSlots=scheduler.size()+privateFences;
         for(var run:unresolved)if(!run.accepted)protectedSlots++;
-        for(var entry:history.values())if(entry.status().phase()!=Phase.CLOSED)protectedSlots++;
-        return protectedSlots<HOT_LIMIT;
+        for(var entry:history.values())if(reserved(entry))protectedSlots++;
+        return protectedSlots;
+    }
+    private boolean reserved(Entry entry){
+        // Before readiness the current scan owns these positions. Afterwards a
+        // verified opening can change a terminal, even into an uncertain one.
+        return available ? retention.reserved(entry.status()) : Lifecycle.reserved(entry.status());
     }
     private void remember(Scope scope,Status status){
         history.putLast(status.run(),new Entry(scope,status));
@@ -106,12 +111,12 @@ final class Root implements App {
     private void trimHistory(){
         // File age and lookup order may differ. Spend expired positions before
         // displacing any surviving answer. Fences are never pruned here.
-        if(available)history.values().removeIf(entry->!retained(entry));
+        if(available)history.values().removeIf(entry->!retained(entry) && !reserved(entry));
         // Pending starts reserve capacity but only an accepted start displaces a closed result.
         if(history.size()+scheduler.count(run->run.accepted)<=HOT_LIMIT)return;
         // A fence is an unresolved fact, so only closed runs are evicted.
         for(var it=history.values().iterator();it.hasNext();){
-            if(it.next().status().phase()==Phase.CLOSED){it.remove();return;}
+            if(!reserved(it.next())){it.remove();return;}
         }
     }
     /** A new scan does not create a fresh settlement budget. Only a current
@@ -178,7 +183,9 @@ final class Root implements App {
     }
     private void restore(Snapshot row,boolean interrupted){
         if(Lifecycle.refused(row.status()))return;
-        remember(row.scope(),visible(row.status()));
+        // Keep the saved terminal distinct from a temporary storage fence.
+        // Its private presentation is derived only at the owner boundary.
+        remember(row.scope(),row.status());
         if(history.size()>HOT_LIMIT){broken=true;return;}
         var id=row.status().run();
         if(recorder!=null && reported!=null && (!available || damaged.containsKey(id))
@@ -490,7 +497,7 @@ final class Root implements App {
         Request request;
         if(input==null)return reject(source,Reason.REQUEST_INVALID);
         try{request=parse(input);}catch(IllegalArgumentException|IndexOutOfBoundsException ex){return reject(source,Reason.REQUEST_INVALID);}
-        if(!hasRoom())return reject(source,Reason.STORAGE_LIMIT_REACHED);
+        if(protectedSlots()>=HOT_LIMIT)return reject(source,Reason.STORAGE_LIMIT_REACHED);
         Run run=new Run(source,request);
         if(!scheduler.admit(source.principal(),run))return reject(source,Reason.BUDGET_EXHAUSTED);
         // The immutable run/trace pair is also the intent ID. No request text goes to disk.
@@ -520,7 +527,7 @@ final class Root implements App {
             var stored=history.get(key);
             if(stored!=null && stored.scope().equals(scope(who,mode))){
                 var answer=retention.current(stored.scope(),stored.status());
-                if(answer!=null)return answer;
+                if(answer!=null)return answer.terminal().isPresent()?visible(answer):answer;
             }
         }
         return new Status(null,null,Phase.FENCED,List.of(),0,Optional.empty(),"run unavailable");
@@ -611,6 +618,13 @@ final class Root implements App {
             if(!match(expected,answer) || !answer.committed()){fail(Fence.STORAGE);return;}
             if(decision==null){
                 if(tick==publication){fail(Fence.STORAGE);return;}
+                // The first preparation can publish an updated legacy inventory.
+                // This run already holds a slot. Refuse only an overcommit.
+                if(protectedSlots()>HOT_LIMIT){
+                    scheduler.release(source.principal(),this);
+                    stopDecision(Reason.STORAGE_LIMIT_REACHED);
+                    return;
+                }
                 // This owner turn has validated both the original epoch and the exact
                 // preparation. The server now owns resolution even across disconnect.
                 decision=new AdmissionOffer();
@@ -629,7 +643,7 @@ final class Root implements App {
             submission.complete(new Accepted(id));
             reply(source,"accepted run "+id);
         }
-        void stopDecision(){
+        void stopDecision(Reason reason){
             withdrawn.set(true);
             boolean revoked=decision==null || decision.claim();
             value=null;
@@ -638,9 +652,9 @@ final class Root implements App {
             settlement=new RecoveryWindow(tick);
             unresolved.add(this);
             if(revoked){
-                if(events!=null)events.rejected(Reason.STORAGE_UNAVAILABLE);
-                submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
-                reply(source,"request rejected: storage unavailable");
+                if(events!=null)events.rejected(reason);
+                submission.complete(new Rejected(reason));
+                reply(source,"request rejected: "+(reason==Reason.STORAGE_UNAVAILABLE?"storage unavailable":reason));
             }else{
                 // The worker won the claim. Only durable evidence can settle this
                 // outcome. Never turn a lost response into a definitive refusal.
@@ -721,7 +735,7 @@ final class Root implements App {
             boolean notified=phase==Phase.FENCED;
             phase=result.phase();
             scheduler.release(source.principal(),this);
-            remember(scope,result);
+            remember(scope,status);
             if(events!=null){
                 if(phase==Phase.CLOSED)events.terminal(status.terminal().orElseThrow());
                 else if(!notified)events.fenced(Fence.UNCERTAIN);
@@ -748,7 +762,7 @@ final class Root implements App {
             if(phase==Phase.FENCED)return;
             scheduler.release(source.principal(),this);
             if(!accepted){
-                if(prepared!=null){stopDecision();return;}
+                if(prepared!=null){stopDecision(Reason.STORAGE_UNAVAILABLE);return;}
                 // Withdraw a queued opening. Only readback can settle a write already underway.
                 withdrawn.set(true);
                 if(events!=null)events.rejected(Reason.STORAGE_UNAVAILABLE);

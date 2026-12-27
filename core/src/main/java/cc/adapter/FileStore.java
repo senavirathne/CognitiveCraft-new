@@ -306,6 +306,12 @@ public final class FileStore implements AdmissionStore {
         private void bind(FileStore files){
             if(owner.compareAndSet(null,files))files.watched=window;
         }
+        public boolean reserved(Status status){
+            if(status.phase()!=Phase.CLOSED)return true;
+            var files=owner.get();
+            var view=files==null?null:files.published;
+            return Lifecycle.reserved(view==null ? status : view.opening().getOrDefault(status.run(),status));
+        }
         public Status current(Scope scope,Status status){
             var files=owner.get();
             return status.phase()!=Phase.CLOSED || files==null ? status : files.currentClosure(scope,status);
@@ -379,7 +385,7 @@ public final class FileStore implements AdmissionStore {
                 row.generation(),status.phase(),Lifecycle.refused(status),fingerprint));
             if(event.kind()==LEGACY && watched.contains(status.run())
                     && status.phase()==Phase.CLOSED && !Lifecycle.refused(status))
-                answers.put(status.run(),Lifecycle.visible(status));
+                answers.put(status.run(),status);
             digest.update(chain);
             digest.update(event.kind());
             chain=digest.digest(fingerprint);

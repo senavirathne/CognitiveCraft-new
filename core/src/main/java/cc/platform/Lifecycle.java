@@ -28,6 +28,8 @@ public final class Lifecycle {
         void watch(Set<UUID> ids);
         /** Null means the cached answer no longer belongs to this scope and trace. */
         Status current(Scope scope,Status status);
+        /** A position may need protection even when the old owner cannot see it. */
+        boolean reserved(Status status);
         default boolean retained(Scope scope,Status status){return current(scope,status)!=null;}
     }
     /** Only one of the owner and the writer can take the outstanding offer. */
@@ -68,6 +70,10 @@ public final class Lifecycle {
             (status.phase()==Phase.RECONCILING && status.terminal().isEmpty() ||
              status.phase()==Phase.CLOSED && status.terminal().filter(
                 t->t.equals(end(Shell.INTERRUPTED,Reason.AUTHORITY_DENIED,List.of()))).isPresent());
+    }
+    public static boolean reserved(Status status){
+        return status.phase()!=Phase.CLOSED ||
+            status.terminal().orElseThrow().effects().certainty()==Certainty.UNCERTAIN;
     }
     /** A durable interrupted snapshot can still have unresolved effects. */
     public static Status visible(Status saved){
