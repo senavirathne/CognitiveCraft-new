@@ -301,7 +301,7 @@ public final class FileStore implements Storage {
         }
     }
     private Book book;
-    // A sealed publication specifies the one committed prefix missing at bind.
+    // Keep the committed prefix until both verification and projection succeed.
     // Never fall back to import or an empty world while that proof is outstanding.
     private record RequiredHead(byte[] marker,int slot,long end,byte[] digest){}
     private RequiredHead requiredHead;
@@ -438,7 +438,6 @@ public final class FileStore implements Storage {
                 throw new IOException("event history");
             }
             invalidStream=null;
-            requiredHead=null;
         }
         book=state;
         if(importing){
@@ -450,6 +449,9 @@ public final class FileStore implements Storage {
         }
         book.published=true;
         if(!pending.isEmpty() || !expired.isEmpty()){
+            // The verified head may extend a previously missing prefix. Keep it
+            // across projection failures so an older marker cannot hide a run.
+            requiredHead=new RequiredHead(publication,state.slot,state.size,state.chain);
             // A paced read can encounter an unfinished projection. Check every
             // destination before rewriting any file while another is blocked.
             checkProjectionTarget(root.resolve("retained"));
@@ -457,6 +459,7 @@ public final class FileStore implements Storage {
             for(var id:expired)checkProjectionTarget(run(id));
             project(pending,expired);
         }
+        requiredHead=null;
     }
     private static void checkProjectionTarget(Path path)throws FileSystemException{
         if(!Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS) && !Files.notExists(path,LinkOption.NOFOLLOW_LINKS))
