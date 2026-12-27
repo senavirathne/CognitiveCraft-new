@@ -24,7 +24,11 @@ public final class Lifecycle {
     /** One view per binding. Each preparation gets its own withdrawal flag. */
     public interface Retention {
         AtomicBoolean withdrawal();
-        boolean retained(Scope scope,Status status);
+        /** Only the bounded startup window can need corrections at first publication. */
+        void watch(Set<UUID> ids);
+        /** Null means the cached answer no longer belongs to this scope and trace. */
+        Status current(Scope scope,Status status);
+        default boolean retained(Scope scope,Status status){return current(scope,status)!=null;}
     }
     /** Only one of the owner and the writer can take the outstanding offer. */
     public static final class AdmissionOffer {

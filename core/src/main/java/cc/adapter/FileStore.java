@@ -280,9 +280,14 @@ public final class FileStore implements AdmissionStore {
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,boolean refused,byte[] fingerprint){}
     // A host lookup must never touch the filesystem or observe the worker's
-    // tentative Book. Replace this view at verified reload and committed expiry.
+    // tentative Book. Replace membership and corrected opening answers together.
     // Between replacements the same single writer updates only published rows.
-    private volatile ConcurrentMap<UUID,Head> publishedHeads;
+    private record Published(ConcurrentMap<UUID,Head> heads,Map<UUID,Status> opening){}
+    private volatile Published published;
+    private volatile Set<UUID> watched=Set.of();
+    private void publishView(){
+        published=new Published(new ConcurrentHashMap<>(book.heads),Map.copyOf(book.answers));
+    }
     // A Driver may forward prepare and delay or lose its acknowledgement.
     // Pair the binding with the actual writer before it can retire any rows.
     // Only the writer can supply the view, and only once for this binding.
@@ -292,9 +297,18 @@ public final class FileStore implements AdmissionStore {
         public AtomicBoolean withdrawal(){
             return owner.get()==null ? new Withdrawal(this) : new AtomicBoolean();
         }
-        public boolean retained(Scope scope,Status status){
+        private Set<UUID> window=Set.of();
+        public void watch(Set<UUID> ids){
+            window=Set.copyOf(ids);
             var files=owner.get();
-            return status.phase()!=Phase.CLOSED || files==null || files.retainsClosure(scope,status);
+            if(files!=null)files.watched=window;
+        }
+        private void bind(FileStore files){
+            if(owner.compareAndSet(null,files))files.watched=window;
+        }
+        public Status current(Scope scope,Status status){
+            var files=owner.get();
+            return status.phase()!=Phase.CLOSED || files==null ? status : files.currentClosure(scope,status);
         }
     }
     private static final class Withdrawal extends AtomicBoolean {
@@ -302,16 +316,23 @@ public final class FileStore implements AdmissionStore {
         private final Lookup lookup;
         Withdrawal(Lookup lookup){this.lookup=lookup;}
     }
-    private boolean retainsClosure(Scope scope,Status status){
-        var view=publishedHeads;
-        if(view==null)return true; // No committed expiry in an unindexed world.
-        var head=view.get(status.run());
-        return head!=null && head.phase()==Phase.CLOSED && !head.refused()
-            && head.scope().equals(scope) && head.trace().equals(status.trace());
+    private Status currentClosure(Scope scope,Status status){
+        var view=published;
+        if(view==null)return status; // Still reading the unindexed world.
+        var head=view.heads().get(status.run());
+        if(head==null || head.phase()!=Phase.CLOSED || head.refused()
+                || !head.scope().equals(scope) || !head.trace().equals(status.trace()))return null;
+        return view.opening().getOrDefault(status.run(),status);
     }
     private record Change(byte kind,byte[] payload,Snapshot row){}
     private static final class Book {
         boolean published;
+        // Only a revalidated import or replay can replace a startup answer.
+        // The matched fast path already proved every original byte identical.
+        final Set<UUID> watched;
+        final Map<UUID,Status> answers=new HashMap<>();
+        Book(){this(Set.of());}
+        Book(Set<UUID> watched){this.watched=watched;}
         // Only an unindexed source can have a tentative scan. It owns no
         // payloads and disappears with that source on generation change.
         Book scan;
@@ -356,6 +377,9 @@ public final class FileStore implements AdmissionStore {
             var fingerprint=digest.digest(event.payload());
             heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
                 row.generation(),status.phase(),Lifecycle.refused(status),fingerprint));
+            if(event.kind()==LEGACY && watched.contains(status.run())
+                    && status.phase()==Phase.CLOSED && !Lifecycle.refused(status))
+                answers.put(status.run(),Lifecycle.visible(status));
             digest.update(chain);
             digest.update(event.kind());
             chain=digest.digest(fingerprint);
@@ -418,7 +442,7 @@ public final class FileStore implements AdmissionStore {
     private void checkpoint(long pending,Collection<UUID> expired)throws Exception{
         writeHead(root.resolve("published"),book,pending,expired);
         book.published=true;
-        if(!expired.isEmpty())publishedHeads=new ConcurrentHashMap<>(book.heads);
+        if(published==null || !expired.isEmpty())publishView();
     }
     private void writeHead(Path file,Book state,long pending,Collection<UUID> expired)throws Exception{
         replace(file,headBytes(state,pending,expired));
@@ -448,7 +472,7 @@ public final class FileStore implements AdmissionStore {
     }
     private void load(boolean recovery)throws Exception{
         if(book!=null)return;
-        var state=new Book();
+        var state=new Book(watched);
         var head=root.resolve("published");
         boolean absent=Files.notExists(head,LinkOption.NOFOLLOW_LINKS);
         if(absent && requiredHead!=null)throw new IOException("missing publication");
@@ -532,9 +556,10 @@ public final class FileStore implements AdmissionStore {
             if(inventory().size()!=state.heads.size())throw new IOException("changed opening inventory");
             for(var id:state.heads.keySet())checked(run(id));
             publishOpening();
+        }else{
+            book.published=true;
+            publishView();
         }
-        book.published=true;
-        publishedHeads=new ConcurrentHashMap<>(book.heads);
         if(!pending.isEmpty() || !expired.isEmpty()){
             // The verified head may extend a previously missing prefix. Keep it
             // across projection failures so an older marker cannot hide a run.
@@ -556,6 +581,7 @@ public final class FileStore implements AdmissionStore {
         Files.move(root.resolve("importing"),root.resolve("published"),StandardCopyOption.ATOMIC_MOVE);
         syncDirectory();
         book.published=true;
+        publishView();
     }
     // The lock generation tracks other writers. A damaged head or event file
     // can change independently, even while this owner holds a verified view.
@@ -625,7 +651,7 @@ public final class FileStore implements AdmissionStore {
             book=scan;
             return;
         }
-        var opening=new Book();
+        var opening=new Book(watched);
         for(var path:paths){
             var data=sealed(path);
             var row=decode(path,data);
@@ -640,7 +666,7 @@ public final class FileStore implements AdmissionStore {
         boolean legacy=Files.notExists(root.resolve("published"));
         if(legacy && (book.published || book.slot!=0 || !expired.isEmpty()))
             throw new IOException("incomplete opening");
-        var replacement=legacy?book:new Book();
+        var replacement=legacy?book:new Book(watched);
         if(!legacy)replacement.slot=1-book.slot;
         Path target=events(replacement.slot);
         Path stage=Files.createTempFile(root,"compact-",".tmp");
@@ -694,8 +720,8 @@ public final class FileStore implements AdmissionStore {
             channel.force(true);
         }
         checkpoint(prior,List.of());
-        var view=publishedHeads;
-        if(view!=null)for(var event:changes){
+        var view=published.heads();
+        for(var event:changes){
             var id=event.row().status().run();
             view.put(id,book.heads.get(id));
         }
@@ -1121,7 +1147,7 @@ public final class FileStore implements AdmissionStore {
         return offer(scope,s,expected,null,null,null);
     }
     public CompletionStage<Ack> prepare(Snapshot row,AtomicBoolean withdrawn){
-        if(withdrawn instanceof Withdrawal flag)flag.lookup.owner.compareAndSet(null,this);
+        if(withdrawn instanceof Withdrawal flag)flag.lookup.bind(this);
         return offer(row.scope(),row,-1,withdrawn,null,null);
     }
     public CompletionStage<Ack> accept(Snapshot row,Lifecycle.AdmissionOffer decision){

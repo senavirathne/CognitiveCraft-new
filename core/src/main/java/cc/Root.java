@@ -247,6 +247,7 @@ final class Root implements App {
                 long next=results.getLast().cursor();
                 if(next>=0){readPage(next);return;}
                 pages=prefetched=null;
+                retention.watch(Set.copyOf(history.keySet()));
                 startup.verified();
                 // Consume a verified batch only once. This authorizes settlement
                 // of the next rows, never a retry of an unchanged failed write.
@@ -517,7 +518,10 @@ final class Root implements App {
             var run=scheduler.find(who.principal());
             if(run!=null&&run.accepted&&run.id.equals(key))return run.current();
             var stored=history.get(key);
-            if(stored!=null&&stored.scope().equals(scope(who,mode))&&retained(stored))return stored.status();
+            if(stored!=null && stored.scope().equals(scope(who,mode))){
+                var answer=retention.current(stored.scope(),stored.status());
+                if(answer!=null)return answer;
+            }
         }
         return new Status(null,null,Phase.FENCED,List.of(),0,Optional.empty(),"run unavailable");
     }
