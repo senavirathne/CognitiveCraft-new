@@ -588,13 +588,18 @@ final class Root implements App {
                     due=tick+READ_RETRY;
                     submission.complete(rejected);
                 }else if(answer!=null && match(admission,answer) && answer.committed()){
-                    // The owner has revoked admission. Serialize this fact before returning
-                    // the refusal. Only the immutable rejection may leave the worker.
-                    refusal=Lifecycle.refuse(admission,false);
+                    // A failed marker write is not proof of refusal. The owner can
+                    // still reconcile this opening before the original cutoff.
+                    var marker=Lifecycle.refuse(admission,false);
+                    refusal=marker;
+                    boolean waitForProof=cause==Fence.STORAGE && tick<publication;
                     try{
-                        store.compareAndSet(scope,refusal,admission.revision()).whenComplete(
-                            (ignored,error)->submission.complete(rejected));
-                    }catch(RuntimeException ex){submission.complete(rejected);}
+                        store.compareAndSet(scope,marker,admission.revision()).whenComplete((result,error)->{
+                            if(!waitForProof || (match(marker,result) && result.committed()))
+                                submission.complete(rejected);
+                        });
+                    }catch(RuntimeException ex){if(!waitForProof)submission.complete(rejected);}
+                    if(waitForProof){refusalPending=true;return;}
                     // A late start cannot borrow time from private settlement.
                     if(tick>=publication)submission.complete(rejected);
                 }else if(cause==Fence.STORAGE && tick<publication &&
