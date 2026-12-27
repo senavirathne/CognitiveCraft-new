@@ -278,30 +278,37 @@ public final class FileStore implements AdmissionStore {
     private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
-    private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,boolean refused,byte[] fingerprint){}
+    private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,
+            boolean refused,byte[] fingerprint,Status answer){}
     // A host lookup must never touch the filesystem or observe the worker's
     // tentative Book. Replace membership and corrected opening answers together.
     // Between replacements the same single writer updates only published rows.
     private record Window(UUID world,Mode mode,Set<UUID> ids){
         boolean includes(Scope scope){return world.equals(scope.world()) && mode==scope.mode();}
     }
-    private record Published(ConcurrentMap<UUID,Head> heads,Map<UUID,Status> opening,
-            Window window,int unlisted) implements Lifecycle.Reservations {
+    private record Published(ConcurrentMap<UUID,Head> heads,Window window,
+            int count,Set<UUID> held) implements Lifecycle.Reservations {
+        public boolean includes(UUID run){return held.contains(run);}
         public boolean reserved(Status status){
             if(status.phase()!=Phase.CLOSED)return true;
-            // Absence here is a verified membership decision. A damaged file
-            // still has a head. A live or damaged fence never reaches here.
+            // While saturated, retain the existing fences even when the
+            // hot view has no room for the entire set of protected IDs.
             var head=heads.get(status.run());
             if(head==null || window!=null && !window.includes(head.scope()))return false;
             if(head.phase()!=Phase.CLOSED)return true;
-            return !head.refused() && Lifecycle.reserved(opening.getOrDefault(status.run(),status));
+            return !head.refused() && Lifecycle.reserved(head.answer()==null?status:head.answer());
         }
     }
     private volatile Published published;
     private volatile Window watched;
     private void publishView(){
-        published=new Published(new ConcurrentHashMap<>(book.heads),Map.copyOf(book.answers),
-            book.watched,book.unlisted);
+        publishView(new ConcurrentHashMap<>(book.heads));
+    }
+    private void publishView(ConcurrentMap<UUID,Head> heads){
+        // Only the worker needs the full set. Above the admission limit
+        // the count alone is decisive, even for a private handoff.
+        var held=book.held;
+        published=new Published(heads,book.watched,held.size(),held.size()>64?Set.of():Set.copyOf(held));
     }
     // A Driver may forward prepare and delay or lose its acknowledgement.
     // Pair the binding with the actual writer before it can retire any rows.
@@ -342,16 +349,13 @@ public final class FileStore implements AdmissionStore {
         var head=view.heads().get(status.run());
         if(head==null || head.phase()!=Phase.CLOSED || head.refused()
                 || !head.scope().equals(scope) || !head.trace().equals(status.trace()))return null;
-        return view.opening().getOrDefault(status.run(),status);
+        return head.answer()==null?status:head.answer();
     }
     private record Change(byte kind,byte[] payload,Snapshot row){}
     private static final class Book {
         boolean published;
-        // Only a revalidated import or replay can replace a startup answer.
-        // The matched fast path already proved every original byte identical.
         final Window watched;
-        final Map<UUID,Status> answers=new HashMap<>();
-        int unlisted;
+        final Set<UUID> held=new LinkedHashSet<>();
         Book(){this(null);}
         Book(Window watched){this.watched=watched;}
         // Only an unindexed source can have a tentative scan. It owns no
@@ -396,15 +400,17 @@ public final class FileStore implements AdmissionStore {
             for(var key:claims(row))if(!used.add(key))throw new IOException("duplicate execution receipt");
             var digest=MessageDigest.getInstance("SHA-256");
             var fingerprint=digest.digest(event.payload());
-            heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
-                row.generation(),status.phase(),Lifecycle.refused(status),fingerprint));
-            if(event.kind()==LEGACY && watched!=null && watched.includes(row.scope())
-                    && status.phase()==Phase.CLOSED && !Lifecycle.refused(status)){
-                if(watched.ids().contains(status.run()))answers.put(status.run(),status);
-                // A new unresolved identity consumes a position without being
-                // added to any player's cached answers or suggestion list.
-                else if(Lifecycle.reserved(status))unlisted++;
+            // Apply the same reservation rule to the opening and every
+            // successor. A clean terminal releases it. An uncertain one does not.
+            Status answer=null;
+            if(watched!=null && watched.includes(row.scope())){
+                if(Lifecycle.reserved(status))held.add(status.run());
+                else held.remove(status.run());
+                if(status.phase()==Phase.CLOSED && !Lifecycle.refused(status)
+                        && watched.ids().contains(status.run()))answer=status;
             }
+            heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
+                row.generation(),status.phase(),Lifecycle.refused(status),fingerprint,answer));
             digest.update(chain);
             digest.update(event.kind());
             chain=digest.digest(fingerprint);
@@ -750,6 +756,7 @@ public final class FileStore implements AdmissionStore {
             var id=event.row().status().run();
             view.put(id,book.heads.get(id));
         }
+        publishView(view);
         project(changes,List.of());
     }
 
@@ -781,7 +788,7 @@ public final class FileStore implements AdmissionStore {
         catch(FileSystemException error){throw error;}
         catch(Exception invalid){return failed(ReadState.CORRUPT,Reason.ARTIFACT_INVALID);}
         if(page.size()>MAX_RUNS)return failed(ReadState.UNAVAILABLE,Reason.STORAGE_LIMIT_REACHED);
-        if(recovery && cursor==null && !book.published && book.heads.isEmpty())book.scan=new Book();
+        if(recovery && cursor==null && !book.published && book.heads.isEmpty())book.scan=new Book(watched);
         long view=cursor==null?generation:cursor.view();
         int index=cursor==null?0:cursor.offset();
         List<Snapshot> rows=new ArrayList<>();

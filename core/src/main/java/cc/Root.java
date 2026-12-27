@@ -84,18 +84,30 @@ final class Root implements App {
         origin=clock.tick();
         startup=new RecoveryWindow(0);
         retention=Composition.retention(store);
+        retention.watch(world,mode,Set.of());
         readPage(0);
     }
     private void confined(){
         if(Thread.currentThread()!=thread||stopped)throw new IllegalStateException();
     }
     private int protectedSlots(){
-        // Every scheduled run, even a pending start, may still need a fence.
-        int protectedSlots=scheduler.size()+privateFences;
-        for(var run:unresolved)if(!run.accepted)protectedSlots++;
+        // The writer and the host can both hold the same position. Start with
+        // verified obligations and add only those still held solely by the host.
         var positions=retention.reservations();
-        for(var entry:history.values())if(positions.reserved(entry.status()))protectedSlots++;
-        return protectedSlots+positions.unlisted();
+        int count=positions.count();
+        if(count>HOT_LIMIT)return count;
+        count+=scheduler.count(run->!positions.includes(run.id));
+        for(var run:unresolved)if(!run.accepted && !positions.includes(run.id))count++;
+        for(var entry:history.values()){
+            var status=entry.status();
+            if(!positions.includes(status.run()) && positions.reserved(status))count++;
+        }
+        // A damaged private row has no public ID. Its internal lookup key
+        // may already be among the writer's protected positions.
+        count+=privateFences;
+        if(privateFences>0)for(var item:damaged.entrySet())
+            if(item.getValue().status().run()==null && positions.includes(item.getKey()))count--;
+        return count;
     }
     private void remember(Scope scope,Status status){
         history.putLast(status.run(),new Entry(scope,status));

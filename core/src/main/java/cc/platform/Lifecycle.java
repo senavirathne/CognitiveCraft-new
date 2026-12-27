@@ -23,7 +23,8 @@ public final class Lifecycle {
     }
     /** Inspect one publication for the entire bounded reservation count. */
     public interface Reservations {
-        default int unlisted(){return 0;}
+        default int count(){return 0;}
+        default boolean includes(UUID run){return false;}
         boolean reserved(Status status);
     }
     /** One view per binding. Each preparation gets its own withdrawal flag. */
