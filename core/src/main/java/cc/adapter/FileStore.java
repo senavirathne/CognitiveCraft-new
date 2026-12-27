@@ -871,11 +871,11 @@ public final class FileStore implements AdmissionStore {
      * The retention rule: a world and mode keep at most MAX_RUNS run files. A new run that finds the store full
      * expires the oldest closed runs by last write, EXPIRY at a time. Unresolved and unreadable rows never expire.
      */
-    private boolean room(FileChannel channel)throws Exception{
+    private int room(FileChannel channel)throws Exception{
         List<Path> runs;
         try(var stream=Files.list(root)){runs=stream.filter(FileStore::runFile).limit(MAX_RUNS+1).toList();}
-        if(runs.size()<MAX_RUNS && book.heads.size()<MAX_RUNS)return true;
-        if(runs.size()>MAX_RUNS)return false;
+        int free=MAX_RUNS-Math.max(runs.size(),book.heads.size());
+        if(free!=0)return Math.max(0,free);
         Map<Path,FileTime> written=new HashMap<>();
         for(var run:runs)written.put(run,Files.getLastModifiedTime(run,LinkOption.NOFOLLOW_LINKS));
         var oldest=new ArrayList<>(runs);
@@ -885,7 +885,7 @@ public final class FileStore implements AdmissionStore {
             if(expired.size()==EXPIRY)break;
             if(closed(run))expired.add(run);
         }
-        if(expired.isEmpty())return false;
+        if(expired.isEmpty())return 0;
         invalidate(channel);
         cursors.clear();
         Set<UUID> removed=new HashSet<>();
@@ -893,7 +893,7 @@ public final class FileStore implements AdmissionStore {
         // Record the complete opening state before retiring any legacy rows.
         if(Files.notExists(root.resolve("published")))compact(Set.of());
         compact(removed);
-        return true;
+        return removed.size();
     }
     private record Write(Scope scope,Snapshot row,long expected,AtomicBoolean withdrawal,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision){
         boolean withdrawn(){return withdrawal!=null && withdrawal.get();}
@@ -904,17 +904,27 @@ public final class FileStore implements AdmissionStore {
         return error instanceof FileSystemException io && path.toString().equals(io.getFile())
             && Files.isRegularFile(path,LinkOption.NOFOLLOW_LINKS) && !Files.isReadable(path);
     }
+    private enum Group { SINGLE, PREPARATION, DECISION, SETTLEMENT }
     private final class Batch {
+        final Group group;
         final List<Write> offers=new ArrayList<>();
         final List<Ack> replies=new ArrayList<>();
         final List<Change> changes=new ArrayList<>();
         boolean publishing;
         long prior;
+        int free;
+
+        Batch(Group group){this.group=group;}
 
         Ack process(int index){
             // Detach on the one file worker. Never hold the submission monitor during I/O.
-            if(index==0){
-                synchronized(FileStore.this){if(pending==this)pending=null;}
+            if(index==0)synchronized(FileStore.this){if(pending==this)pending=null;}
+            if(index==replies.size()){
+                // A preceding prefix may have filled the store. Start another
+                // publication only once those winners have their own durable head.
+                changes.clear();
+                publishing=false;
+                free=-1;
                 boolean verified=false;
                 try{
                     Files.createDirectories(root);
@@ -924,7 +934,10 @@ public final class FileStore implements AdmissionStore {
                         synchronizeView(channel,null);
                         verified=true;
                         collectOpeningState();
-                        for(var request:offers)replies.add(write(channel,request));
+                        for(int i=index;i<offers.size();i++){
+                            replies.add(write(channel,offers.get(i)));
+                            if(publishing && free==0)break;
+                        }
                         if(publishing){
                             commit(changes,prior);
                             book.streamVersion=streamVersion();
@@ -932,7 +945,7 @@ public final class FileStore implements AdmissionStore {
                         }
                     }
                 }catch(java.nio.channels.OverlappingFileLockException busy){
-                    fail(WriteState.CONFLICT);
+                    fail(index,WriteState.CONFLICT);
                 }catch(Exception error){
                     if(!publicationAccess())denied=true;
                     else if(!verified && (unreadable(error,root.resolve(".lock"))
@@ -942,14 +955,14 @@ public final class FileStore implements AdmissionStore {
                     // A failed check must not erase the last confirmed boundary.
                     if(verified)book=null;
                     cursors.clear();
-                    fail(publishing?WriteState.UNCERTAIN:WriteState.FAILED);
+                    fail(index,publishing?WriteState.UNCERTAIN:WriteState.FAILED);
                 }
             }
             return replies.get(index);
         }
-        void fail(WriteState state){
+        void fail(int first,WriteState state){
             // A publication fault affects tentative winners, not rejected offers.
-            for(int i=0;i<offers.size();i++){
+            for(int i=first;i<offers.size();i++){
                 var request=offers.get(i);
                 if(i<replies.size() && !replies.get(i).committed())continue;
                 var failed=ack(request.row(),request.expected(),state);
@@ -999,8 +1012,14 @@ public final class FileStore implements AdmissionStore {
             }
             // Only shared operations below this point can invalidate the batch.
             // Authority may have ended during the lock wait or the capacity check.
-            if(opening && (request.withdrawn() || !room(channel) || request.withdrawn()))
-                return ack(s,expected,WriteState.FAILED);
+            if(opening){
+                // Count both files and verified positions under this lock. Only
+                // the first opening can compact, before adding any tentative row.
+                if(request.withdrawn())return ack(s,expected,WriteState.FAILED);
+                if(free<0)free=room(channel);
+                if(free==0 || request.withdrawn())return ack(s,expected,WriteState.FAILED);
+                free--;
+            }
             // Claim only after the lock, validation and all local admission checks.
             // A timeout that takes this offer first prevents any later conversion.
             if(deciding && !request.decision().claim())return ack(s,expected,WriteState.FAILED);
@@ -1069,16 +1088,18 @@ public final class FileStore implements AdmissionStore {
     }
     private synchronized CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
             AtomicBoolean withdrawn,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision){
-        // A private preparation closes at 0 -> 1 and an older refusal at 2 -> 3.
-        // Neither needs a separate publication. Never group a new opening or an
-        // acceptance with these settlements, even when its expected revision is 0.
-        boolean grouped=expected==1 || decision==null && (expected==0 || expected==2)
-            && s.status().phase()==Phase.CLOSED;
-        var batch=grouped && pending!=null?pending:new Batch();
+        // Share barriers only within one phase already in the queue. A private
+        // close and an acceptance both use revision 0, but must never share a head.
+        Group group=Group.SINGLE;
+        if(decision!=null)group=Group.DECISION;
+        else if(expected==-1)group=Group.PREPARATION;
+        else if(expected==1 || (expected==0 || expected==2) && s.status().phase()==Phase.CLOSED)
+            group=Group.SETTLEMENT;
+        var batch=pending!=null && pending.group==group?pending:new Batch(group);
         int index=batch.offers.size();
         var result=submit(()->batch.process(index));
         if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn,readDenied,decision));
-        pending=grouped && batch.offers.size()<64?batch:null;
+        pending=group!=Group.SINGLE && batch.offers.size()<64?batch:null;
         return result;
     }
 
