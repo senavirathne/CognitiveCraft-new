@@ -20,6 +20,7 @@ import java.security.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import static java.nio.file.StandardOpenOption.*;
 
 public final class FileStore implements AdmissionStore {
@@ -283,7 +284,26 @@ public final class FileStore implements AdmissionStore {
     // tentative Book. Replace this view at verified reload and committed expiry.
     // Between replacements the same single writer updates only published rows.
     private volatile ConcurrentMap<UUID,Head> publishedHeads;
-    public boolean retainsClosure(Scope scope,Status status){
+    // A Driver may forward prepare and delay or lose its acknowledgement.
+    // Pair the binding with the actual writer before it can retire any rows.
+    // Only the writer can supply the view, and only once for this binding.
+    public static final class Lookup implements Lifecycle.Retention {
+        private final AtomicReference<FileStore> owner;
+        public Lookup(FileStore direct){owner=new AtomicReference<>(direct);}
+        public AtomicBoolean withdrawal(){
+            return owner.get()==null ? new Withdrawal(this) : new AtomicBoolean();
+        }
+        public boolean retained(Scope scope,Status status){
+            var files=owner.get();
+            return status.phase()!=Phase.CLOSED || files==null || files.retainsClosure(scope,status);
+        }
+    }
+    private static final class Withdrawal extends AtomicBoolean {
+        private static final long serialVersionUID=1L;
+        private final Lookup lookup;
+        Withdrawal(Lookup lookup){this.lookup=lookup;}
+    }
+    private boolean retainsClosure(Scope scope,Status status){
         var view=publishedHeads;
         if(view==null)return true; // No committed expiry in an unindexed world.
         var head=view.get(status.run());
@@ -1038,6 +1058,7 @@ public final class FileStore implements AdmissionStore {
         return offer(scope,s,expected,null,null,null);
     }
     public CompletionStage<Ack> prepare(Snapshot row,AtomicBoolean withdrawn){
+        if(withdrawn instanceof Withdrawal flag)flag.lookup.owner.compareAndSet(null,this);
         return offer(row.scope(),row,-1,withdrawn,null,null);
     }
     public CompletionStage<Ack> accept(Snapshot row,Lifecycle.AdmissionOffer decision){

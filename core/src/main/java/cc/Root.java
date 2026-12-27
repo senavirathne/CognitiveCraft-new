@@ -24,6 +24,7 @@ final class Root implements App {
     private final int delay;
     private final Player player;
     private final Storage store;
+    private final Retention retention;
     private final Composition.Graph graph;
     private final Clock clock;
     // Runs before each clock read: steps an in-process clock. A server steps its own.
@@ -82,6 +83,7 @@ final class Root implements App {
         this.hostTick=Objects.requireNonNull(hostTick);
         origin=clock.tick();
         startup=new RecoveryWindow(0);
+        retention=Composition.retention(store);
         readPage(0);
     }
     private void confined(){
@@ -99,7 +101,7 @@ final class Root implements App {
         trimHistory();
     }
     private boolean retained(Entry entry){
-        return Composition.retained(store,entry.scope(),entry.status());
+        return retention.retained(entry.scope(),entry.status());
     }
     private void trimHistory(){
         // File age and lookup order may differ. Spend expired positions before
@@ -542,7 +544,7 @@ final class Root implements App {
         final Recorder.Trace events=recorder==null?null:recorder.trace(id,trace);
         final List<Stage> stages=new ArrayList<>();
         final CompletableFuture<Submission> submission=new CompletableFuture<>();
-        final AtomicBoolean withdrawn=new AtomicBoolean();
+        final AtomicBoolean withdrawn=retention.withdrawal();
         Phase phase=Phase.PENDING;
         long generation=1,due,publication;
         boolean accepted,refusalPending;

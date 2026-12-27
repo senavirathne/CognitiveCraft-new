@@ -21,6 +21,11 @@ public final class Lifecycle {
         CompletionStage<Ack> prepare(Snapshot row,AtomicBoolean withdrawn);
         CompletionStage<Ack> accept(Snapshot row,AdmissionOffer decision);
     }
+    /** One view per binding. Each preparation gets its own withdrawal flag. */
+    public interface Retention {
+        AtomicBoolean withdrawal();
+        boolean retained(Scope scope,Status status);
+    }
     /** Only one of the owner and the writer can take the outstanding offer. */
     public static final class AdmissionOffer {
         private final AtomicBoolean available=new AtomicBoolean(true);
