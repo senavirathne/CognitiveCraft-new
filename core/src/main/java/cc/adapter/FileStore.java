@@ -1,7 +1,6 @@
 package cc.adapter;
 
 import cc.platform.Lifecycle.AdmissionStore;
-import cc.contract.Ports.Telemetry;
 import cc.platform.Recorder;
 import cc.contract.Types.*;
 import cc.contract.Outcomes.*;
@@ -777,12 +776,14 @@ public final class FileStore implements AdmissionStore {
             AtomicBoolean waitingForStream,Map<UUID,Snapshot> damaged){
         boolean recovery=waitingForStream!=null;
         pending=null;
+        var out=export;
+        long through=out==null?0:out.offered;
         return submit(()->{
             if(limit<1||limit>64||offset<0)return failed(ReadState.CONFLICT,Reason.REQUEST_INVALID);
             // The host records one page before requesting the next. Its end-of-tick
             // flush may still be behind this read. Drain on this same worker before
             // taking the storage lock, without consuming another queue position.
-            if(recovery && offset!=0 && export!=null)export.beforePage();
+            if(recovery && offset!=0 && out!=null)out.beforePage(through);
             try{
                 if(requiredHead==null)Files.createDirectories(root);
                 try(var owner=claimDirectory();
@@ -1115,7 +1116,8 @@ public final class FileStore implements AdmissionStore {
     public void flushTelemetry(){
         Export out=export;
         if(out!=null && !out.queue.isEmpty() && (flushing==null || flushing.isDone())){
-            flushing=submit(()->{out.flush();return null;});
+            long through=out.offered;
+            flushing=submit(()->{out.flush(through);return null;});
         }
     }
     // Count only accepted jobs. The worker must reacquire this monitor before
@@ -1165,7 +1167,7 @@ public final class FileStore implements AdmissionStore {
         catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
         catch(ExecutionException|TimeoutException failure){throw new IllegalStateException("telemetry shutdown failed");}
     }
-    private static final class Export implements Telemetry {
+    private final class Export implements Recorder.RecoverySink {
         private static final int CAPACITY=64;
         private final ArrayBlockingQueue<Event> queue=new ArrayBlockingQueue<>(CAPACITY);
         private final byte[] secret;
@@ -1202,8 +1204,50 @@ public final class FileStore implements AdmissionStore {
             return attrs;
         }
         public byte[] key(){return secret.clone();}
-        public boolean offer(Event event){return !failed && queue.offer(event);}
+        // The host numbers accepted ordinary events. A worker flush must not
+        // overtake an interruption by consuming a later ordinary event.
+        private long offered,written;
+        public boolean offer(Event event){
+            if(failed || !queue.offer(event))return false;
+            offered++;
+            return true;
+        }
         public void dropped(){drops++;}
+
+        private RecoveryJob tail;
+        public boolean interrupted(Recorder.Closure outcome){
+            synchronized(FileStore.this){
+                if(failed || closing)return false;
+                if(tail==null || tail.through!=offered || tail.rows.size()==CAPACITY/3){
+                    var job=new RecoveryJob(offered);
+                    if(submit(job).isCompletedExceptionally())return false;
+                    tail=job;
+                }
+                tail.rows.add(outcome);
+                return true;
+            }
+        }
+        // One bounded job produces up to 63 decisions directly on the file
+        // worker. Never hold the submission monitor while writing.
+        private final class RecoveryJob implements Callable<Void> {
+            final long through;
+            final List<Recorder.Closure> rows=new ArrayList<>(CAPACITY/3);
+            RecoveryJob(long through){this.through=through;}
+            public Void call()throws IOException{
+                synchronized(FileStore.this){if(tail==this)tail=null;}
+                if(failed)return null;
+                try{
+                    drainThrough(through);
+                    for(var outcome:rows){
+                        write(outcome.recovery());
+                        write(outcome.terminal());
+                        write(outcome.finish());
+                    }
+                    writer.flush();
+                }catch(IOException|RuntimeException failure){failed=true;throw failure;}
+                return null;
+            }
+        }
 
         private static String row(Event event){
             return switch(event){
@@ -1214,20 +1258,25 @@ public final class FileStore implements AdmissionStore {
                     d.point(),String.join(",",d.options()),d.selection(),d.reason(),""+d.ruleVersion(),""+d.simulated());
             };
         }
-        private void flush()throws IOException{
-            try{
-                for(int i=0;i<CAPACITY;i++){
-                    var event=queue.poll();
-                    if(event==null)break;
-                    writer.write(row(event));
-                    writer.write('\n');
-                }
-                writer.flush();
-            }catch(IOException e){failed=true;throw e;}
+        private void write(Event event)throws IOException{
+            writer.write(row(event));
+            writer.write('\n');
         }
-        private void beforePage(){
-            if(failed || queue.isEmpty())return;
-            try{flush();}
+        private void drainThrough(long through)throws IOException{
+            while(written<through){
+                write(queue.remove());
+                written++;
+            }
+        }
+        private void flush(long through)throws IOException{
+            try{
+                drainThrough(through);
+                writer.flush();
+            }catch(IOException|RuntimeException e){failed=true;throw e;}
+        }
+        private void beforePage(long through){
+            if(failed || written>=through)return;
+            try{flush(through);}
             catch(IOException|RuntimeException unavailable){
                 // Keep export failure visible at shutdown, independent of recovery.
                 failed=true;
@@ -1236,7 +1285,7 @@ public final class FileStore implements AdmissionStore {
         private void finish()throws IOException{
             try(writer){
                 if(failed)throw new IOException();
-                flush();
+                flush(offered);
                 writer.write("drops\t"+drops+"\n");
             }finally{Arrays.fill(secret,(byte)0);}
         }

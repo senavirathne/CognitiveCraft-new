@@ -52,18 +52,49 @@ public final class Recorder {
     private void emit(Event event){
         try{if(sink.offer(event))return;}
         catch(RuntimeException unavailable){}
+        lost();
+    }
+    private void lost(){
         drops++;
         try{sink.dropped();}catch(RuntimeException unavailable){}
     }
     public Trace trace(UUID run,UUID trace){
         return new Trace(opaque(run),opaque(trace));
     }
+    // The server can generate the three decisions on its existing writer.
+    // Only the host observes the acknowledgement and computes opaque IDs.
+    public interface RecoverySink extends Telemetry {
+        boolean interrupted(Closure outcome);
+    }
+    public record Closure(String run,String trace,boolean simulated,Shell shell,Reason reason){
+        public Decision recovery(){
+            return new Decision(1,run,trace,"Lifecycle","recover",List.of("restore","interrupt"),
+                "interrupt",shell.name(),1,simulated);
+        }
+        public Decision terminal(){
+            return new Decision(1,run,trace,"Lifecycle","terminal",TERMINALS,shell.name(),reason.name(),1,simulated);
+        }
+        public Decision finish(){
+            return new Decision(1,run,trace,"CognitiveCraft","finish",List.of("closed","fenced"),"closed",shell.name(),1,simulated);
+        }
+    }
     public void recovered(Status status,boolean interrupted){
         var events=trace(status.run(),status.trace());
         var end=status.terminal().orElseThrow();
-        events.decision("Lifecycle","recover",List.of("restore","interrupt"),
-            interrupted?"interrupt":"restore",end.shell().name());
-        if(interrupted)events.terminal(end);
+        if(!interrupted){
+            events.decision("Lifecycle","recover",List.of("restore","interrupt"),"restore",end.shell().name());
+            return;
+        }
+        var outcome=events.outcome(end);
+        if(sink instanceof RecoverySink worker){
+            try{if(worker.interrupted(outcome))return;}
+            catch(RuntimeException unavailable){}
+            for(int i=0;i<3;i++)lost();
+            return;
+        }
+        emit(outcome.recovery());
+        emit(outcome.terminal());
+        emit(outcome.finish());
     }
 
     public final class Trace {
@@ -86,9 +117,13 @@ public final class Recorder {
         public void cancelled(Reason reason){
             decision("Lifecycle","cancel",List.of("cancel","keep"),"cancel",reason.name());
         }
+        private Closure outcome(Terminal end){
+            return new Closure(run,trace,simulated,end.shell(),end.reason());
+        }
         public void terminal(Terminal end){
-            decision("Lifecycle","terminal",TERMINALS,end.shell().name(),end.reason().name());
-            decision("CognitiveCraft","finish",List.of("closed","fenced"),"closed",end.shell().name());
+            var closed=outcome(end);
+            emit(closed.terminal());
+            emit(closed.finish());
         }
         public void fenced(Lifecycle.Fence cause){
             decision("CognitiveCraft","finish",List.of("closed","fenced"),"fenced",cause.name());
