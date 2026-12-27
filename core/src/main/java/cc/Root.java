@@ -57,6 +57,13 @@ final class Root implements App {
     private long retryAt,pageBy;
     private final RecoveryWindow startup;
     private int scanned,privateFences;
+    // Each startup scan owns a distinct collection. The worker fills it before
+    // the last page completes. Only the host uses it after startup.
+    private SequencedMap<UUID,Snapshot> damaged=new LinkedHashMap<>();
+    private final Map<UUID,RecoveryWindow> repairs=new HashMap<>();
+    private CompletableFuture<ReadResult> rechecking;
+    private final Map<UUID,Snapshot> checking=new LinkedHashMap<>();
+    private long checkAt;
     // tick counts the bound clock from its reading at bind.
     private long tick,recoveryRevision=-1;
     private static final long RECOVERY_LIMIT=400,READ_RETRY=20;
@@ -137,13 +144,14 @@ final class Root implements App {
         // also the last. Optional read-ahead never changes application state off-thread.
         prefetched=null;
         try{
-            pages=Composition.recoveryPage(store,cursor,HOT_LIMIT,waiting).toCompletableFuture();
+            var scan=damaged;
+            pages=Composition.recoveryPage(store,cursor,HOT_LIMIT,waiting,scan).toCompletableFuture();
             // A continuation cursor here means the worker verified the missing
             // prefix and returned its first page. Only the reads can run ahead.
             boolean readAhead=tick<startup.until || checkingStream && cursor!=0 && !startup.writing;
             if(readAhead && recorder==null && Composition.supportsReadAhead(store))prefetched=pages.thenCompose(first->{
                 if(!readable(first)||first.cursor()<0)return CompletableFuture.completedFuture(null);
-                return Composition.recoveryPage(store,first.cursor(),HOT_LIMIT,waiting);
+                return Composition.recoveryPage(store,first.cursor(),HOT_LIMIT,waiting,scan);
             });
         }catch(RuntimeException ex){pages=CompletableFuture.failedFuture(ex);}
     }
@@ -155,6 +163,7 @@ final class Root implements App {
         receipts.clear();
         closing.clear();
         history.clear();
+        damaged=new LinkedHashMap<>();
         scanned=privateFences=verifiedClosures=0;
         recoveryRevision=-1;
         retryAt=tick+READ_RETRY;
@@ -261,12 +270,69 @@ final class Root implements App {
             if(recovery.isEmpty() && closing.isEmpty()){
                 proposed.clear();
                 reported=null;
+                damaged.values().removeIf(row->!world.equals(row.scope().world()) || mode!=row.scope().mode());
+                checkAt=tick+READ_RETRY;
                 available=true;
             }
         }catch(RuntimeException ex){
             if(pages!=null)startup.unreadable=true;
             rescan();
         }
+    }
+    /** Observe only positions that failed the startup inventory. A successful
+     * read can authorize settlement, never execution or another start. */
+    private void checkRepairs(){
+        if(rechecking!=null){
+            if(!rechecking.isDone())return;
+            var observation=rechecking;
+            rechecking=null;
+            if(!observation.isCompletedExceptionally()){
+                var page=observation.join();
+                if(readable(page) && page.revision()>=recoveryRevision){
+                    for(var row:page.rows())if(checking.remove(row.status().run())!=null)repair(row);
+                    // Only these positions were observed and were no longer
+                    // verifiable. A later exact return starts a new settlement
+                    // window. An unchanged failed save never gets one.
+                    for(var id:checking.keySet())repairs.remove(id);
+                }
+            }
+            checking.clear();
+        }
+        if(damaged.isEmpty() || tick<checkAt)return;
+        checkAt=tick+READ_RETRY;
+        int count=Math.min(HOT_LIMIT,damaged.size());
+        for(int i=0;i<count;i++){
+            var next=damaged.pollFirstEntry();
+            checking.put(next.getKey(),next.getValue());
+            damaged.putLast(next.getKey(),next.getValue());
+        }
+        rechecking=Composition.recheck(store,checking).toCompletableFuture();
+    }
+    private void repair(Snapshot row){
+        var s=row.status();
+        var before=damaged.get(s.run());
+        if(before==null || !before.scope().equals(row.scope()))return;
+        if(s.terminal().isPresent()){
+            // Only a verified readback releases the reservation. An uncertain
+            // terminal remains a fence and its receipts remain in use.
+            var terminal=s.terminal().orElseThrow();
+            if(terminal.owner().orElse(null)==Execution)receipts.addAll(terminal.effects().receipts());
+            if(before.status().run()==null)privateFences--;
+            else if(Lifecycle.refused(s))history.remove(s.run());
+            else restore(row,false);
+            damaged.remove(s.run());
+            repairs.remove(s.run());
+            return;
+        }
+        var window=repairs.computeIfAbsent(s.run(),ignored->new RecoveryWindow(tick));
+        window.verified();
+        if(tick>=window.until)return;
+        window.writing=true;
+        var closed=Lifecycle.refused(s)?Lifecycle.refuse(row,true):
+            new Snapshot(row.scope(),row.epoch()+1,row.generation()+1,row.revision()+1,Lifecycle.interrupt(s,false));
+        // The next observation queues behind the save on the same worker.
+        // Neither a lost reply nor an unchanged read can complete the repair.
+        window.save(closed,row.revision());
     }
     private static boolean readable(ReadResult page){
         return page.failure().isEmpty() && page.rows().size()<=64 &&
@@ -291,6 +357,7 @@ final class Root implements App {
         if(!available){recover();return;}
         unresolved.removeIf(Run::settle);
         scheduler.slice(Run::advance);
+        if(!damaged.isEmpty())checkRepairs();
     }
     public void close(){confined();stopped=true;sessions.clear();store.close();}
     private boolean localSession(PrincipalSource who){

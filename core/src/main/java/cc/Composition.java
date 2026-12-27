@@ -40,9 +40,12 @@ public final class Composition {
     }
     static boolean supportsReadAhead(Storage storage){return storage instanceof FileStore;}
     static java.util.concurrent.CompletionStage<ReadResult> recoveryPage(Storage store,long cursor,int limit,
-            java.util.concurrent.atomic.AtomicBoolean waitingForStream){
-        return store instanceof FileStore files ? files.recoveryPage(cursor,limit,waitingForStream)
+            java.util.concurrent.atomic.AtomicBoolean waitingForStream,Map<UUID,Snapshot> damaged){
+        return store instanceof FileStore files ? files.recoveryPage(cursor,limit,waitingForStream,damaged)
             : store.read(Optional.empty(),cursor,limit);
+    }
+    static java.util.concurrent.CompletionStage<ReadResult> recheck(Storage storage,Map<UUID,Snapshot> positions){
+        return ((FileStore)storage).recheck(positions);
     }
     static java.util.concurrent.CompletionStage<Ack> settlement(Storage storage,Snapshot row,long prior,
             java.util.concurrent.atomic.AtomicBoolean readDenied){

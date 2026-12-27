@@ -615,7 +615,8 @@ public final class FileStore implements AdmissionStore {
         if(!recovery || !book.published)ordered.addAll(0,files);
         return ordered;
     }
-    private ReadResult page(Optional<Scope> scope,long offset,int limit,boolean recovery)throws IOException{
+    private ReadResult page(Optional<Scope> scope,long offset,int limit,boolean recovery,
+            Map<UUID,Snapshot> damaged)throws IOException{
         Cursor cursor=offset==0?null:cursors.remove(offset);
         if(offset!=0 && (cursor==null || !cursor.scope().equals(scope)))
             return failed(ReadState.CONFLICT,Reason.STALE_OBSERVATION);
@@ -645,7 +646,11 @@ public final class FileStore implements AdmissionStore {
                         var fence=head.refused()
                             ?new Status(null,null,Phase.FENCED,List.of(),0,Optional.empty(),"run unavailable")
                             :Lifecycle.fenced(id,head.trace(),List.of(),0,Lifecycle.Fence.STORAGE);
-                        rows.add(new Snapshot(head.scope(),head.epoch(),head.generation(),head.revision(),fence));
+                        var position=new Snapshot(head.scope(),head.epoch(),head.generation(),head.revision(),fence);
+                        rows.add(position);
+                        // Keep the lookup key inside this inventory. A private fence
+                        // still has no run or trace on any status surface.
+                        if(damaged!=null)damaged.put(id,position);
                         continue;
                     }
                 }
@@ -663,21 +668,45 @@ public final class FileStore implements AdmissionStore {
         ReadState result=rows.isEmpty() && next<0 && offset==0?ReadState.MISSING:ReadState.FOUND;
         return new ReadResult(rows,next,Optional.empty(),view,result);
     }
+    /** One bounded read under the same lock and verified publication as readRun.
+     * A failed position remains reserved and does not hide a healthy neighbour. */
+    private ReadResult restored(Map<UUID,Snapshot> positions){
+        var rows=new ArrayList<Snapshot>();
+        for(var item:positions.entrySet()){
+            var id=item.getKey();
+            var before=item.getValue();
+            var head=book.heads.get(id);
+            if(head==null || !before.scope().equals(head.scope()) || head.revision()<before.revision()
+                    || head.epoch()<before.epoch() || head.generation()<before.generation())continue;
+            if(before.status().run()==null ? !head.refused() : !head.trace().equals(before.status().trace()))continue;
+            try{rows.add(checked(run(id)));}
+            catch(Exception invalid){ /* Still absent, unreadable or different from committed history. */ }
+        }
+        return new ReadResult(rows,-1,Optional.empty(),generation,ReadState.FOUND);
+    }
     public synchronized CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit){
-        return read(scope,offset,limit,null,null);
+        return read(scope,offset,limit,null,null,null);
     }
     /** Private recovery view. Never return a damaged row as a completed result. */
     public synchronized CompletionStage<ReadResult> recoveryPage(long offset,int limit){
         return recoveryPage(offset,limit,new AtomicBoolean());
     }
     public synchronized CompletionStage<ReadResult> recoveryPage(long offset,int limit,AtomicBoolean waitingForStream){
-        return read(Optional.empty(),offset,limit,null,Objects.requireNonNull(waitingForStream));
+        return recoveryPage(offset,limit,waitingForStream,null);
+    }
+    public synchronized CompletionStage<ReadResult> recoveryPage(long offset,int limit,AtomicBoolean waitingForStream,
+            Map<UUID,Snapshot> damaged){
+        return read(Optional.empty(),offset,limit,null,Objects.requireNonNull(waitingForStream),damaged);
+    }
+    public synchronized CompletionStage<ReadResult> recheck(Map<UUID,Snapshot> positions){
+        return read(Optional.empty(),0,positions.size(),null,null,new LinkedHashMap<>(positions));
     }
     /** Read only this run when settling a lost acknowledgement. */
     public synchronized CompletionStage<ReadResult> readRun(Scope scope,UUID run){
-        return read(Optional.of(scope),0,1,run,null);
+        return read(Optional.of(scope),0,1,run,null,null);
     }
-    private CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit,UUID key,AtomicBoolean waitingForStream){
+    private CompletionStage<ReadResult> read(Optional<Scope> scope,long offset,int limit,UUID key,
+            AtomicBoolean waitingForStream,Map<UUID,Snapshot> damaged){
         boolean recovery=waitingForStream!=null;
         pending=null;
         return worker.enqueue(()->{
@@ -693,11 +722,12 @@ public final class FileStore implements AdmissionStore {
                         synchronizeView(channel,waitingForStream);
                         // Only a failed writer can arm this observation. Check the
                         // current append target after validating the published view.
-                        if(denied && (recovery || key!=null) && publicationAccess()){
+                        if(denied && (recovery || key!=null || damaged!=null) && publicationAccess()){
                             denied=false;
                             accessRestorations++;
                         }
-                        if(key==null)return page(scope,offset,limit,recovery);
+                        if(!recovery && damaged!=null)return restored(damaged);
+                        if(key==null)return page(scope,offset,limit,recovery,damaged);
                         var path=run(key);
                         if(Files.notExists(path,LinkOption.NOFOLLOW_LINKS)){
                             if(book.heads.containsKey(key))throw new IOException("missing retained run");
