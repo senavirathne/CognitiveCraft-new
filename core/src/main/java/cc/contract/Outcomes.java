@@ -4,7 +4,7 @@ import cc.contract.Types.*;
 
 public final class Outcomes {
     private Outcomes() {}
-    public enum Shell { REAL_COMPLETE, PREVIEW_COMPLETE, UNAVAILABLE, REFUSED, CANCELLED, INTERRUPTED, FAILED }
+    public enum Shell { REAL_COMPLETE, PREVIEW_COMPLETE, UNAVAILABLE, REFUSED, CANCELLED, INTERRUPTED, FAILED, ANSWERED }
     public sealed interface Outcome permits Route, End, ResearchEnd {}
     public enum Route implements Outcome { RESOLVED, BLOCKED, UNSUPPORTED_RUNTIME, MISSING_IMPLEMENTATION,
                                             INCOMPATIBLE, UNAUTHORIZED, NEEDS_PLANNING }

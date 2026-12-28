@@ -10,6 +10,14 @@ public final class Ports {
         List<UUID> suggest(PrincipalSource source, boolean cancellable);
         void reply(PrincipalSource recipient,String message);
     }
+    /** Only a registered server adapter can observe native interaction rights. */
+    public interface EntityAccess {
+        boolean canEnroll(PrincipalSource player, UUID villager);
+    }
+    public interface Membership {
+        CommandReply citizens(Scope scope);
+        boolean eligible(Scope scope, UUID villager);
+    }
     public interface Storage extends AutoCloseable {
         CompletionStage<ReadResult> read(Optional<Scope> scope,long cursor,int limit);
         CompletionStage<Ack> compareAndSet(Scope scope,Snapshot snapshot,long expected);

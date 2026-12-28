@@ -42,15 +42,57 @@ public final class Types {
     public record Halt<T>(Failure failure, Stage stage) implements Step<T> {}
     public sealed interface Value permits Intent, Scoped, Inventory, Resolution, Assessment, Publication,
                                           Assignment, Progress { boolean simulated(); }
+    // Routing selects the consumer. A purpose selects what that consumer may inspect.
+    public sealed interface Purpose permits Action, Enrollment, Naming {}
+    public enum Action implements Purpose { REQUEST, CITIZENS, CATALOG, INFERENCE }
+    public record Enrollment(UUID villager) implements Purpose {
+        public Enrollment { Objects.requireNonNull(villager); }
+    }
+    public record Naming(UUID villager,String label) implements Purpose {
+        public Naming { Objects.requireNonNull(villager); Objects.requireNonNull(label); }
+    }
     public record Intent(Form form,String operation,String key,Map<String,String> arguments,
-                         boolean simulated) implements Value {
-        public Intent { arguments=Map.copyOf(arguments); }
+                         boolean simulated,Purpose purpose) implements Value {
+        public Intent {
+            arguments=Map.copyOf(arguments);
+            Objects.requireNonNull(purpose);
+            if(purpose!=Action.REQUEST){
+                boolean view=purpose==Action.CATALOG || purpose==Action.INFERENCE;
+                if(form!=Form.COMMAND || !(view?"catalog":"identity").equals(operation)
+                        || !"generic".equals(key) || !arguments.isEmpty())
+                    throw new IllegalArgumentException("inconsistent command purpose");
+            }
+        }
+        public Intent(Form form,String operation,String key,Map<String,String> arguments,boolean simulated){
+            this(form,operation,key,arguments,simulated,Action.REQUEST);
+        }
+    }
+    public enum Answer { ENROLLED, ENROLLMENT_UNAVAILABLE, CITIZENS, CATALOG, INFERENCE_UNAVAILABLE }
+    public record CommandReply(Answer answer,List<UUID> villagers,int total) {
+        public CommandReply {
+            Objects.requireNonNull(answer);
+            villagers=List.copyOf(villagers);
+            if(total<0 || villagers.size()!=Math.min(16,total) ||
+                    new HashSet<>(villagers).size()!=villagers.size() ||
+                    (answer==Answer.ENROLLED ? total!=1 : answer!=Answer.CITIZENS && total!=0))
+                throw new IllegalArgumentException("invalid reply");
+        }
+        public CommandReply(Answer answer){this(answer,List.of(),0);}
     }
     public record Scoped(Intent intent,UUID domain,UUID actor,boolean permitted,long revision,
-                         boolean simulated) implements Value {}
+                         boolean simulated,Optional<CommandReply> reply) implements Value {
+        public Scoped(Intent intent,UUID domain,UUID actor,boolean permitted,long revision,boolean simulated){
+            this(intent,domain,actor,permitted,revision,simulated,Optional.empty());
+        }
+    }
     public record Inventory(Scoped scope,boolean complete,String support,List<UUID> pins,
-                            boolean compatible,boolean prerequisites,boolean simulated) implements Value {
+                            boolean compatible,boolean prerequisites,boolean simulated,
+                            Optional<CommandReply> reply) implements Value {
         public Inventory { pins=List.copyOf(pins); }
+        public Inventory(Scoped scope,boolean complete,String support,List<UUID> pins,
+                         boolean compatible,boolean prerequisites,boolean simulated){
+            this(scope,complete,support,pins,compatible,prerequisites,simulated,Optional.empty());
+        }
     }
     public record Resolution(Inventory inventory,Route route,List<Reason> reasons,Optional<UUID> pin,
                              long revision,boolean simulated) implements Value {
@@ -66,8 +108,12 @@ public final class Types {
     public record Progress(int requested,int confirmed,Phase phase,Effects effects,int remaining,
                            Reason reason,boolean simulated) implements Value {}
     public record Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
-                         Optional<Terminal> terminal,String message) {
-        public Status { stages=List.copyOf(stages); }
+                         Optional<Terminal> terminal,String message,Optional<CommandReply> reply) {
+        public Status { stages=List.copyOf(stages); Objects.requireNonNull(reply); }
+        public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
+                      Optional<Terminal> terminal,String message){
+            this(run,trace,phase,stages,remaining,terminal,message,Optional.empty());
+        }
     }
     public sealed interface Submission permits Accepted,Rejected {}
     public record Accepted(UUID run) implements Submission {}
