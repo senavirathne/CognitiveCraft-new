@@ -34,6 +34,8 @@ final class Root implements App {
     // One high-water mark per authenticated player for this binding. A delayed
     // join must not revive a departed connection or its pending submission.
     private record Session(long epoch,boolean connected){}
+    // Serialize competing offers until the existing writer has settled the first.
+    private final Map<UUID,UUID> enrolling=new HashMap<>();
     private final Map<UUID,Session> sessions=new HashMap<>();
     private static final int HOT_LIMIT=64;
     // Closed and fenced runs, oldest first.
@@ -456,6 +458,7 @@ final class Root implements App {
         }
         String[] parts=raw.split(" ",-1);
         String operation,key="generic";
+        Purpose purpose=Action.REQUEST;
         Map<String,String> args=new HashMap<>();
         switch(parts[0]){
             case "request" -> {
@@ -473,13 +476,18 @@ final class Root implements App {
                 }
             }
             case "name" -> {
-                require(parts.length>=3);id(parts[1]);
+                require(parts.length>=3);var target=id(parts[1]);
                 String label=raw.substring(42);
                 require(label.matches("\"[^\"]{1,48}\""));operation="identity";
+                purpose=new Naming(target,label.substring(1,label.length()-1));
             }
-            case "enroll" -> {require(parts.length==2);id(parts[1]);operation="identity";}
-            case "citizens" -> {require(parts.length==1);operation="identity";}
-            case "catalog","inference" -> {require(parts.length==1);operation="catalog";}
+            case "enroll" -> {require(parts.length==2);purpose=new Enrollment(id(parts[1]));operation="identity";}
+            case "citizens" -> {require(parts.length==1);purpose=Action.CITIZENS;operation="identity";}
+            case "catalog","inference" -> {
+                require(parts.length==1);
+                purpose=parts[0].equals("catalog")?Action.CATALOG:Action.INFERENCE;
+                operation="catalog";
+            }
             default -> throw new IllegalArgumentException();
         }
         var route=switch(operation){
@@ -493,7 +501,7 @@ final class Root implements App {
             case "strategy" -> List.of(Understanding,Domain,Knowledge,Resolver,Research,Coordination,Execution);
             default -> throw new IllegalArgumentException();
         };
-        return new Request(route,route.getFirst()==Understanding?envelope:new Intent(Form.COMMAND,operation,key,args,false),operation);
+        return new Request(route,route.getFirst()==Understanding?envelope:new Intent(Form.COMMAND,operation,key,args,false,purpose),operation);
     }
     private CompletionStage<Submission> reject(PrincipalSource source,Reason why){
         if(recorder!=null)recorder.trace(UUID.randomUUID(),UUID.randomUUID()).rejected(why);
@@ -573,6 +581,7 @@ final class Root implements App {
         final long start=tick,deadline=tick+400;
         final List<Component> route;
         final String operation;
+        final Intent command;
         final Recorder.Trace events=recorder==null?null:recorder.trace(id,trace);
         final List<Stage> stages=new ArrayList<>();
         final CompletableFuture<Submission> submission=new CompletableFuture<>();
@@ -597,6 +606,7 @@ final class Root implements App {
         Run(PrincipalSource source,Request request){
             this.source=source;scope=scope(source,mode);
             route=request.route();value=request.input();operation=request.operation();
+            command=graph.handles(value,store)?(Intent)value:null;
         }
         Status current(){
             return phase==Phase.FENCED?fenced(id,trace,stages,deadline-tick,fence):transition(id,trace,phase,stages,deadline-tick,null);
@@ -616,7 +626,8 @@ final class Root implements App {
         void write(Status status,long revision){
             expected=new Snapshot(scope,source.epoch(),generation,revision+1,status);
             publication=Math.min(tick+100,deadline);
-            ack=store.compareAndSet(scope,expected,revision).toCompletableFuture();
+            ack=(status.reply().isPresent()?Composition.settlement(store,expected,revision,null)
+                :store.compareAndSet(scope,expected,revision)).toCompletableFuture();
         }
         /** A preparation is never a grant. The second publication shares its deadline. */
         void advanceDecision(){
@@ -742,6 +753,8 @@ final class Root implements App {
             seal(new Terminal(shell,Optional.empty(),stopReason,Optional.of(waiting.owner()),Binding.SIMULATED,effects));
         }
         void publish(Status status){
+            if(command!=null && command.purpose() instanceof Enrollment target)
+                enrolling.remove(target.villager(),id);
             var result=visible(status);
             boolean notified=phase==Phase.FENCED;
             phase=result.phase();
@@ -972,6 +985,41 @@ final class Root implements App {
             due=tick+READ_RETRY;
             return false;
         }
+        void receiveCommand(Object output){
+            if(!valid(source)){cancel(Reason.AUTHORITY_DENIED);return;}
+            var purpose=command.purpose();
+            CommandReply reply;
+            if(stages.size()==1 && output instanceof Scoped subject){
+                if(subject.simulated() || subject.permitted() || !command.equals(subject.intent())
+                        || !scope.domain().equals(subject.domain()))throw new IllegalStateException("subject");
+                if(route.size()==2){
+                    if(subject.actor()!=null || subject.reply().isPresent())throw new IllegalStateException("disclosure");
+                    value=subject;
+                    due=tick+delay;
+                    return;
+                }
+                reply=subject.reply().orElseThrow();
+                if(purpose instanceof Enrollment target){
+                    if(reply.answer()==Answer.ENROLLED){
+                        if(!target.villager().equals(subject.actor()) || !reply.villagers().equals(List.of(subject.actor())))
+                            throw new IllegalStateException("enrollment target");
+                        if(enrolling.putIfAbsent(subject.actor(),id)!=null)
+                            reply=new CommandReply(Answer.ENROLLMENT_UNAVAILABLE);
+                    }else if(subject.actor()!=null || reply.answer()!=Answer.ENROLLMENT_UNAVAILABLE)
+                        throw new IllegalStateException("enrollment");
+                }else if(purpose!=Action.CITIZENS || subject.actor()!=null || reply.answer()!=Answer.CITIZENS)
+                    throw new IllegalStateException("listing");
+            }else if(stages.size()==2 && output instanceof Inventory result
+                    && !result.simulated() && value.equals(result.scope())){
+                reply=result.reply().orElseThrow();
+                if(purpose==Action.CATALOG ? reply.answer()!=Answer.CATALOG :
+                        purpose!=Action.INFERENCE || reply.answer()!=Answer.INFERENCE_UNAVAILABLE)
+                    throw new IllegalStateException("metadata");
+            }else throw new IllegalStateException("command result");
+            phase=Phase.CLOSING;
+            value=null;
+            write(Lifecycle.command(id,trace,stages,deadline-tick,reply),1);
+        }
         void advance(){
             boolean executionAttempted=false;
             try{
@@ -1026,13 +1074,15 @@ final class Root implements App {
                     new Budget(start,deadline,120),i+1,link,tick,preview);
                 long started=events==null?0:System.nanoTime();
                 executionAttempted=owner==Execution && graph.needsIntent();
-                Step<?> step=waiting==null ? graph.invoke(owner,context,value)
+                if(command!=null && !valid(source)){cancel(Reason.AUTHORITY_DENIED);return;}
+                Step<?> step=command!=null ? graph.command(owner,context,value,source,player,store,host)
+                    : waiting==null ? graph.invoke(owner,context,value)
                     : graph.continuation(waiting).pollWork(context,waiting);
                 long elapsed=events==null?0:System.nanoTime()-started;
                 Stage s=step.stage();
-                Binding binding=mode==Mode.SIMULATION?Binding.SIMULATED:Binding.UNAVAILABLE;
+                Binding binding=command!=null?Binding.REAL:mode==Mode.SIMULATION?Binding.SIMULATED:Binding.UNAVAILABLE;
                 if(!link.equals(s.predecessor()) || s.sequence()!=i+1 || s.owner()!=owner || s.previewOnly()!=preview ||
-                    s.binding()!=binding || s.output()==null || s.version()!=1 || s.output().equals(trace) ||
+                    s.binding()!=binding || s.output()==null || s.version()!=(command==null?1:2) || s.output().equals(trace) ||
                     stages.stream().anyMatch(old->old.output().equals(s.output())))
                     throw new IllegalStateException("invalid stage");
                 if(events!=null)events.invoked(step,clock.tick()-origin-tick,elapsed);
@@ -1068,6 +1118,8 @@ final class Root implements App {
                         seal(new Terminal(Shell.FAILED,Optional.of(failure.outcome()),failure.reason(),
                             Optional.of(owner),binding,effects));
                     }
+                }else if(command!=null && step instanceof Ready<?> ready){
+                    receiveCommand(ready.value());
                 }else if(step instanceof Ready<?> ready&&mode==Mode.SIMULATION&&ready.value() instanceof Value sample&&sample.simulated()){
                     value=sample;due=tick+delay;
                     if(stages.size()==route.size())finish(Shell.PREVIEW_COMPLETE,Reason.NONE);

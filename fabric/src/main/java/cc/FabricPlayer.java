@@ -7,7 +7,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
-public final class FabricPlayer implements Player {
+public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess {
     private final UUID world;
     // Keyed by connection, because respawn replaces the ServerPlayer and hands it the same connection.
     private final Map<ServerGamePacketListenerImpl,PrincipalSource> players=new IdentityHashMap<>();
@@ -24,6 +24,16 @@ public final class FabricPlayer implements Player {
         if(source!=null)app.disconnect(source);
     }
     PrincipalSource who(ServerPlayer player){return player==null?null:players.get(player.connection);}
+    public boolean canEnroll(PrincipalSource player,UUID villager){
+        for(var entry:players.entrySet()){
+            if(!entry.getValue().equals(player))continue;
+            var connection=entry.getKey();
+            var current=connection.getPlayer();
+            return connection.isAcceptingMessages() && current.connection==connection
+                && current.getUUID().equals(player.principal()) && FabricWorld.reachable(current,villager);
+        }
+        return false;
+    }
     public boolean receive(PrincipalSource source,Envelope input){
         return source!=null&&app.receive(source,input);
     }

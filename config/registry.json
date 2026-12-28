@@ -471,5 +471,49 @@
       "Execution"
     ]
   },
-  "version": 1
+  "version": 1,
+  "command_bindings": [
+    {
+      "id": "1.1",
+      "name": "Domain",
+      "path": "core/src/main/java/cc/domain/Real.java",
+      "operation": "scope",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.1.1",
+      "name": "SessionScope",
+      "path": "core/src/main/java/cc/domain/sessionscope/Real.java",
+      "operation": "current",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.1.2",
+      "name": "Disclosure",
+      "path": "core/src/main/java/cc/domain/disclosure/Real.java",
+      "operation": "metadata",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.1.4",
+      "name": "ActorEnrollment",
+      "path": "core/src/main/java/cc/domain/actorenrollment/Real.java",
+      "operation": "select",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.3",
+      "name": "Knowledge",
+      "path": "core/src/main/java/cc/knowledge/Real.java",
+      "operation": "lookup",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.3.1",
+      "name": "PublicSurface",
+      "path": "core/src/main/java/cc/knowledge/publicsurface/Real.java",
+      "operation": "read",
+      "binding": "REAL"
+    }
+  ]
 }

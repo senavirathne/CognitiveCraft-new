@@ -24,7 +24,11 @@
     "core/src/test/java/cc/fixtures/ControlledHost.java",
     "core/src/test/java/cc/fixtures/FullFakes.java",
     "core/src/test/java/cc/fixtures/FactoryLoader.java",
-    "fabric/src/test/java/cc/ChannelTest.java"
+    "fabric/src/test/java/cc/ChannelTest.java",
+    "core/src/main/java/cc/domain/actorenrollment/Contract.java",
+    "core/src/main/java/cc/domain/disclosure/Contract.java",
+    "core/src/main/java/cc/domain/sessionscope/Contract.java",
+    "core/src/main/java/cc/knowledge/publicsurface/Contract.java"
   ],
   "implementation": [
     "core/src/main/java/cc/Root.java",
@@ -55,7 +59,14 @@
     "fabric/src/main/java/cc/Initializer.java",
     "fabric/src/main/java/cc/FabricPlayer.java",
     "fabric/src/main/java/cc/ServerClock.java",
-    "fabric/src/main/resources/fabric.mod.json"
+    "fabric/src/main/resources/fabric.mod.json",
+    "core/src/main/java/cc/domain/Real.java",
+    "core/src/main/java/cc/domain/actorenrollment/Real.java",
+    "core/src/main/java/cc/domain/disclosure/Real.java",
+    "core/src/main/java/cc/domain/sessionscope/Real.java",
+    "core/src/main/java/cc/knowledge/Real.java",
+    "core/src/main/java/cc/knowledge/publicsurface/Real.java",
+    "fabric/src/main/java/cc/FabricWorld.java"
   ],
   "setup": [
     "AGENTS.md",

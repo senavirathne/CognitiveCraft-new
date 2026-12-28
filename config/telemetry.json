@@ -5,6 +5,11 @@
   "identifier": "HMAC-SHA256",
   "span": ["version", "run", "trace", "span", "parent", "component", "depth", "binding", "choice", "ticks", "millis", "outcome", "simulated", "previewOnly"],
   "decision": ["version", "run", "trace", "component", "point", "options", "selection", "reason", "ruleVersion", "simulated"],
+  "commands": {
+    "version": 2,
+    "Composition.binding": ["REAL"],
+    "Lifecycle.terminal": ["ANSWERED", "REFUSED"]
+  },
   "choices": {
     "CognitiveCraft.operation": ["work", "organize", "teach", "address", "identity", "catalog", "plan", "history", "share", "strategy", "freeText"],
     "CognitiveCraft.finish": ["closed", "fenced"],

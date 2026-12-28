@@ -50,8 +50,17 @@ public final class Composition {
     static java.util.concurrent.CompletionStage<ReadResult> recheck(Storage storage,Map<UUID,Snapshot> positions){
         return ((FileStore)storage).recheck(positions);
     }
+    // This token binds a reply to the exact snapshot offered by the owner.
+    // Raw storage callers cannot manufacture a successful enrollment.
+    public static final class CommandSave {
+        private final Snapshot row;
+        private CommandSave(Snapshot row){this.row=row;}
+        public Snapshot row(){return row;}
+    }
     static java.util.concurrent.CompletionStage<Ack> settlement(Storage storage,Snapshot row,long prior,
             java.util.concurrent.atomic.AtomicBoolean readDenied){
+        if(row.status().reply().isPresent() && storage instanceof FileStore files)
+            return files.command(new CommandSave(row),readDenied);
         return storage instanceof FileStore files ? files.settlement(row.scope(),row,prior,readDenied)
             : storage.compareAndSet(row.scope(),row,prior);
     }
@@ -109,8 +118,8 @@ public final class Composition {
         private final Binding binding;
         protected Response(Component owner,Binding binding){this.owner=owner;this.binding=binding;}
         protected <T> Step<T> answer(Context c,T payload){
-            Stage stage=new Stage(owner,binding,c.sequence(),binding==Binding.SIMULATED?"preview":"unsupported",
-                UUID.randomUUID(),c.predecessor(),UUID.randomUUID(),1,c.tick()-c.budget().start(),c.preview());
+            Stage stage=new Stage(owner,binding,c.sequence(),binding==Binding.REAL?"command":binding==Binding.SIMULATED?"preview":"unsupported",
+                UUID.randomUUID(),c.predecessor(),UUID.randomUUID(),binding==Binding.REAL?2:1,c.tick()-c.budget().start(),c.preview());
             if(binding==Binding.UNAVAILABLE)
                 return new Halt<>(new Failure(Route.UNSUPPORTED_RUNTIME,Reason.UNSUPPORTED_RUNTIME,Lifecycle.NONE),stage);
             return new Ready<>(Objects.requireNonNull(payload),stage);
@@ -169,6 +178,21 @@ public final class Composition {
             if(!simulation || handle.owner()==Resolver || !(owner instanceof Continuation<?> port))
                 throw new IllegalStateException("no continuation");
             return port;
+        }
+        boolean handles(Object input,Storage storage){
+            return !simulation && storage instanceof FileStore && input instanceof Intent intent
+                && intent.purpose()!=Action.REQUEST && !(intent.purpose() instanceof Naming);
+        }
+        Step<?> command(Component owner,Context context,Object value,PrincipalSource source,
+                        Player player,Storage storage,Host host){
+            requireReal((Value)value);
+            if(simulation || context.preview())throw new IllegalArgumentException("command mode");
+            return switch(owner){
+                case Domain -> new cc.domain.Real(source,host==Host.SERVER?(EntityAccess)player:null,
+                    (FileStore)storage).scope(context,(Intent)value);
+                case Knowledge -> new cc.knowledge.Real().lookup(context,(Scoped)value);
+                default -> throw new IllegalArgumentException("command route");
+            };
         }
         Step<?> invoke(Component component,Context c,Object input){
             Object port=ports.get(component);

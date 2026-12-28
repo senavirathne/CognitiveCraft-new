@@ -55,6 +55,20 @@ public final class Lifecycle {
         };
         return status(text,run,trace,phase,stages,left,terminal);
     }
+    public static Status command(UUID run,UUID trace,List<Stage> stages,long left,CommandReply reply){
+        String text=switch(reply.answer()){
+            case ENROLLED -> "Enrolled "+reply.villagers().getFirst();
+            case ENROLLMENT_UNAVAILABLE -> "Enrollment unavailable";
+            case CITIZENS -> "Citizens ("+reply.total()+")"+(reply.total()==0?"":" "+reply.villagers())
+                +(reply.total()>reply.villagers().size()?" (first 16)":"");
+            case CATALOG -> "Catalog of request operations: work, organize, teach, address, identity, catalog, plan, history, share, strategy";
+            case INFERENCE_UNAVAILABLE -> "Inference unavailable";
+        };
+        var terminal=reply.answer()==Answer.ENROLLMENT_UNAVAILABLE
+            ?end(Shell.REFUSED,Reason.AUTHORITY_DENIED,stages):end(Shell.ANSWERED,Reason.NONE,stages);
+        var row=status(text,run,trace,Phase.CLOSED,stages,left,terminal);
+        return new Status(run,trace,row.phase(),stages,row.remaining(),row.terminal(),row.message(),Optional.of(reply));
+    }
     /** PENDING at the storage boundary is an open execution intent. Without a
      * terminal, a restart cannot tell whether the effect or its cleanup ran. */
     public static Status interrupt(Status start,boolean neverDispatched){

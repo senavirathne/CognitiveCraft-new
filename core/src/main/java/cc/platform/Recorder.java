@@ -72,6 +72,9 @@ public final class Recorder {
                 "interrupt",shell.name(),1,simulated);
         }
         public Decision terminal(){
+            if(shell==Shell.ANSWERED || shell==Shell.REFUSED)
+                return new Decision(2,run,trace,"Lifecycle","terminal",List.of("ANSWERED","REFUSED"),
+                    shell.name(),reason.name(),2,simulated);
             return new Decision(1,run,trace,"Lifecycle","terminal",TERMINALS,shell.name(),reason.name(),1,simulated);
         }
         public Decision finish(){
@@ -130,7 +133,9 @@ public final class Recorder {
         }
         public void invoked(Step<?> result,long ticks,long nanos){
             Stage stage=result.stage();
-            decision("Composition","binding",List.of("UNAVAILABLE","SIMULATED"),stage.binding().name(),stage.owner().name());
+            if(stage.binding()==Binding.REAL)
+                emit(new Decision(2,run,trace,"Composition","binding",List.of("REAL"),"REAL",stage.owner().name(),2,false));
+            else decision("Composition","binding",List.of("UNAVAILABLE","SIMULATED"),stage.binding().name(),stage.owner().name());
             String method=switch(stage.owner()){
                 case Understanding -> "interpret";
                 case Domain -> "scope";

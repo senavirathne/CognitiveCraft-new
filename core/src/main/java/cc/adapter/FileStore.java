@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import static java.nio.file.StandardOpenOption.*;
 
-public final class FileStore implements AdmissionStore {
+public final class FileStore implements AdmissionStore,cc.contract.Ports.Membership {
     // Closing any descriptor for a POSIX lock file can drop this process's
     // lock, even after a failed overlapping lock attempt. Claim the real
     // directory before opening the channel and release it after close.
@@ -98,6 +98,9 @@ public final class FileStore implements AdmissionStore {
         out.writeLong(id.getMostSignificantBits());out.writeLong(id.getLeastSignificantBits());
     }
     private static UUID uuid(DataInputStream in)throws IOException{return new UUID(in.readLong(),in.readLong());}
+    private static boolean commandResult(Status status){
+        return status.reply().isPresent() || !status.stages().isEmpty() && status.stages().getFirst().binding()==Binding.REAL;
+    }
     private static byte[] encode(Snapshot s)throws IOException{
         var buf=new ByteArrayOutputStream();
         try(var out=new DataOutputStream(buf)){
@@ -109,7 +112,7 @@ public final class FileStore implements AdmissionStore {
             boolean intent=status.phase()==Phase.PENDING || extended && status.stages().isEmpty();
             // v4 records refusal independently of interruption before the first step.
             // v5 is private from its first byte. Only a separate decision opens the run.
-            out.writeInt(Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
+            out.writeInt(commandResult(status)?6:Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
             uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());out.writeUTF(scope.mode().name());
             out.writeLong(s.epoch());out.writeLong(s.generation());out.writeLong(s.revision());
             uuid(out,status.run());uuid(out,status.trace());out.writeLong(status.remaining());
@@ -123,7 +126,16 @@ public final class FileStore implements AdmissionStore {
             if(status.terminal().isPresent()){
                 var end=status.terminal().get();
                 out.writeUTF(end.shell().name());out.writeUTF(end.reason().name());
-                if(extended){
+                if(commandResult(status)){
+                    out.writeBoolean(status.reply().isPresent());
+                    if(status.reply().isPresent()){
+                        var reply=status.reply().get();
+                        out.writeUTF(reply.answer().name());
+                        out.writeInt(reply.total());
+                        out.writeInt(reply.villagers().size());
+                        for(var actor:reply.villagers())uuid(out,actor);
+                    }
+                }else if(extended){
                     var last=end.last();
                     out.writeUTF(last.map(x->x.getClass().getSimpleName()).orElse(""));
                     out.writeUTF(last.map(Object::toString).orElse(""));
@@ -163,10 +175,29 @@ public final class FileStore implements AdmissionStore {
         var previous=status.trace();
         Set<UUID> outputs=new HashSet<>();
         outputs.add(previous);
-        var binding=row.scope().mode()==Mode.SIMULATION?Binding.SIMULATED:Binding.UNAVAILABLE;
+        boolean command=commandResult(status);
+        if(command){
+            if(!canonical(row.scope()) || row.revision()!=2 || status.phase()!=Phase.CLOSED ||
+                    status.terminal().isEmpty() || status.stages().isEmpty() || status.stages().size()>2)
+                throw new IOException("command shape");
+            if(status.reply().isPresent()){
+                var reply=status.reply().get();
+                boolean metadata=reply.answer()==Answer.CATALOG || reply.answer()==Answer.INFERENCE_UNAVAILABLE;
+                if(reply.total()>MAX_RUNS || metadata!=(status.stages().size()==2) ||
+                        !status.equals(Lifecycle.command(status.run(),status.trace(),status.stages(),status.remaining(),reply)))
+                    throw new IOException("command answer");
+            }else{
+                var end=status.terminal().get();
+                if(!Set.of(Shell.FAILED,Shell.INTERRUPTED,Shell.CANCELLED).contains(end.shell()) ||
+                        !end.effects().equals(Lifecycle.NONE) || end.last().isPresent())throw new IOException("command stop");
+            }
+        }else if(status.terminal().filter(t->t.shell()==Shell.ANSWERED).isPresent())throw new IOException("missing reply");
+        var binding=command?Binding.REAL:row.scope().mode()==Mode.SIMULATION?Binding.SIMULATED:Binding.UNAVAILABLE;
         int sequence=0;
         for(var step:status.stages()){
-            if(step.sequence()!=++sequence || step.version()!=1 || step.binding()!=binding ||
+            if(step.sequence()!=++sequence || step.version()!=(command?2:1) || step.binding()!=binding ||
+                    command && (step.previewOnly() || !"command".equals(step.code()) ||
+                        step.owner()!=(sequence==1?Component.Domain:Component.Knowledge)) ||
                     !previous.equals(step.predecessor()) || !outputs.add(step.output()))throw new IOException();
             previous=step.output();
         }
@@ -195,7 +226,7 @@ public final class FileStore implements AdmissionStore {
     private static Snapshot decode(Path path,byte[] data)throws Exception{
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
-            if(version<1 || version>5)throw new UnsupportedOperationException();
+            if(version<1 || version>6)throw new UnsupportedOperationException();
             var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
             long epoch=in.readLong(), generation=in.readLong(),revision=in.readLong();
             var id=uuid(in);var trace=uuid(in);long left=in.readLong();
@@ -229,7 +260,16 @@ public final class FileStore implements AdmissionStore {
             }
             var open=version>=4?Phase.RECONCILING:version==3?Phase.PENDING:Phase.ACTIVE;
             var status=Lifecycle.transition(id,trace,terminal==null?open:Phase.CLOSED,stages,left,terminal);
-            if(in.available()!=0)throw new IOException();
+            if(version==6 && in.readBoolean()){
+                var answer=Answer.valueOf(in.readUTF());
+                int total=in.readInt(),n=in.readInt();
+                if(n<0 || n>16)throw new IOException("command count");
+                var list=new ArrayList<UUID>(n);
+                for(int i=0;i<n;i++)list.add(uuid(in));
+                status=Lifecycle.command(id,trace,stages,left,new CommandReply(answer,list,total));
+                if(!status.terminal().orElseThrow().equals(terminal))throw new IOException("command terminal");
+            }
+            if(in.available()!=0 || (version==6)!=commandResult(status))throw new IOException();
             if(version==5){
                 if(!Lifecycle.refused(status) || revision!=(terminal==null?0:1))
                     throw new IOException("invalid preparation");
@@ -275,7 +315,7 @@ public final class FileStore implements AdmissionStore {
         publish(root.resolve("retained"),buf.toByteArray());
     }
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
-    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7;
+    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,
@@ -286,8 +326,58 @@ public final class FileStore implements AdmissionStore {
     private record Window(UUID world,Mode mode,Set<UUID> ids){
         boolean includes(Scope scope){return world.equals(scope.world()) && mode==scope.mode();}
     }
+    private static boolean canonical(Scope scope){
+        return scope.equals(cc.platform.Context.scope(
+            new PrincipalSource(scope.world(),scope.principal(),0,Host.SERVER),Mode.PRODUCTION));
+    }
+    private record Actor(UUID world,Mode mode,UUID villager){
+        Actor(Scope scope,UUID villager){this(scope.world(),scope.mode(),villager);}
+    }
+    // A registration has its own lifetime. When its first settlement ages out,
+    // replace that event in order with just the enduring, attributed fact.
+    private record Registration(Scope scope,UUID villager,UUID firstRun){
+        static Registration enrollment(Snapshot row){
+            var reply=row.status().reply().orElse(null);
+            return reply!=null && reply.answer()==Answer.ENROLLED
+                ?new Registration(row.scope(),reply.villagers().getFirst(),row.status().run()):null;
+        }
+        Actor actor(){return new Actor(scope,villager);}
+        Change checkpoint()throws IOException{
+            var bytes=new ByteArrayOutputStream();
+            try(var out=new DataOutputStream(bytes)){
+                out.writeInt(1);
+                uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());
+                out.writeUTF(scope.mode().name());
+                uuid(out,villager);uuid(out,firstRun);
+            }
+            return new Change(MEMBER,bytes.toByteArray(),null);
+        }
+        static Registration read(byte[] payload)throws IOException{
+            try(var in=new DataInputStream(new ByteArrayInputStream(payload))){
+                if(in.readInt()!=1)throw new UnsupportedOperationException("registration version");
+                var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
+                var record=new Registration(scope,uuid(in),uuid(in));
+                if(in.available()!=0 || !canonical(scope))throw new IOException("registration");
+                return record;
+            }
+        }
+    }
+    private static final CommandReply EMPTY_LIST=new CommandReply(Answer.CITIZENS);
+    private record Roster(Map<Actor,Registration> members,Map<Scope,CommandReply> lists){}
+    public CommandReply citizens(Scope scope){
+        var view=published;
+        if(view==null)throw new IllegalStateException("unverified roster");
+        return view.roster().lists().getOrDefault(scope,EMPTY_LIST);
+    }
+    public boolean eligible(Scope scope,UUID villager){
+        var view=published;
+        if(view==null || !canonical(scope))return false;
+        var members=view.roster().members();
+        var known=members.get(new Actor(scope,villager));
+        return known==null?members.size()<MAX_RUNS:known.scope().equals(scope);
+    }
     private record Published(ConcurrentMap<UUID,Head> heads,Window window,
-            int count,Set<UUID> held) implements Lifecycle.Reservations {
+            int count,Set<UUID> held,Roster roster) implements Lifecycle.Reservations {
         public boolean includes(UUID run){return held.contains(run);}
         public boolean reserved(Status status){
             if(status.phase()!=Phase.CLOSED)return true;
@@ -308,7 +398,7 @@ public final class FileStore implements AdmissionStore {
         // Only the worker needs the full set. Above the admission limit
         // the count alone is decisive, even for a private handoff.
         var held=book.held;
-        published=new Published(heads,book.watched,held.size(),held.size()>64?Set.of():Set.copyOf(held));
+        published=new Published(heads,book.watched,held.size(),held.size()>64?Set.of():Set.copyOf(held),book.roster());
     }
     // A Driver may forward prepare and delay or lose its acknowledgement.
     // Pair the binding with the actual writer before it can retire any rows.
@@ -364,6 +454,30 @@ public final class FileStore implements AdmissionStore {
         Map<String,Object> streamVersion;
         final LinkedHashMap<UUID,Head> heads=new LinkedHashMap<>();
         final Set<Receipt> used=new HashSet<>();
+        int format=1;
+        final Map<Actor,Registration> members=new HashMap<>();
+        final Map<Scope,CommandReply> lists=new HashMap<>();
+        Roster roster;
+        Roster roster(){
+            if(roster==null)roster=new Roster(Map.copyOf(members),Map.copyOf(lists));
+            return roster;
+        }
+        boolean allowed(Registration record){
+            var known=members.get(record.actor());
+            return known==null?members.size()<MAX_RUNS:known.scope().equals(record.scope());
+        }
+        void register(Registration record,boolean checkpoint)throws IOException{
+            if(!allowed(record))throw new IOException("conflicting registration");
+            if(members.putIfAbsent(record.actor(),record)!=null){
+                if(checkpoint)throw new IOException("duplicate registration");
+                return;
+            }
+            var list=lists.getOrDefault(record.scope(),EMPTY_LIST);
+            var ids=new ArrayList<>(list.villagers());
+            if(ids.size()<16)ids.add(record.villager());
+            lists.put(record.scope(),new CommandReply(Answer.CITIZENS,ids,list.total()+1));
+            roster=null;
+        }
         int slot;
         long size;
         byte[] chain=new byte[32];
@@ -375,6 +489,13 @@ public final class FileStore implements AdmissionStore {
                 .map(id->new Receipt(row.scope().world(),row.scope().mode(),id)).toList();
         }
         void fold(Change event)throws Exception{
+            if(event.kind()==MEMBER){
+                format=2;
+                register(Registration.read(event.payload()),true);
+                var digest=MessageDigest.getInstance("SHA-256");
+                advance(event,digest,digest.digest(event.payload()));
+                return;
+            }
             var row=event.row();
             var status=row.status();
             var before=heads.get(status.run());
@@ -397,6 +518,12 @@ public final class FileStore implements AdmissionStore {
                 default -> false;
             };
             if(!legal || before==null && heads.size()>=MAX_RUNS)throw new IOException("invalid transition");
+            if(commandResult(status)){
+                if(event.kind()!=SETTLE || before.phase()!=Phase.ACTIVE)throw new IOException("command without opening");
+                format=2;
+                var record=Registration.enrollment(row);
+                if(record!=null)register(record,false);
+            }
             for(var key:claims(row))if(!used.add(key))throw new IOException("duplicate execution receipt");
             var digest=MessageDigest.getInstance("SHA-256");
             var fingerprint=digest.digest(event.payload());
@@ -411,6 +538,9 @@ public final class FileStore implements AdmissionStore {
             }
             heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
                 row.generation(),status.phase(),Lifecycle.refused(status),fingerprint,answer));
+            advance(event,digest,fingerprint);
+        }
+        void advance(Change event,MessageDigest digest,byte[] fingerprint)throws IOException{
             digest.update(chain);
             digest.update(event.kind());
             chain=digest.digest(fingerprint);
@@ -442,6 +572,7 @@ public final class FileStore implements AdmissionStore {
     private Snapshot checked(Path file,boolean recovery)throws Exception{
         byte[] data=sealed(file);
         var row=decode(file,data);
+        if(commandResult(row.status()) && !book.published)throw new IOException("unpublished command");
         book.verify(row,data);
         if(recovery && book.scan!=null){
             try{book.scan.fold(new Change(LEGACY,data,row));}
@@ -465,6 +596,7 @@ public final class FileStore implements AdmissionStore {
         in.readFully(data);
         // Decoding only sees bytes already read. A transport error above must
         // remain retryable even when file metadata has not changed.
+        if(kind==MEMBER)return new Change(kind,data,null);
         try{return new Change(kind,data,decode(null,data));}
         catch(IOException invalid){throw new IllegalArgumentException("event data",invalid);}
     }
@@ -481,7 +613,7 @@ public final class FileStore implements AdmissionStore {
     private static byte[] headBytes(Book state,long pending,Collection<UUID> expired)throws IOException{
         var bytes=new ByteArrayOutputStream();
         try(var out=new DataOutputStream(bytes)){
-            out.writeInt(1);out.writeInt(state.slot);out.writeLong(state.size);out.write(state.chain);
+            out.writeInt(state.format);out.writeInt(state.slot);out.writeLong(state.size);out.write(state.chain);
             out.writeLong(pending);
             for(var key:expired)uuid(out,key);
         }
@@ -523,7 +655,8 @@ public final class FileStore implements AdmissionStore {
         var expired=new ArrayList<UUID>();
         byte[] publication=sealed(head);
         try(var in=new DataInputStream(new ByteArrayInputStream(publication))){
-            if(in.readInt()!=1)throw new IOException("unknown event format");
+            int format=in.readInt();
+            if(format!=1 && format!=2)throw new IOException("unknown event format");
             state.slot=in.readInt();
             long end=in.readLong();
             byte[] digest=in.readNBytes(32);
@@ -566,7 +699,7 @@ public final class FileStore implements AdmissionStore {
                         extended=false;
                     }
                     if(redo){
-                        if(pending.size()>=128)throw new IOException("unexpected batch");
+                        if(change.kind()==MEMBER || pending.size()>=128)throw new IOException("unexpected batch");
                         pending.add(change);
                     }
                 }
@@ -574,7 +707,7 @@ public final class FileStore implements AdmissionStore {
                 if(stamp!=null)invalidStream=new RejectedStream(stamp,publication,invalid instanceof UnsupportedOperationException);
                 throw invalid;
             }
-            if(state.size!=end || !Arrays.equals(state.chain,digest)){
+            if(state.format!=format || state.size!=end || !Arrays.equals(state.chain,digest)){
                 if(stamp!=null)invalidStream=new RejectedStream(stamp,publication,false);
                 throw new IOException("event history");
             }
@@ -717,12 +850,16 @@ public final class FileStore implements AdmissionStore {
                     while(check.size<book.size){
                         var change=next(in);
                         check.fold(change);
-                        if(!expired.contains(change.row().status().run())){
-                            replacement.fold(change);
-                            append(out,change);
+                        if(change.kind()!=MEMBER && expired.contains(change.row().status().run())){
+                            var record=Registration.enrollment(change.row());
+                            if(record==null || !record.equals(book.members.get(record.actor())))continue;
+                            change=record.checkpoint();
                         }
+                        replacement.fold(change);
+                        append(out,change);
                     }
-                    if(check.size!=book.size || !Arrays.equals(check.chain,book.chain))
+                    if(check.size!=book.size || !Arrays.equals(check.chain,book.chain)
+                            || !replacement.members.equals(book.members) || !replacement.lists.equals(book.lists))
                         throw new IOException("invalid pre-compaction stream");
                 }
                 out.flush();
@@ -1099,6 +1236,11 @@ public final class FileStore implements AdmissionStore {
             byte[] data;
             try{
                 validate(s);
+                if(commandResult(s.status())){
+                    if(head==null || head.phase()!=Phase.ACTIVE)return conflict;
+                    var record=Registration.enrollment(s);
+                    if(record!=null && !book.allowed(record))return conflict;
+                }
                 data=encode(s);
                 if(data.length+32>MAX_BYTES)return ack(s,expected,WriteState.FAILED);
                 if(Book.claims(s).stream().anyMatch(book.used::contains))return conflict;
@@ -1176,6 +1318,7 @@ public final class FileStore implements AdmissionStore {
         });
     }
     public CompletionStage<Ack> compareAndSet(Scope scope,Snapshot s,long expected){
+        if(s.status().reply().isPresent())return CompletableFuture.completedFuture(ack(s,expected,WriteState.CONFLICT));
         return offer(scope,s,expected,null,null,null);
     }
     public CompletionStage<Ack> prepare(Snapshot row,AtomicBoolean withdrawn){
@@ -1186,7 +1329,12 @@ public final class FileStore implements AdmissionStore {
         return offer(row.scope(),row,0,null,null,Objects.requireNonNull(decision));
     }
     public CompletionStage<Ack> settlement(Scope scope,Snapshot row,long expected,AtomicBoolean readDenied){
+        if(row.status().reply().isPresent())return CompletableFuture.completedFuture(ack(row,expected,WriteState.CONFLICT));
         return offer(scope,row,expected,null,readDenied,null);
+    }
+    public CompletionStage<Ack> command(cc.Composition.CommandSave save,AtomicBoolean readDenied){
+        var row=save.row();
+        return offer(row.scope(),row,1,null,readDenied,null);
     }
     private synchronized CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
             AtomicBoolean withdrawn,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision){
