@@ -11,6 +11,36 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 public final class Recorder {
+    /** Host-only diagnostics. Never serialized as a gameplay or telemetry event. */
+    public enum TimeoutLimit { OPERATION_WAIT, EXECUTION_WINDOW, NO_PROGRESS, HARD_DEADLINE, CLEANUP }
+    public enum TimeoutActivity {
+        STARTUP_SCAN, STARTUP_CLOSE, PREPARATION, ADMISSION, ADMISSION_READBACK,
+        DISPATCH, COMPONENT_WAIT, CLEANUP_WAIT, CLOSE_WRITE, CLOSE_READBACK,
+        SETTLEMENT_READ, SETTLEMENT_WRITE, DAMAGED_ROW_REPAIR
+    }
+    public enum WorkUnit { CLOSURES, ROUTE_STAGES }
+    /** Ticks use the binding's elapsed clock. Unknown remaining work or progress tick is -1.
+     * Stage counts describe validated handoffs, never an effect or a durable publication. */
+    public record TimeoutEvent(long sequence,TimeoutLimit limit,TimeoutActivity activity,
+            Optional<Component> owner,long observedTick,long cutoffTick,long lastProgressTick,
+            WorkUnit unit,int completed,int remaining,boolean outcomeUncertain){}
+    public record TimeoutEvents(List<TimeoutEvent> events,long dropped){
+        public TimeoutEvents{events=List.copyOf(events);}
+    }
+    /** Owned by a single binding on the host thread. Reading never consumes a record. */
+    public static final class TimeoutBuffer {
+        private static final int CAPACITY=64;
+        private final Deque<TimeoutEvent> recent=new ArrayDeque<>(CAPACITY);
+        private long sequence,dropped;
+        public void record(TimeoutLimit limit,TimeoutActivity activity,Component owner,long tick,
+                           long cutoff,long progress,WorkUnit unit,int completed,int remaining,boolean uncertain){
+            if(recent.size()==CAPACITY){recent.removeFirst();dropped++;}
+            recent.addLast(new TimeoutEvent(++sequence,limit,activity,Optional.ofNullable(owner),
+                tick,cutoff,progress,unit,completed,remaining,uncertain));
+        }
+        public TimeoutEvents snapshot(){return new TimeoutEvents(List.copyOf(recent),dropped);}
+    }
+
     public record Entry(Component owner,Binding binding,long tick,boolean preview){}
     private final ArrayBlockingQueue<Entry> entries;
     private long drops;

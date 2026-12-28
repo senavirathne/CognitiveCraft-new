@@ -27,6 +27,11 @@ public final class Composition {
         if(!(app instanceof Root root))throw new IllegalArgumentException("unregistered application");
         return root.recoveryProgress();
     }
+    /** Latest 64 timeout decisions of this binding, oldest first. Read on the host thread. */
+    public static Recorder.TimeoutEvents timeoutEvents(App app){
+        if(!(app instanceof Root root))throw new IllegalArgumentException("unregistered application");
+        return root.timeoutEvents();
+    }
     public static FileStore files(Path path){return new FileStore(path);}
     public static void validate(Mode mode,List<String> bindings){
         Objects.requireNonNull(mode);

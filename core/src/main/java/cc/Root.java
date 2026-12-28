@@ -9,6 +9,9 @@ import cc.contract.Outcomes.*;
 import cc.contract.Ports.*;
 import cc.platform.Lifecycle;
 import cc.platform.Recorder;
+import cc.platform.Recorder.TimeoutActivity;
+import cc.platform.Recorder.TimeoutLimit;
+import cc.platform.Recorder.WorkUnit;
 import cc.platform.Scheduler;
 import static cc.contract.Types.Component.*;
 import static cc.platform.Context.match;
@@ -31,6 +34,11 @@ final class Root implements App {
     private final Runnable hostTick;
     private final long origin;
     private final Recorder recorder;
+    private final Recorder.TimeoutBuffer timeouts=new Recorder.TimeoutBuffer();
+    Recorder.TimeoutEvents timeoutEvents(){
+        confined();
+        return timeouts.snapshot();
+    }
     // One high-water mark per authenticated player for this binding. A delayed
     // join must not revive a departed connection or its pending submission.
     private record Session(long epoch,boolean connected){}
@@ -169,6 +177,13 @@ final class Root implements App {
         long until,view=-1,access=Composition.accessRestorations(store);
         final AtomicBoolean readDenied=new AtomicBoolean();
         boolean unreadable,writing;
+        // Diagnostic deduplication only. The existing owner alone can change until.
+        long reportedUntil=-1;
+        boolean firstExpiry(){
+            if(tick<until || reportedUntil==until)return false;
+            reportedUntil=until;
+            return true;
+        }
         RecoveryWindow(long start){until=start+RECOVERY_LIMIT;}
         CompletionStage<Ack> save(Snapshot row,long prior){
             return Composition.settlement(store,row,prior,readDenied);
@@ -253,6 +268,26 @@ final class Root implements App {
         if(recorder!=null && reported!=null && (!available || damaged.containsKey(id))
                 && reported.size()<8192 && reported.add(id))
             recorder.recovered(row.status(),interrupted);
+    }
+    // Snapshot the pending activity before a failed attempt clears its scan.
+    // Let an exact confirmation on the final eligible turn win first.
+    private void observeStartup(){
+        if(broken)return;
+        long cutoff=startup.until;
+        boolean expired=startup.firstExpiry();
+        boolean pageExpired=pages!=null && tick>pageBy && pageBy!=cutoff;
+        long readCutoff=pageBy;
+        var activity=pages!=null || (closing.isEmpty() && recovery.isEmpty())
+            ?TimeoutActivity.STARTUP_SCAN:TimeoutActivity.STARTUP_CLOSE;
+        recover();
+        if(expired && (tick>cutoff || !available && !broken)){
+            var limit=meter.last<=cutoff-RECOVERY_LIMIT?TimeoutLimit.NO_PROGRESS:TimeoutLimit.HARD_DEADLINE;
+            timeouts.record(limit,activity,null,tick,cutoff,meter.last,WorkUnit.CLOSURES,
+                meter.confirmed,meter.remaining,true);
+        }else if(pageExpired){
+            timeouts.record(TimeoutLimit.OPERATION_WAIT,TimeoutActivity.STARTUP_SCAN,null,tick,
+                readCutoff,meter.last,WorkUnit.CLOSURES,meter.confirmed,meter.remaining,true);
+        }
     }
     private void recover(){
         if(broken||tick<retryAt)return;
@@ -431,7 +466,11 @@ final class Root implements App {
         }
         var window=repairs.computeIfAbsent(s.run(),ignored->new RecoveryWindow(tick));
         window.verified();
-        if(tick>=window.until)return;
+        if(tick>=window.until){
+            if(window.firstExpiry())timeouts.record(TimeoutLimit.NO_PROGRESS,
+                TimeoutActivity.DAMAGED_ROW_REPAIR,null,tick,window.until,-1,WorkUnit.CLOSURES,0,1,true);
+            return;
+        }
         window.writing=true;
         var closed=Lifecycle.refused(s)?Lifecycle.refuse(row,true):
             new Snapshot(row.scope(),row.epoch()+1,row.generation()+1,row.revision()+1,Lifecycle.interrupt(s,false));
@@ -459,7 +498,7 @@ final class Root implements App {
         if(elapsed==tick)return;
         clockFenced=false;
         tick=elapsed;
-        if(!available){recover();return;}
+        if(!available){observeStartup();return;}
         unresolved.removeIf(Run::settle);
         scheduler.slice(Run::advance);
         if(!damaged.isEmpty())checkRepairs();
@@ -643,6 +682,26 @@ final class Root implements App {
         final Scope scope;
         final UUID id=UUID.randomUUID(),trace=UUID.randomUUID();
         final long start=tick,deadline=tick+400;
+        private int handoffs;
+        private long lastProgress=-1,lastExpiry=-1;
+        private void expired(TimeoutLimit limit,TimeoutActivity activity,long cutoff){
+            // One governing limit when local and enclosing cutoffs coincide.
+            if(lastExpiry==cutoff)return;
+            lastExpiry=cutoff;
+            Component owner=switch(activity){
+                case COMPONENT_WAIT,CLEANUP_WAIT -> waiting==null?null:waiting.owner();
+                case DISPATCH -> stages.size()<route.size()?route.get(stages.size()):null;
+                default -> null;
+            };
+            timeouts.record(limit,activity,owner,tick,cutoff,lastProgress,WorkUnit.ROUTE_STAGES,
+                handoffs,route.size()-handoffs,activity!=TimeoutActivity.DISPATCH);
+        }
+        private void publicationExpired(){
+            var activity=accepted?TimeoutActivity.CLOSE_WRITE:
+                prepared!=null && decision==null?TimeoutActivity.PREPARATION:TimeoutActivity.ADMISSION;
+            expired(publication==deadline?TimeoutLimit.HARD_DEADLINE:TimeoutLimit.OPERATION_WAIT,
+                activity,publication);
+        }
         final List<Component> route;
         final String operation;
         final Intent command;
@@ -695,15 +754,16 @@ final class Root implements App {
         }
         /** A preparation is never a grant. The second publication shares its deadline. */
         void advanceDecision(){
-            if(tick>publication || decision==null && !valid(source)){fail(Fence.STORAGE);return;}
+            if(tick>publication){publicationExpired();fail(Fence.STORAGE);return;}
+            if(decision==null && !valid(source)){fail(Fence.STORAGE);return;}
             if(!ack.isDone()){
-                if(tick==publication)fail(Fence.STORAGE);
+                if(tick==publication){publicationExpired();fail(Fence.STORAGE);}
                 return;
             }
             var answer=ack.join();
             if(!match(expected,answer) || !answer.committed()){fail(Fence.STORAGE);return;}
             if(decision==null){
-                if(tick==publication){fail(Fence.STORAGE);return;}
+                if(tick==publication){publicationExpired();fail(Fence.STORAGE);return;}
                 // The first preparation can publish an updated legacy inventory.
                 // This run already holds a slot. Refuse only an overcommit.
                 if(protectedSlots()>HOT_LIMIT){
@@ -713,6 +773,7 @@ final class Root implements App {
                 }
                 // This owner turn has validated both the original epoch and the exact
                 // preparation. The server now owns resolution even across disconnect.
+                lastProgress=tick;
                 decision=new AdmissionOffer();
                 expected=offer;
                 ack=((AdmissionStore)store).accept(offer,decision).toCompletableFuture();
@@ -723,6 +784,7 @@ final class Root implements App {
         void admit(){
             reread=null;
             admission=expected;
+            lastProgress=tick;
             phase=Phase.ACTIVE;accepted=true;due=tick+delay;
             trimHistory();
             if(events!=null)events.accepted(operation,value instanceof Envelope input?input.form():Form.COMMAND,host);
@@ -793,13 +855,20 @@ final class Root implements App {
             uncertain(new Effects(Certainty.UNCERTAIN,0,0,List.of()));
         }
         void clean(){
-            if(tick>cleanup.deadline()){lostOutcome();return;}
+            if(tick>cleanup.deadline()){
+                expired(TimeoutLimit.CLEANUP,TimeoutActivity.CLEANUP_WAIT,cleanup.deadline());
+                lostOutcome();return;
+            }
             if(tick<due)return;
             var port=graph.continuation(waiting);
             Step<?> result=stopIssued ? port.pollCleanup(cleanup,waiting) : port.stop(cleanup,waiting);
             stopIssued=true;
             if(result instanceof Waiting<?> pending){
-                if(!waiting.equals(pending.handle()) || tick>=cleanup.deadline()){lostOutcome();return;}
+                if(!waiting.equals(pending.handle())){lostOutcome();return;}
+                if(tick>=cleanup.deadline()){
+                    expired(TimeoutLimit.CLEANUP,TimeoutActivity.CLEANUP_WAIT,cleanup.deadline());
+                    lostOutcome();return;
+                }
                 due=Math.min(cleanup.deadline(),Math.max(tick+1,pending.nextTick()));
                 return;
             }
@@ -952,7 +1021,11 @@ final class Root implements App {
             if(!reread.isDone()){
                 // An orphaned read has no side effects. Leave room for its late response
                 // through the foreground deadline, then obtain a new authoritative view.
-                if(phase==Phase.FENCED && tick>=readBy){reread=null;due=tick+READ_RETRY;}
+                if(phase==Phase.FENCED && tick>=readBy){
+                    if(readBy!=settlement.until)
+                        expired(TimeoutLimit.OPERATION_WAIT,TimeoutActivity.SETTLEMENT_READ,readBy);
+                    reread=null;due=tick+READ_RETRY;
+                }
                 return false;
             }
             var batch=reread.isCompletedExceptionally()?null:reread.join();
@@ -1022,9 +1095,16 @@ final class Root implements App {
             return true;
         }
         boolean settle(){
+            boolean writing=repair!=null;
             boolean done=settleWrite();
-            if(!accepted && !submission.isDone() && (done || tick>=publication))
+            if(!done && settlement.firstExpiry())
+                expired(TimeoutLimit.NO_PROGRESS,writing?TimeoutActivity.SETTLEMENT_WRITE:
+                    TimeoutActivity.SETTLEMENT_READ,settlement.until);
+            if(!accepted && !submission.isDone() && (done || tick>=publication)){
+                if(!done && tick>=publication)
+                    expired(TimeoutLimit.OPERATION_WAIT,TimeoutActivity.ADMISSION_READBACK,publication);
                 submission.complete(new Rejected(Reason.STORAGE_UNAVAILABLE));
+            }
             if(refusalPending && submission.isDone()){
                 refusalPending=false;
                 reply(source,"request rejected: storage unavailable");
@@ -1058,6 +1138,7 @@ final class Root implements App {
                         || !scope.domain().equals(subject.domain()))throw new IllegalStateException("subject");
                 if(route.size()==2){
                     if(subject.actor()!=null || subject.reply().isPresent())throw new IllegalStateException("disclosure");
+                    handoffs++;lastProgress=tick;
                     value=subject;
                     due=tick+delay;
                     return;
@@ -1082,6 +1163,7 @@ final class Root implements App {
             }else throw new IllegalStateException("command result");
             phase=Phase.CLOSING;
             value=null;
+            handoffs++;lastProgress=tick;
             write(Lifecycle.command(id,trace,stages,deadline-tick,reply),1);
         }
         void advance(){
@@ -1090,6 +1172,7 @@ final class Root implements App {
                 if(phase==Phase.CLEANUP){clean();return;}
                 if(phase==Phase.RECONCILING){
                     if(!readBack()&&tick>=deadline){
+                        expired(TimeoutLimit.HARD_DEADLINE,TimeoutActivity.CLOSE_READBACK,deadline);
                         // The budget ended with the stored row unread: fence, free the slot, and keep reading.
                         fail(Fence.UNAVAILABLE);
                     }
@@ -1098,6 +1181,7 @@ final class Root implements App {
                 if(phase==Phase.PENDING && prepared!=null){advanceDecision();return;}
                 if(phase==Phase.PENDING||phase==Phase.CLOSING){
                     if(tick>publication||ack.isCompletedExceptionally()){
+                        if(tick>publication)publicationExpired();
                         if(accepted)reconcile();else fail(Fence.STORAGE);
                         return;
                     }
@@ -1105,12 +1189,16 @@ final class Root implements App {
                         // A lost session revokes admission even while the reply is outstanding.
                         // Reconcile the opening while its original publication budget remains.
                         if(!accepted && !valid(source))fail(Fence.STORAGE);
-                        else if(!accepted)checkExpiringStart();
+                        else{
+                            if(tick==publication)publicationExpired();
+                            if(!accepted)checkExpiringStart();
+                        }
                         return;
                     }
                     var answer=ack.join();
                     if(!match(expected,answer)){
                         if(!accepted)fail(Fence.STORAGE);
+                        else if(tick==publication)publicationExpired();
                         return;
                     }
                     if(!answer.committed()){
@@ -1125,7 +1213,11 @@ final class Root implements App {
                     admit();
                     return;
                 }
-                if(tick>=deadline-120){cancel(Reason.BUDGET_EXHAUSTED);return;}
+                if(tick>=deadline-120){
+                    expired(TimeoutLimit.EXECUTION_WINDOW,waiting==null?TimeoutActivity.DISPATCH:
+                        TimeoutActivity.COMPONENT_WAIT,deadline-120);
+                    cancel(Reason.BUDGET_EXHAUSTED);return;
+                }
                 if(tick<due)return;
                 int i=stages.size();
                 var owner=route.get(i);
@@ -1185,6 +1277,7 @@ final class Root implements App {
                 }else if(command!=null && step instanceof Ready<?> ready){
                     receiveCommand(ready.value());
                 }else if(step instanceof Ready<?> ready&&mode==Mode.SIMULATION&&ready.value() instanceof Value sample&&sample.simulated()){
+                    handoffs++;lastProgress=tick;
                     value=sample;due=tick+delay;
                     if(stages.size()==route.size())finish(Shell.PREVIEW_COMPLETE,Reason.NONE);
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);
