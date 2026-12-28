@@ -15,6 +15,18 @@ import static cc.contract.Types.Component.*;
 public final class Composition {
     private static final UUID SAMPLE=new UUID(0,0);
     private Composition(){}
+    /**
+     * Immutable, identifier-free startup observations for the host thread.
+     * Scanned rows belong to the current pass. Remaining is unknown (-1) until
+     * the first consistent inventory, then tracks that inventory and later acks.
+     * Confirmation means durable settlement, not successful gameplay.
+     */
+    public record RecoveryProgress(long elapsedTicks,int scannedRows,int confirmed,int remaining,
+                                   long lastProgressTick,boolean ready){}
+    public static RecoveryProgress recoveryProgress(App app){
+        if(!(app instanceof Root root))throw new IllegalArgumentException("unregistered application");
+        return root.recoveryProgress();
+    }
     public static FileStore files(Path path){return new FileStore(path);}
     public static void validate(Mode mode,List<String> bindings){
         Objects.requireNonNull(mode);
@@ -39,6 +51,13 @@ public final class Composition {
         return storage instanceof FileStore files?files.accessRestorations():0;
     }
     static boolean supportsReadAhead(Storage storage){return storage instanceof FileStore;}
+    // The file worker detaches a group on this same submission monitor.
+    // Submit one bounded page together, without waiting for any disk I/O.
+    static void submitRecoveryPage(Storage storage,Runnable enqueue){
+        if(storage instanceof FileStore files){
+            synchronized(files){enqueue.run();}
+        }else enqueue.run();
+    }
     static Lifecycle.Retention retention(Storage storage){
         return new FileStore.Lookup(storage instanceof FileStore files ? files : null);
     }

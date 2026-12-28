@@ -307,12 +307,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     }
     private void save(Set<UUID> ids)throws Exception{
         if(ids.size()>MAX_RUNS)throw new IOException("inventory capacity");
-        var buf=new ByteArrayOutputStream();
-        try(var out=new DataOutputStream(buf)){
-            out.writeInt(1);
-            for(var id:ids)uuid(out,id);
-        }
-        publish(root.resolve("retained"),buf.toByteArray());
+        // A close changes the last-write order even if membership is unchanged.
+        var buf=ByteBuffer.allocate(Integer.BYTES+16*ids.size()).putInt(1);
+        for(var id:ids)buf.putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits());
+        publish(root.resolve("retained"),buf.array());
     }
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
     private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8;
@@ -621,8 +619,15 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     }
     private void project(List<Change> changes,Collection<UUID> expired)throws Exception{
         for(var key:expired)Files.deleteIfExists(run(key));
-        for(var event:changes)if(event.kind()!=LEGACY)
-            publish(run(event.row().status().run()),event.payload());
+        // Let the filesystem schedule consecutive writes together. Keep every
+        // data barrier and install in order under the existing pending marker.
+        try(var batch=new Staging()){
+            for(var event:changes)if(event.kind()!=LEGACY){
+                stage(batch,run(event.row().status().run()),event.payload());
+                if(batch.files.size()==64)install(batch);
+            }
+            install(batch);
+        }
         save(book.heads.keySet());
         // All projected files and the inventory were individually forced.
         // Persist their renames together while the committed marker still
@@ -1072,7 +1077,31 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private void syncDirectory()throws IOException{
         try(var dir=FileChannel.open(root,READ)){dir.force(true);}
     }
+    private record Prepared(Path temp,Path target,FileChannel channel){}
+    private static final class Staging implements AutoCloseable {
+        final Deque<Prepared> files=new ArrayDeque<>();
+        public void close()throws IOException{
+            // A failed write, force or rename leaves only our own unmoved files.
+            IOException failure=null;
+            for(var file:files){
+                try{
+                    try{file.channel().close();}
+                    finally{Files.deleteIfExists(file.temp());}
+                }catch(IOException e){
+                    if(failure==null)failure=e;
+                    else failure.addSuppressed(e);
+                }
+            }
+            if(failure!=null)throw failure;
+        }
+    }
     private void publish(Path target,byte[] data)throws Exception{
+        try(var batch=new Staging()){
+            stage(batch,target,data);
+            install(batch);
+        }
+    }
+    private void stage(Staging batch,Path target,byte[] data)throws Exception{
         Path temp=root.resolve("pending-"+UUID.randomUUID()+".tmp");
         var bytes=ByteBuffer.allocate(data.length+32).put(data)
             .put(MessageDigest.getInstance("SHA-256").digest(data)).flip();
@@ -1082,15 +1111,19 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             ?FileChannel.open(temp,EnumSet.of(CREATE_NEW,WRITE),
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
             :FileChannel.open(temp,CREATE_NEW,WRITE);
-        boolean moved=false;
-        try{
-            try(channel){
-                while(bytes.hasRemaining())channel.write(bytes);
-                channel.force(true);
-            }
-            Files.move(temp,target,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
-            moved=true;
-        }finally{if(!moved)Files.deleteIfExists(temp);}
+        batch.files.add(new Prepared(temp,target,channel));
+        while(bytes.hasRemaining())channel.write(bytes);
+    }
+    private static void install(Staging batch)throws IOException{
+        for(var file:batch.files){
+            file.channel().force(true);
+            file.channel().close();
+        }
+        while(!batch.files.isEmpty()){
+            var file=batch.files.element();
+            Files.move(file.temp(),file.target(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+            batch.files.remove();
+        }
     }
     private static void invalidate(FileChannel channel)throws IOException{
         var bytes=ByteBuffer.allocate(Long.BYTES).putLong(Math.incrementExact(revision(channel))).flip();

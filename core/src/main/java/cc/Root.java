@@ -47,7 +47,37 @@ final class Root implements App {
     private final Set<UUID> receipts=new HashSet<>();
     // Each unresolved save owns a protected status or a private pending-start slot.
     private final List<Run> unresolved=new ArrayList<>(HOT_LIMIT);
-    private CompletableFuture<ReadResult> pages,prefetched;
+    private static final int READ_AHEAD_PAGES=8;
+    private CompletableFuture<List<ReadResult>> pages;
+    // Observations never authorize a write, renew a window or change readiness.
+    private final StartupMeter meter=new StartupMeter();
+    private final class StartupMeter {
+        final Set<UUID> credited=new HashSet<>();
+        final List<UUID> readback=new ArrayList<>();
+        int confirmed,remaining=-1;
+        long last,finished;
+        void confirm(UUID run){
+            if(credited.add(run)){
+                confirmed++;
+                last=tick;
+            }
+        }
+        void inventory(){
+            if(remaining<0)last=tick;
+            remaining=recovery.size();
+            readback.forEach(this::confirm);
+            readback.clear();
+        }
+        void finish(){
+            finished=tick;
+            credited.clear();
+        }
+    }
+    Composition.RecoveryProgress recoveryProgress(){
+        confined();
+        return new Composition.RecoveryProgress(available?meter.finished:tick,scanned,meter.confirmed,
+            meter.remaining,meter.last,ready());
+    }
     private AtomicBoolean waitingForStream;
     private boolean checkingStream;
     private record Closing(Snapshot row,CompletableFuture<Ack> ack){}
@@ -166,30 +196,44 @@ final class Root implements App {
         pageBy=tick+RECOVERY_LIMIT;
         var waiting=new AtomicBoolean();
         waitingForStream=waiting;
-        // Observe the original page future directly, including when the first page is
-        // also the last. Optional read-ahead never changes application state off-thread.
-        prefetched=null;
         try{
-            var scan=damaged;
-            pages=Composition.recoveryPage(store,cursor,HOT_LIMIT,waiting,scan).toCompletableFuture();
-            // A continuation cursor here means the worker verified the missing
-            // prefix and returned its first page. Only the reads can run ahead.
             boolean readAhead=tick<startup.until || checkingStream && cursor!=0 && !startup.writing;
-            if(readAhead && recorder==null && Composition.supportsReadAhead(store))prefetched=pages.thenCompose(first->{
-                if(!readable(first)||first.cursor()<0)return CompletableFuture.completedFuture(null);
-                return Composition.recoveryPage(store,first.cursor(),HOT_LIMIT,waiting,scan);
-            });
+            int limit=readAhead && Composition.supportsReadAhead(store)?READ_AHEAD_PAGES:1;
+            pages=readPages(cursor,limit,waiting,damaged,new ArrayList<>(limit));
         }catch(RuntimeException ex){pages=CompletableFuture.failedFuture(ex);}
+    }
+    // One outstanding page on the original worker. Keep the buffer local to
+    // this scan. Only the host credits observations or issues settlements.
+    private CompletableFuture<List<ReadResult>> readPages(long cursor,int limit,AtomicBoolean waiting,
+            Map<UUID,Snapshot> scan,List<ReadResult> results){
+        return Composition.recoveryPage(store,cursor,HOT_LIMIT,waiting,scan).toCompletableFuture()
+            .thenCompose(page->{
+                results.add(page);
+                if(results.size()>=limit || page==null || !readable(page) || page.cursor()<0
+                        || page.revision()!=results.getFirst().revision())
+                    return CompletableFuture.completedFuture(results);
+                // Only open rows can use deeper read-ahead. Retain the original
+                // bound for restoring answers and receipts, and hand a page of
+                // diagnostics to the host before the next telemetry drain.
+                int nextLimit=limit;
+                if(page.rows().stream().anyMatch(r->r.status().terminal().isPresent()
+                        || r.status().phase()==Phase.FENCED)){
+                    nextLimit=Math.min(limit,recorder==null?2:1);
+                    if(results.size()>=nextLimit)return CompletableFuture.completedFuture(results);
+                }
+                return readPages(page.cursor(),nextLimit,waiting,scan,results);
+            });
     }
     private void rescan(){
         // Restart only the inventory. A fresh read observes the outcome of prior CAS operations.
-        pages=prefetched=null;
+        pages=null;
         checkingStream=false;
         recovery.clear();
         receipts.clear();
         closing.clear();
         history.clear();
         damaged=new LinkedHashMap<>();
+        meter.readback.clear();
         scanned=privateFences=verifiedClosures=0;
         recoveryRevision=-1;
         retryAt=tick+READ_RETRY;
@@ -218,12 +262,7 @@ final class Root implements App {
         try{
             if(pages!=null){
                 if(!pages.isDone())return;
-                var first=pages.join();
-                var results=List.of(first);
-                if(prefetched!=null && readable(first) && first.cursor()>=0){
-                    if(!prefetched.isDone())return;
-                    results=List.of(first,prefetched.join());
-                }
+                var results=pages.join();
                 for(var batch:results){
                     // Only a surviving publication can identify a missing stream.
                     // The signal permits a paced observation, never a write.
@@ -251,7 +290,10 @@ final class Root implements App {
                         }else if(old.phase()==Phase.RECONCILING && Lifecycle.refused(old)){
                             recovery.add(Lifecycle.refuse(row,true));
                         }else if(old.terminal().isPresent()){
-                            if(row.equals(proposed.get(old.run())))verifiedClosures++;
+                            if(row.equals(proposed.get(old.run()))){
+                                verifiedClosures++;
+                                meter.readback.add(old.run());
+                            }
                             var terminal=old.terminal().orElseThrow();
                             if(terminal.owner().orElse(null)==Execution){
                                 for(var key:terminal.effects().receipts())if(!receipts.add(key)){broken=true;return;}
@@ -266,13 +308,16 @@ final class Root implements App {
                 }
                 long next=results.getLast().cursor();
                 if(next>=0){readPage(next);return;}
-                pages=prefetched=null;
+                pages=null;
                 retention.watch(world,mode,history.keySet());
                 startup.verified();
+                meter.inventory();
                 // Consume a verified batch only once. This authorizes settlement
                 // of the next rows, never a retry of an unchanged failed write.
                 if(!proposed.isEmpty() && verifiedClosures==proposed.size()){
                     proposed.clear();
+                    // No old proposal can be matched again after consumption.
+                    meter.credited.clear();
                     verifiedClosures=0;
                     startup.writing=false;
                     if(tick>=startup.until)startup.until=tick+RECOVERY_LIMIT;
@@ -284,19 +329,14 @@ final class Root implements App {
                 var pending=closing.remove();
                 var ack=pending.ack().join();
                 if(!match(pending.row(),ack)||!ack.committed()){rescan();return;}
+                meter.confirm(pending.row().status().run());
+                meter.remaining--;
                 restore(pending.row(),true);
             }
             if(tick>=startup.until && !recovery.isEmpty() && closing.isEmpty()){rescan();return;}
-            while(!recovery.isEmpty() && closing.size()<HOT_LIMIT && tick<startup.until){
-                startup.writing=true;
-                var row=recovery.remove();
-                var prior=proposed.putIfAbsent(row.status().run(),row);
-                if(prior!=null && !row.equals(prior) || proposed.size()>8192){
-                    broken=true;
-                    return;
-                }
-                var ack=startup.save(row,row.revision()-1);
-                closing.add(new Closing(row,ack.toCompletableFuture()));
+            if(!recovery.isEmpty() && closing.size()<HOT_LIMIT && tick<startup.until){
+                Composition.submitRecoveryPage(store,this::enqueueClosures);
+                if(broken)return;
             }
             if(recovery.isEmpty() && closing.isEmpty()){
                 proposed.clear();
@@ -310,11 +350,25 @@ final class Root implements App {
                     reported=seen;
                 }
                 checkAt=tick+READ_RETRY;
+                meter.finish();
                 available=true;
             }
         }catch(RuntimeException ex){
             if(pages!=null)startup.unreadable=true;
             rescan();
+        }
+    }
+    private void enqueueClosures(){
+        while(!recovery.isEmpty() && closing.size()<HOT_LIMIT && tick<startup.until){
+            startup.writing=true;
+            var row=recovery.remove();
+            var prior=proposed.putIfAbsent(row.status().run(),row);
+            if(prior!=null && !row.equals(prior) || proposed.size()>8192){
+                broken=true;
+                return;
+            }
+            var ack=startup.save(row,row.revision()-1);
+            closing.add(new Closing(row,ack.toCompletableFuture()));
         }
     }
     /** Observe only positions that failed the startup inventory. A successful
