@@ -48,7 +48,8 @@ final class Root implements App {
     // Each unresolved save owns a protected status or a private pending-start slot.
     private final List<Run> unresolved=new ArrayList<>(HOT_LIMIT);
     private static final int READ_AHEAD_PAGES=8;
-    private CompletableFuture<List<ReadResult>> pages;
+    private record Scan(CompletableFuture<ReadResult> first,CompletableFuture<List<ReadResult>> ahead){}
+    private Scan pages;
     // Observations never authorize a write, renew a window or change readiness.
     private final StartupMeter meter=new StartupMeter();
     private final class StartupMeter {
@@ -197,32 +198,36 @@ final class Root implements App {
         var waiting=new AtomicBoolean();
         waitingForStream=waiting;
         try{
+            // Completion of the original read is observable before any dependent
+            // callbacks run. A single page must never wait for such a callback.
+            var first=Composition.recoveryPage(store,cursor,HOT_LIMIT,waiting,damaged).toCompletableFuture();
             boolean readAhead=tick<startup.until || checkingStream && cursor!=0 && !startup.writing;
-            int limit=readAhead && Composition.supportsReadAhead(store)?READ_AHEAD_PAGES:1;
-            pages=readPages(cursor,limit,waiting,damaged,new ArrayList<>(limit));
-        }catch(RuntimeException ex){pages=CompletableFuture.failedFuture(ex);}
+            var ahead=readAhead && Composition.supportsReadAhead(store)
+                ?readPages(first,READ_AHEAD_PAGES,waiting,damaged,new ArrayList<>(READ_AHEAD_PAGES)):null;
+            pages=new Scan(first,ahead);
+        }catch(RuntimeException ex){pages=new Scan(CompletableFuture.failedFuture(ex),null);}
     }
     // One outstanding page on the original worker. Keep the buffer local to
     // this scan. Only the host credits observations or issues settlements.
-    private CompletableFuture<List<ReadResult>> readPages(long cursor,int limit,AtomicBoolean waiting,
-            Map<UUID,Snapshot> scan,List<ReadResult> results){
-        return Composition.recoveryPage(store,cursor,HOT_LIMIT,waiting,scan).toCompletableFuture()
-            .thenCompose(page->{
-                results.add(page);
-                if(results.size()>=limit || page==null || !readable(page) || page.cursor()<0
-                        || page.revision()!=results.getFirst().revision())
-                    return CompletableFuture.completedFuture(results);
-                // Only open rows can use deeper read-ahead. Retain the original
-                // bound for restoring answers and receipts, and hand a page of
-                // diagnostics to the host before the next telemetry drain.
-                int nextLimit=limit;
-                if(page.rows().stream().anyMatch(r->r.status().terminal().isPresent()
-                        || r.status().phase()==Phase.FENCED)){
-                    nextLimit=Math.min(limit,recorder==null?2:1);
-                    if(results.size()>=nextLimit)return CompletableFuture.completedFuture(results);
-                }
-                return readPages(page.cursor(),nextLimit,waiting,scan,results);
-            });
+    private CompletableFuture<List<ReadResult>> readPages(CompletableFuture<ReadResult> current,
+            int limit,AtomicBoolean waiting,Map<UUID,Snapshot> scan,List<ReadResult> results){
+        return current.thenCompose(page->{
+            results.add(page);
+            if(results.size()>=limit || page==null || !readable(page) || page.cursor()<0
+                    || page.revision()!=results.getFirst().revision())
+                return CompletableFuture.completedFuture(results);
+            // Only open rows can use deeper read-ahead. Retain the original
+            // bound for restoring answers and receipts, and hand a page of
+            // diagnostics to the host before the next telemetry drain.
+            int nextLimit=limit;
+            if(page.rows().stream().anyMatch(r->r.status().terminal().isPresent()
+                    || r.status().phase()==Phase.FENCED)){
+                nextLimit=Math.min(limit,recorder==null?2:1);
+                if(results.size()>=nextLimit)return CompletableFuture.completedFuture(results);
+            }
+            var next=Composition.recoveryPage(store,page.cursor(),HOT_LIMIT,waiting,scan);
+            return readPages(next.toCompletableFuture(),nextLimit,waiting,scan,results);
+        });
     }
     private void rescan(){
         // Restart only the inventory. A fresh read observes the outcome of prior CAS operations.
@@ -261,8 +266,13 @@ final class Root implements App {
         if(pages!=null && tick>pageBy){startup.unreadable=true;rescan();return;}
         try{
             if(pages!=null){
-                if(!pages.isDone())return;
-                var results=pages.join();
+                if(!pages.first().isDone())return;
+                var first=pages.first().join();
+                List<ReadResult> results;
+                if(pages.ahead()!=null && readable(first) && first.cursor()>=0){
+                    if(!pages.ahead().isDone())return;
+                    results=pages.ahead().join();
+                }else results=List.of(first);
                 for(var batch:results){
                     // Only a surviving publication can identify a missing stream.
                     // The signal permits a paced observation, never a write.
