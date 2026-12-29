@@ -19,7 +19,7 @@ import static cc.platform.Context.scope;
 import static cc.platform.Lifecycle.*;
 
 final class Root implements App {
-    private record Request(List<Component> route,Object input,String operation){}
+    private record Request(List<Component> route,Object input,String operation,Intent structured){}
     private record Entry(Scope scope,Status status){}
     private final UUID world;
     private final Host host;
@@ -557,7 +557,7 @@ final class Root implements App {
             require(envelope.form()!=Form.CHAT||raw.startsWith("@cc "));
             String text=raw.substring(4);
             require(!text.isBlank()&&bytes(text)<=512);
-            return new Request(List.of(Understanding),new Envelope(envelope.form(),text),"freeText");
+            return new Request(List.of(Understanding),new Envelope(envelope.form(),text),"freeText",null);
         }
         String[] parts=raw.split(" ",-1);
         String operation,key="generic";
@@ -604,7 +604,8 @@ final class Root implements App {
             case "strategy" -> List.of(Understanding,Domain,Knowledge,Resolver,Research,Coordination,Execution);
             default -> throw new IllegalArgumentException();
         };
-        return new Request(route,route.getFirst()==Understanding?envelope:new Intent(Form.COMMAND,operation,key,args,false,purpose),operation);
+        var structured=new Intent(Form.COMMAND,operation,key,args,false,purpose);
+        return new Request(route,route.getFirst()==Understanding?envelope:structured,operation,structured);
     }
     private CompletionStage<Submission> reject(PrincipalSource source,Reason why){
         if(recorder!=null)recorder.trace(UUID.randomUUID(),UUID.randomUUID()).rejected(why);
@@ -705,6 +706,7 @@ final class Root implements App {
         final List<Component> route;
         final String operation;
         final Intent command;
+        final Composition.Inspection inspection;
         final Recorder.Trace events=recorder==null?null:recorder.trace(id,trace);
         final List<Stage> stages=new ArrayList<>();
         final CompletableFuture<Submission> submission=new CompletableFuture<>();
@@ -730,6 +732,9 @@ final class Root implements App {
             this.source=source;scope=scope(source,mode);
             route=request.route();value=request.input();operation=request.operation();
             command=graph.handles(value,store)?(Intent)value:null;
+            inspection=mode==Mode.SIMULATION && request.structured()!=null &&
+                (route.contains(Research) || route.getLast()==Coordination)
+                ?new Composition.Inspection(id,generation,scope,request.structured()):null;
         }
         Status current(){
             return phase==Phase.FENCED?fenced(id,trace,stages,deadline-tick,fence):transition(id,trace,phase,stages,deadline-tick,null);
@@ -1229,8 +1234,13 @@ final class Root implements App {
                 Context context=new Context(scope,source.epoch(),id,generation,deadline,
                     new Budget(start,deadline,120),i+1,link,tick,preview);
                 long started=events==null?0:System.nanoTime();
-                executionAttempted=owner==Execution && graph.needsIntent();
                 if(command!=null && !valid(source)){cancel(Reason.AUTHORITY_DENIED);return;}
+                if(preview && waiting==null){
+                    if(inspection==null)throw new IllegalStateException("no dry request");
+                    value=inspection.input(owner,context,value);
+                }
+                // A rejected inspection has not crossed the execution boundary.
+                executionAttempted=owner==Execution && graph.needsIntent();
                 Step<?> step=command!=null ? graph.command(owner,context,value,source,player,store,host)
                     : waiting==null ? graph.invoke(owner,context,value)
                     : graph.continuation(waiting).pollWork(context,waiting);

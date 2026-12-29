@@ -155,6 +155,66 @@ public final class Composition {
         public <T> Step<T> stop(CleanupToken t,Handle<T> h){throw new IllegalStateException("unknown handle");}
         public <T> Step<T> pollCleanup(CleanupToken t,Handle<T> h){throw new IllegalStateException("unknown handle");}
     }
+    /**
+     * The bounded driver mocks give constant replies. Their replies can veto an
+     * inspection but cannot supply a request, a real finding or an actor.
+     * Keep the original structured arguments only for this in-memory run.
+     */
+    static final class Inspection {
+        private final UUID run;
+        private final long generation;
+        private final Scope scope;
+        private final Intent request;
+        private Inventory review;
+
+        Inspection(UUID run,long generation,Scope scope,Intent input){
+            this.run=run;
+            this.generation=generation;
+            this.scope=scope;
+            this.request=new Intent(input.form(),input.operation(),input.key(),input.arguments(),true,input.purpose());
+        }
+
+        private Inventory view(Inventory prior){
+            var subject=prior.scope();
+            if(!prior.simulated() || !subject.simulated() || !subject.intent().simulated() ||
+                    subject.permitted() || !prior.pins().isEmpty() || prior.reply().isPresent() ||
+                    subject.reply().isPresent())throw new IllegalStateException("unsafe preview inventory");
+            var dry=new Scoped(request,scope.domain(),null,false,subject.revision(),true);
+            // Neither a shared record nor a hypothetical search proves a real gap.
+            return new Inventory(dry,false,prior.support(),List.of(),false,false,true);
+        }
+
+        Value input(Component owner,Context context,Object previous){
+            if(!context.preview() || scope.mode()!=Mode.SIMULATION || !scope.equals(context.scope()) ||
+                    !run.equals(context.run()) || generation!=context.generation())
+                throw new IllegalStateException("stale preview");
+            var op=request.operation();
+            if(owner==Component.Research && previous instanceof Resolution r){
+                if(!Set.of("teach","plan","strategy").contains(op) || review!=null || !r.simulated() ||
+                        r.pin().isPresent() || !r.inventory().complete() ||
+                        !(r.route()==Route.RESOLVED && r.reasons().isEmpty() ||
+                          r.route()==Route.MISSING_IMPLEMENTATION && r.reasons().equals(List.of(Reason.KNOWLEDGE_REQUIRED))))
+                    throw new IllegalStateException("ineligible hypothetical review");
+                review=view(r.inventory());
+                return new Resolution(review,Route.MISSING_IMPLEMENTATION,List.of(Reason.KNOWLEDGE_REQUIRED),
+                    Optional.empty(),r.revision(),true);
+            }
+            if(owner==Component.Coordination && previous instanceof Inventory records &&
+                    (op.equals("history") || op.equals("share")))
+                return new Resolution(view(records),Route.RESOLVED,List.of(),Optional.empty(),0,true);
+            if(previous instanceof Assessment result && review!=null && result.simulated() &&
+                    !result.recommend() && result.allowance()==0 && result.evidence()!=null && result.candidate()!=null){
+                Inventory reviewed=review;
+                review=null;
+                if(owner==Component.Coordination && (op.equals("plan") || op.equals("strategy")))
+                    return new Resolution(reviewed,Route.RESOLVED,List.of(),Optional.empty(),0,true);
+                if(owner==Component.Execution && op.equals("teach"))
+                    return new Assignment(context.predecessor(),null,List.of(),0,generation,0,true,true);
+            }
+            throw new IllegalStateException("unexpected preview transfer");
+        }
+    }
+
     static final class Graph {
         private final EnumMap<Component,Object> ports=new EnumMap<>(Component.class);
         private final boolean simulation;
@@ -229,9 +289,9 @@ public final class Composition {
                 case Domain -> ((cc.domain.Domain)port).scope(c,(Intent)input);
                 case Knowledge -> ((cc.knowledge.Knowledge)port).lookup(c,(Scoped)input);
                 case Resolver -> ((cc.resolver.Resolver)port).resolve(c,(Inventory)input);
-                case Research -> ((cc.research.Research)port).evaluate(c,c.preview()?resolution(Route.MISSING_IMPLEMENTATION):(Resolution)input);
-                case Coordination -> ((cc.coordination.Coordination)port).assign(c,c.preview()?resolution(Route.RESOLVED):(Resolution)input);
-                case Execution -> ((cc.execution.Execution)port).execute(c,c.preview()?assignment():(Assignment)input);
+                case Research -> ((cc.research.Research)port).evaluate(c,(Resolution)input);
+                case Coordination -> ((cc.coordination.Coordination)port).assign(c,(Resolution)input);
+                case Execution -> ((cc.execution.Execution)port).execute(c,(Assignment)input);
             };
         }
     }
