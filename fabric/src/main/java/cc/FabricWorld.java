@@ -1,6 +1,16 @@
 package cc;
 
 import java.util.UUID;
+import cc.contract.Tasks.*;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.Container;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.CropBlock;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.npc.villager.Villager;
 
@@ -14,5 +24,72 @@ final class FabricWorld {
             && villager.level()==level && villager.isAlive() && !villager.isRemoved() && !villager.isBaby()
             && player.isWithinEntityInteractionRange(villager,0.0)
             && player.mayInteract(level,villager.blockPosition()) && player.hasLineOfSight(villager);
+    }
+
+    // Validate every address without a chunk load. Never open a menu or generate loot.
+    private static boolean loaded(ServerPlayer player,BlockPos pos){
+        var level=player.level();
+        return level.isInWorldBounds(pos) && level.getWorldBorder().isWithinBounds(pos)
+            && level.getChunkSource().hasChunk(pos.getX()>>4,pos.getZ()>>4);
+    }
+    private static int space(Container inventory,ItemStack item){
+        int capacity=0;
+        for(int i=0;i<inventory.getContainerSize();i++){
+            if(!inventory.canPlaceItem(i,item))continue;
+            var stack=inventory.getItem(i);
+            if(stack.isEmpty() || ItemStack.isSameItemSameComponents(stack,item))
+                capacity+=Math.max(0,inventory.getMaxStackSize(item)-stack.getCount());
+        }
+        return capacity;
+    }
+    private static int distance(Villager actor,BlockPos at){
+        return (int)Math.ceil(actor.distanceToSqr(at.getX()+.5,at.getY()+.5,at.getZ()+.5));
+    }
+    static Observation observe(ServerPlayer player,Read query){
+        var g=query.grant();
+        var level=player.level();
+        if(!level.getServer().isSameThread() || !player.isAlive() || player.isSpectator() || player.isRemoved()
+            || !player.getUUID().equals(g.principal()) || !level.dimension().identifier().toString().equals(g.dimension()))
+            return new Blocked(query,Blocker.ACCESS);
+        if(!(level.getEntity(g.actor()) instanceof Villager actor) || actor.level()!=level ||
+            !actor.isAlive() || actor.isRemoved() || actor.isBaby() || actor.isNoAi())
+            return new Blocked(query,Blocker.ACTOR);
+        if(!loaded(player,actor.blockPosition()) || !player.mayInteract(level,actor.blockPosition()))
+            return new Blocked(query,Blocker.ACCESS);
+        var destination=g.target();
+        var target=new BlockPos(destination.x(),destination.y(),destination.z());
+        if(!loaded(player,target))return new Blocked(query,Blocker.TARGET);
+        if(!player.mayInteract(level,target))return new Blocked(query,Blocker.ACCESS);
+        var first=g.first();
+        var start=new BlockPos(first.x(),first.y(),first.z());
+        for(int i=0;i<g.width();i++)for(int j=0;j<g.depth();j++){
+            var pos=start.offset(i,0,j);
+            if(!loaded(player,pos))return new Blocked(query,Blocker.TARGET);
+            if(!player.mayInteract(level,pos))return new Blocked(query,Blocker.ACCESS);
+        }
+        var id=Identifier.tryParse(g.item());
+        var item=id==null?null:BuiltInRegistries.ITEM.getOptional(id).orElse(null);
+        var cropId=Identifier.tryParse(g.crop());
+        var plant=cropId==null?null:BuiltInRegistries.BLOCK.getOptional(cropId).orElse(null);
+        if(item==null || !(plant instanceof CropBlock crop) || item.getDefaultInstance().isEmpty())
+            return new Blocked(query,Blocker.TARGET);
+        var state=level.getBlockState(target);
+        if(!(state.getBlock() instanceof ChestBlock) || state.getValue(ChestBlock.TYPE)!=ChestType.SINGLE ||
+            !(level.getBlockEntity(target) instanceof ChestBlockEntity chest) ||
+            chest.isRemoved() || chest.isLocked() || chest.getLootTable()!=null)
+            return new Blocked(query,Blocker.TARGET);
+        if(ChestBlock.isChestBlockedAt(level,target))return new Blocked(query,Blocker.REACH);
+        int mature=0,nearest=Integer.MAX_VALUE;
+        for(int i=0;i<g.width();i++)for(int j=0;j<g.depth();j++){
+            var pos=start.offset(i,0,j);
+            var candidate=level.getBlockState(pos);
+            if(candidate.is(crop) && crop.isMaxAge(candidate)){
+                mature++;
+                nearest=Math.min(nearest,distance(actor,pos));
+            }
+        }
+        var stack=item.getDefaultInstance();
+        return new Facts(query,level.getLevelData().getGameTime(),query.context().tick(),mature,
+            space(chest,stack),space(actor.getInventory(),stack),nearest,distance(actor,target));
     }
 }

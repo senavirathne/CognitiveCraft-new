@@ -22,7 +22,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import static java.nio.file.StandardOpenOption.*;
 
-public final class FileStore implements AdmissionStore,cc.contract.Ports.Membership {
+public final class FileStore implements AdmissionStore,cc.contract.Ports.Membership,cc.contract.Tasks.Directory {
+    private volatile TaskDirectory tasks=TaskDirectory.EMPTY;
+    public boolean registered(String key){return tasks.registered(key);}
+    public Optional<cc.contract.Tasks.Grant> lookup(Scope scope,Intent intent){return tasks.lookup(scope,intent);}
     // Closing any descriptor for a POSIX lock file can drop this process's
     // lock, even after a failed overlapping lock attempt. Claim the real
     // directory before opening the channel and release it after close.
@@ -1346,7 +1349,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     try{export=new Export(root,telemetryDirectory);}
                     catch(IOException|RuntimeException e){throw new IllegalArgumentException("invalid telemetry configuration");}
                 }
-                try(var in=new DataInputStream(new ByteArrayInputStream(data))){return uuid(in);}
+                try(var in=new DataInputStream(new ByteArrayInputStream(data))){
+                    var id=uuid(in);
+                    tasks=TaskDirectory.load(root.resolve("tasks.v1"),id);
+                    return id;
+                }
             }
         });
     }

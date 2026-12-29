@@ -32,6 +32,10 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         pin = COMMAND_HANDOFF
         if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
             raise ValueError('missing command ancestor')
+        frozen = task_contracts(git, frozen)
+        pin = TASK_HANDOFF
+        if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
+            raise ValueError('missing task ancestor')
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -56,6 +60,44 @@ def command_contracts(git, base):
     if delta != added | changed or git('diff','--name-only',HANDOFF,SIGNED_PARENT,'--',*base):
         raise ValueError('unexpected protected change')
     return base | added
+
+TASK_PARENT = '2b771c87dd88dba6ec45c614b4b394b33560e82c'
+TASK_HANDOFF = '9506a2a12c66c93dd493623248c3c6751535dad7'
+TASK_CONTRACTS = ('core/src/main/java/cc/contract/Tasks.java',
+                  'core/src/main/java/cc/domain/bootstrapauthority/Contract.java')
+TASK_SOURCES = ('core/src/main/java/cc/adapter/TaskDirectory.java',
+                'core/src/main/java/cc/domain/bootstrapauthority/Real.java')
+
+def task_contracts(git, base):
+    if git('show','-s','--format=%P',TASK_HANDOFF).decode().strip()!=TASK_PARENT:
+        raise ValueError('wrong task contract parent')
+    git('merge-base','--is-ancestor',COMMAND_HANDOFF,TASK_PARENT)
+    if git('diff','--name-only',COMMAND_HANDOFF,TASK_PARENT,'--',*base):
+        raise ValueError('predecessor contract changed')
+    changes={'core/src/main/java/cc/'+name+'.java' for name in
+             ('contract/Ports','contract/Types','execution/Execution')}
+    if set(git('diff','--name-only',TASK_PARENT,TASK_HANDOFF).decode().splitlines())!=changes|set(TASK_CONTRACTS):
+        raise ValueError('unexpected task contract change')
+    return base|set(TASK_CONTRACTS)
+
+def task_registry(root):
+    def prior(path):
+        return json.loads(subprocess.check_output(['git','show',TASK_PARENT+':'+path],cwd=root))
+    inventory=prior('ci/boundaries.json')
+    inventory['contracts'].extend(TASK_CONTRACTS)
+    inventory['implementation'].extend(TASK_SOURCES)
+    if spec()!=inventory:
+        raise ValueError('task source inventory changed')
+    registry=prior('config/registry.json')
+    registry['task_bindings']=[
+        dict(id='1.1.5',name='BootstrapAuthority',path=TASK_SOURCES[1],operation='authorize',binding='REAL'),
+        dict(id='adapter.World',name='World',path='fabric/src/main/java/cc/FabricWorld.java',operation='observe',binding='REAL')]
+    if read('config/registry.json')!=registry:
+        raise ValueError('task binding changed')
+    for entry in registry['task_bindings']:
+        path=root/entry['path']
+        if path.is_symlink() or not path.is_file() or not re.search(r'\b'+entry['operation']+r'\s*\(',path.read_text()):
+            raise ValueError('missing task operation')
 
 def command_registry(root):
     entries = read('config/registry.json')['command_bindings']
@@ -86,6 +128,7 @@ def check():
     if state == 'implementation':
         frozen_contracts(ROOT, 'HEAD', spec()['contracts'], commands=True)
         command_registry(ROOT)
+        task_registry(ROOT)
     for path in actual:
         if '/src/main/' in path:source(path,(ROOT/path).read_text())
     if state!='setup':

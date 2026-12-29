@@ -28,7 +28,9 @@
     "core/src/main/java/cc/domain/actorenrollment/Contract.java",
     "core/src/main/java/cc/domain/disclosure/Contract.java",
     "core/src/main/java/cc/domain/sessionscope/Contract.java",
-    "core/src/main/java/cc/knowledge/publicsurface/Contract.java"
+    "core/src/main/java/cc/knowledge/publicsurface/Contract.java",
+    "core/src/main/java/cc/contract/Tasks.java",
+    "core/src/main/java/cc/domain/bootstrapauthority/Contract.java"
   ],
   "implementation": [
     "core/src/main/java/cc/Root.java",
@@ -66,7 +68,9 @@
     "core/src/main/java/cc/domain/sessionscope/Real.java",
     "core/src/main/java/cc/knowledge/Real.java",
     "core/src/main/java/cc/knowledge/publicsurface/Real.java",
-    "fabric/src/main/java/cc/FabricWorld.java"
+    "fabric/src/main/java/cc/FabricWorld.java",
+    "core/src/main/java/cc/adapter/TaskDirectory.java",
+    "core/src/main/java/cc/domain/bootstrapauthority/Real.java"
   ],
   "setup": [
     "AGENTS.md",

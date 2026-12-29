@@ -515,5 +515,21 @@
       "operation": "read",
       "binding": "REAL"
     }
+  ],
+  "task_bindings": [
+    {
+      "id": "1.1.5",
+      "name": "BootstrapAuthority",
+      "path": "core/src/main/java/cc/domain/bootstrapauthority/Real.java",
+      "operation": "authorize",
+      "binding": "REAL"
+    },
+    {
+      "id": "adapter.World",
+      "name": "World",
+      "path": "fabric/src/main/java/cc/FabricWorld.java",
+      "operation": "observe",
+      "binding": "REAL"
+    }
   ]
 }

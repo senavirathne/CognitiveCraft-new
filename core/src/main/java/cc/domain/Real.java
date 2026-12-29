@@ -19,6 +19,8 @@ public final class Real extends cc.Composition.Immediate implements Domain {
     public Step<Scoped> scope(Context context,Intent input){
         if(input.simulated() || !session.current(context,source))throw new IllegalArgumentException("session");
         var scope=context.scope();
+        if(cc.contract.Tasks.request(input) && members instanceof cc.contract.Tasks.Directory directory)
+            return answer(context,new cc.domain.bootstrapauthority.Real().authorize(context,source,input,members,directory));
         UUID actor=null;
         CommandReply reply=null;
         if(input.purpose() instanceof Enrollment target){

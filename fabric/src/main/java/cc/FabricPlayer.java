@@ -7,7 +7,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
-public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess {
+public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess,cc.contract.Ports.World {
     private final UUID world;
     // Keyed by connection, because respawn replaces the ServerPlayer and hands it the same connection.
     private final Map<ServerGamePacketListenerImpl,PrincipalSource> players=new IdentityHashMap<>();
@@ -24,6 +24,22 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
         if(source!=null)app.disconnect(source);
     }
     PrincipalSource who(ServerPlayer player){return player==null?null:players.get(player.connection);}
+    public Optional<UUID> read(cc.contract.Ports.Query unused){return Optional.empty();}
+    public Step<UUID> apply(cc.contract.Ports.Permit unused,UUID intent){
+        throw new UnsupportedOperationException("no effect authority");
+    }
+    public cc.contract.Tasks.Observation observe(cc.contract.Tasks.Read query){
+        var subject=query.subject();
+        if(subject.world().equals(world))for(var entry:players.entrySet()){
+            if(!entry.getValue().equals(subject))continue;
+            var connection=entry.getKey();
+            var current=connection.getPlayer();
+            if(connection.isAcceptingMessages() && current.connection==connection
+                && current.getUUID().equals(subject.principal()))
+                return FabricWorld.observe(current,query);
+        }
+        return new cc.contract.Tasks.Blocked(query,cc.contract.Tasks.Blocker.ACCESS);
+    }
     public boolean canEnroll(PrincipalSource player,UUID villager){
         for(var entry:players.entrySet()){
             if(!entry.getValue().equals(player))continue;

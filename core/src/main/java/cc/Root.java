@@ -5,6 +5,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.nio.charset.StandardCharsets;
 import cc.contract.Types.*;
+import cc.contract.Tasks;
 import cc.contract.Outcomes.*;
 import cc.contract.Ports.*;
 import cc.platform.Lifecycle;
@@ -1134,31 +1135,68 @@ final class Root implements App {
             due=tick+READ_RETRY;
             return false;
         }
-        void receiveCommand(Object output){
+        // Domain authorizes a read, never an assignment. No observation survives its host turn.
+        CommandReply inspect(Context context,Scoped subject){
+            if(subject.reply().isPresent()){
+                var reply=subject.reply().get();
+                if(subject.actor()!=null || reply.answer()!=Answer.TASK_DENIED && reply.answer()!=Answer.TASK_INVALID)
+                    throw new IllegalStateException("task rejection");
+                return reply;
+            }
+            if(host!=Host.SERVER || subject.actor()==null || !(player instanceof World nativeWorld)
+                    || !(store instanceof Tasks.Directory directory) || !(store instanceof Membership roster))
+                return new CommandReply(Answer.TASK_DENIED);
+            var grant=directory.lookup(scope,command).orElseThrow();
+            if(!grant.matches(scope,subject.actor(),command) ||
+                    !roster.citizens(scope).villagers().equals(List.of(subject.actor())))
+                return new CommandReply(Answer.TASK_DENIED);
+            var query=new Tasks.Read(context,source,command,grant);
+            var observation=nativeWorld.observe(query);
+            if(observation.request()!=query || !valid(source) || context.tick()!=tick ||
+                    context.generation()!=generation || !id.equals(context.run()))
+                throw new IllegalStateException("stale task read");
+            if(observation instanceof Tasks.Blocked blocked)
+                return new CommandReply(switch(blocked.blocker()){
+                    case ACCESS -> Answer.TASK_DENIED;
+                    case ACTOR -> Answer.TASK_ACTOR;
+                    case REACH -> Answer.TASK_REACH;
+                    case TARGET -> Answer.TASK_TARGET;
+                });
+            var facts=(Tasks.Facts)observation;
+            if(facts.mature()<query.quantity())return new CommandReply(Answer.TASK_SUPPLY);
+            if(facts.space()<query.quantity())return new CommandReply(Answer.TASK_SPACE);
+            if(facts.carrying()<1)return new CommandReply(Answer.TASK_CARRY);
+            return new CommandReply(Answer.TASK_OBSERVED);
+        }
+        void receiveCommand(Object output,Context context){
             if(!valid(source)){cancel(Reason.AUTHORITY_DENIED);return;}
             var purpose=command.purpose();
             CommandReply reply;
             if(stages.size()==1 && output instanceof Scoped subject){
                 if(subject.simulated() || subject.permitted() || !command.equals(subject.intent())
                         || !scope.domain().equals(subject.domain()))throw new IllegalStateException("subject");
-                if(route.size()==2){
+                if(purpose==Action.REQUEST){
+                    if(!Tasks.request(command))throw new IllegalStateException("unregistered task");
+                    reply=inspect(context,subject);
+                }else if(route.size()==2){
                     if(subject.actor()!=null || subject.reply().isPresent())throw new IllegalStateException("disclosure");
                     handoffs++;lastProgress=tick;
                     value=subject;
                     due=tick+delay;
                     return;
+                }else{
+                    reply=subject.reply().orElseThrow();
+                    if(purpose instanceof Enrollment target){
+                        if(reply.answer()==Answer.ENROLLED){
+                            if(!target.villager().equals(subject.actor()) || !reply.villagers().equals(List.of(subject.actor())))
+                                throw new IllegalStateException("enrollment target");
+                            if(enrolling.putIfAbsent(subject.actor(),id)!=null)
+                                reply=new CommandReply(Answer.ENROLLMENT_UNAVAILABLE);
+                        }else if(subject.actor()!=null || reply.answer()!=Answer.ENROLLMENT_UNAVAILABLE)
+                            throw new IllegalStateException("enrollment");
+                    }else if(purpose!=Action.CITIZENS || subject.actor()!=null || reply.answer()!=Answer.CITIZENS)
+                        throw new IllegalStateException("listing");
                 }
-                reply=subject.reply().orElseThrow();
-                if(purpose instanceof Enrollment target){
-                    if(reply.answer()==Answer.ENROLLED){
-                        if(!target.villager().equals(subject.actor()) || !reply.villagers().equals(List.of(subject.actor())))
-                            throw new IllegalStateException("enrollment target");
-                        if(enrolling.putIfAbsent(subject.actor(),id)!=null)
-                            reply=new CommandReply(Answer.ENROLLMENT_UNAVAILABLE);
-                    }else if(subject.actor()!=null || reply.answer()!=Answer.ENROLLMENT_UNAVAILABLE)
-                        throw new IllegalStateException("enrollment");
-                }else if(purpose!=Action.CITIZENS || subject.actor()!=null || reply.answer()!=Answer.CITIZENS)
-                    throw new IllegalStateException("listing");
             }else if(stages.size()==2 && output instanceof Inventory result
                     && !result.simulated() && value.equals(result.scope())){
                 reply=result.reply().orElseThrow();
@@ -1285,7 +1323,7 @@ final class Root implements App {
                             Optional.of(owner),binding,effects));
                     }
                 }else if(command!=null && step instanceof Ready<?> ready){
-                    receiveCommand(ready.value());
+                    receiveCommand(ready.value(),context);
                 }else if(step instanceof Ready<?> ready&&mode==Mode.SIMULATION&&ready.value() instanceof Value sample&&sample.simulated()){
                     handoffs++;lastProgress=tick;
                     value=sample;due=tick+delay;

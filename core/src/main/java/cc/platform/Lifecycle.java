@@ -63,9 +63,26 @@ public final class Lifecycle {
                 +(reply.total()>reply.villagers().size()?" (first 16)":"");
             case CATALOG -> "Catalog of request operations: work, organize, teach, address, identity, catalog, plan, history, share, strategy";
             case INFERENCE_UNAVAILABLE -> "Inference unavailable";
+            case TASK_DENIED -> "Task access denied";
+            case TASK_INVALID -> "Task input invalid";
+            case TASK_ACTOR -> "Task actor unavailable";
+            case TASK_TARGET -> "Task target unavailable";
+            case TASK_REACH -> "Task reach unavailable";
+            case TASK_SUPPLY -> "Task supply insufficient";
+            case TASK_SPACE -> "Task destination full";
+            case TASK_CARRY -> "Task carrier full";
+            case TASK_OBSERVED -> "Task observed, execution unavailable";
         };
-        var terminal=reply.answer()==Answer.ENROLLMENT_UNAVAILABLE
-            ?end(Shell.REFUSED,Reason.AUTHORITY_DENIED,stages):end(Shell.ANSWERED,Reason.NONE,stages);
+        var reason=switch(reply.answer()){
+            case ENROLLMENT_UNAVAILABLE,TASK_DENIED -> Reason.AUTHORITY_DENIED;
+            case TASK_INVALID -> Reason.REQUEST_INVALID;
+            case TASK_ACTOR -> Reason.ACTOR_UNAVAILABLE;
+            case TASK_TARGET,TASK_REACH -> Reason.TARGET_UNAVAILABLE;
+            case TASK_SUPPLY -> Reason.RESOURCE_MISSING;
+            case TASK_SPACE,TASK_CARRY -> Reason.STORAGE_LIMIT_REACHED;
+            default -> Reason.NONE;
+        };
+        var terminal=reason==Reason.NONE?end(Shell.ANSWERED,reason,stages):end(Shell.REFUSED,reason,stages);
         var row=status(text,run,trace,Phase.CLOSED,stages,left,terminal);
         return new Status(run,trace,row.phase(),stages,row.remaining(),row.terminal(),row.message(),Optional.of(reply));
     }

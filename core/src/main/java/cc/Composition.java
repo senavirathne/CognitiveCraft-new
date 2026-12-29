@@ -264,8 +264,10 @@ public final class Composition {
             return port;
         }
         boolean handles(Object input,Storage storage){
-            return !simulation && storage instanceof FileStore && input instanceof Intent intent
-                && intent.purpose()!=Action.REQUEST && !(intent.purpose() instanceof Naming);
+            if(simulation || !(storage instanceof FileStore files) || !(input instanceof Intent intent))return false;
+            if(intent.purpose()==Action.REQUEST)
+                return cc.contract.Tasks.request(intent) && files.registered(intent.key());
+            return !(intent.purpose() instanceof Naming);
         }
         Step<?> command(Component owner,Context context,Object value,PrincipalSource source,
                         Player player,Storage storage,Host host){
