@@ -36,6 +36,10 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         pin = TASK_HANDOFF
         if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
             raise ValueError('missing task ancestor')
+        frozen = lookup_contracts(git, frozen)
+        pin = LOOKUP_HANDOFF
+        if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
+            raise ValueError('missing lookup ancestor')
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -80,24 +84,79 @@ def task_contracts(git, base):
         raise ValueError('unexpected task contract change')
     return base|set(TASK_CONTRACTS)
 
+
+LOOKUP_PARENT = '481990935a808933440126546a905ba93bad18d1'
+LOOKUP_HANDOFF = '516dbd7ad2e4c4e6754f5cb00fd8a52e97f084bc'
+LOOKUP_CONTRACTS = ('core/src/main/java/cc/contract/Lookup.java',
+ 'core/src/main/java/cc/knowledge/artifactstore/Contract.java',
+ 'core/src/main/java/cc/knowledge/exactlookup/Contract.java',
+ 'core/src/main/java/cc/knowledge/inventoryfence/Contract.java',
+ 'core/src/main/java/cc/knowledge/compatibilitycheck/Contract.java',
+ 'core/src/main/java/cc/resolver/candidatefacts/Contract.java',
+ 'core/src/main/java/cc/resolver/pinchoice/Contract.java',
+ 'core/src/main/java/cc/resolver/routedecision/Contract.java')
+LOOKUP_SOURCES = ('core/src/main/java/cc/resolver/Real.java',
+ 'core/src/main/java/cc/knowledge/artifactstore/Real.java',
+ 'core/src/main/java/cc/knowledge/exactlookup/Real.java',
+ 'core/src/main/java/cc/knowledge/inventoryfence/Real.java',
+ 'core/src/main/java/cc/knowledge/compatibilitycheck/Real.java',
+ 'core/src/main/java/cc/resolver/candidatefacts/Real.java',
+ 'core/src/main/java/cc/resolver/pinchoice/Real.java',
+ 'core/src/main/java/cc/resolver/routedecision/Real.java')
+LOOKUP_OWNERS = (('1.3', 'Knowledge', 'lookup'),
+ ('1.4', 'Resolver', 'resolve'),
+ ('1.3.4', 'ArtifactStore', 'read'),
+ ('1.3.5', 'ExactLookup', 'lookup'),
+ ('1.3.2', 'InventoryFence', 'inspect'),
+ ('1.3.6', 'CompatibilityCheck', 'check'),
+ ('1.4.1', 'CandidateFacts', 'assess'),
+ ('1.4.2', 'PinChoice', 'select'),
+ ('1.4.3', 'RouteDecision', 'decide'))
+
+def lookup_contracts(git, base):
+    if git('show','-s','--format=%P',LOOKUP_HANDOFF).decode().strip()!=LOOKUP_PARENT:
+        raise ValueError('wrong lookup contract parent')
+    git('merge-base','--is-ancestor',TASK_HANDOFF,LOOKUP_PARENT)
+    if git('diff','--name-only',TASK_HANDOFF,LOOKUP_PARENT,'--',*base):
+        raise ValueError('previous task contract changed')
+    changes={'core/src/main/java/cc/'+name+'.java' for name in
+             ('contract/Types','knowledge/Knowledge','resolver/Resolver')}
+    if set(git('diff','--name-only',LOOKUP_PARENT,LOOKUP_HANDOFF).decode().splitlines())!=changes|set(LOOKUP_CONTRACTS):
+        raise ValueError('unexpected lookup contract change')
+    return base|set(LOOKUP_CONTRACTS)
+
 def task_registry(root):
     def prior(path):
         return json.loads(subprocess.check_output(['git','show',TASK_PARENT+':'+path],cwd=root))
     inventory=prior('ci/boundaries.json')
     inventory['contracts'].extend(TASK_CONTRACTS)
     inventory['implementation'].extend(TASK_SOURCES)
+    if inventory!=json.loads(subprocess.check_output(['git','show',LOOKUP_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong task predecessor inventory')
+    inventory['contracts'].extend(LOOKUP_CONTRACTS)
+    inventory['implementation'].extend(LOOKUP_SOURCES)
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')
     registry['task_bindings']=[
         dict(id='1.1.5',name='BootstrapAuthority',path=TASK_SOURCES[1],operation='authorize',binding='REAL'),
         dict(id='adapter.World',name='World',path='fabric/src/main/java/cc/FabricWorld.java',operation='observe',binding='REAL')]
+    if registry!=json.loads(subprocess.check_output(['git','show',LOOKUP_PARENT+':config/registry.json'],cwd=root)):
+        raise ValueError('wrong task predecessor bindings')
+    sources=('core/src/main/java/cc/knowledge/Real.java',*LOOKUP_SOURCES)
+    registry['lookup_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
+        for path,(id,name,operation) in zip(sources,LOOKUP_OWNERS,strict=True)]
     if read('config/registry.json')!=registry:
         raise ValueError('task binding changed')
-    for entry in registry['task_bindings']:
+    for entry in registry['task_bindings']+registry['lookup_bindings']:
         path=root/entry['path']
         if path.is_symlink() or not path.is_file() or not re.search(r'\b'+entry['operation']+r'\s*\(',path.read_text()):
             raise ValueError('missing task operation')
+
+    for entry in registry['lookup_bindings'][:2]:
+        body=(root/entry['path']).read_text()
+        if not re.search(r'\b'+entry['operation']+r'\(Context context,\s*Lookup\.',body):
+            raise ValueError('missing lookup receiver')
 
 def command_registry(root):
     entries = read('config/registry.json')['command_bindings']

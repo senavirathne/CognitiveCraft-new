@@ -30,7 +30,15 @@
     "core/src/main/java/cc/domain/sessionscope/Contract.java",
     "core/src/main/java/cc/knowledge/publicsurface/Contract.java",
     "core/src/main/java/cc/contract/Tasks.java",
-    "core/src/main/java/cc/domain/bootstrapauthority/Contract.java"
+    "core/src/main/java/cc/domain/bootstrapauthority/Contract.java",
+    "core/src/main/java/cc/contract/Lookup.java",
+    "core/src/main/java/cc/knowledge/artifactstore/Contract.java",
+    "core/src/main/java/cc/knowledge/exactlookup/Contract.java",
+    "core/src/main/java/cc/knowledge/inventoryfence/Contract.java",
+    "core/src/main/java/cc/knowledge/compatibilitycheck/Contract.java",
+    "core/src/main/java/cc/resolver/candidatefacts/Contract.java",
+    "core/src/main/java/cc/resolver/pinchoice/Contract.java",
+    "core/src/main/java/cc/resolver/routedecision/Contract.java"
   ],
   "implementation": [
     "core/src/main/java/cc/Root.java",
@@ -70,7 +78,15 @@
     "core/src/main/java/cc/knowledge/publicsurface/Real.java",
     "fabric/src/main/java/cc/FabricWorld.java",
     "core/src/main/java/cc/adapter/TaskDirectory.java",
-    "core/src/main/java/cc/domain/bootstrapauthority/Real.java"
+    "core/src/main/java/cc/domain/bootstrapauthority/Real.java",
+    "core/src/main/java/cc/resolver/Real.java",
+    "core/src/main/java/cc/knowledge/artifactstore/Real.java",
+    "core/src/main/java/cc/knowledge/exactlookup/Real.java",
+    "core/src/main/java/cc/knowledge/inventoryfence/Real.java",
+    "core/src/main/java/cc/knowledge/compatibilitycheck/Real.java",
+    "core/src/main/java/cc/resolver/candidatefacts/Real.java",
+    "core/src/main/java/cc/resolver/pinchoice/Real.java",
+    "core/src/main/java/cc/resolver/routedecision/Real.java"
   ],
   "setup": [
     "AGENTS.md",

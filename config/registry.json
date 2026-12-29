@@ -531,5 +531,70 @@
       "operation": "observe",
       "binding": "REAL"
     }
+  ],
+  "lookup_bindings": [
+    {
+      "id": "1.3",
+      "name": "Knowledge",
+      "path": "core/src/main/java/cc/knowledge/Real.java",
+      "operation": "lookup",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.4",
+      "name": "Resolver",
+      "path": "core/src/main/java/cc/resolver/Real.java",
+      "operation": "resolve",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.3.4",
+      "name": "ArtifactStore",
+      "path": "core/src/main/java/cc/knowledge/artifactstore/Real.java",
+      "operation": "read",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.3.5",
+      "name": "ExactLookup",
+      "path": "core/src/main/java/cc/knowledge/exactlookup/Real.java",
+      "operation": "lookup",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.3.2",
+      "name": "InventoryFence",
+      "path": "core/src/main/java/cc/knowledge/inventoryfence/Real.java",
+      "operation": "inspect",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.3.6",
+      "name": "CompatibilityCheck",
+      "path": "core/src/main/java/cc/knowledge/compatibilitycheck/Real.java",
+      "operation": "check",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.4.1",
+      "name": "CandidateFacts",
+      "path": "core/src/main/java/cc/resolver/candidatefacts/Real.java",
+      "operation": "assess",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.4.2",
+      "name": "PinChoice",
+      "path": "core/src/main/java/cc/resolver/pinchoice/Real.java",
+      "operation": "select",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.4.3",
+      "name": "RouteDecision",
+      "path": "core/src/main/java/cc/resolver/routedecision/Real.java",
+      "operation": "decide",
+      "binding": "REAL"
+    }
   ]
 }

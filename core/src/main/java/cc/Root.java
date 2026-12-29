@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.nio.charset.StandardCharsets;
 import cc.contract.Types.*;
 import cc.contract.Tasks;
+import cc.contract.Lookup;
 import cc.contract.Outcomes.*;
 import cc.contract.Ports.*;
 import cc.platform.Lifecycle;
@@ -1136,7 +1137,7 @@ final class Root implements App {
             return false;
         }
         // Domain authorizes a read, never an assignment. No observation survives its host turn.
-        CommandReply inspect(Context context,Scoped subject){
+        Object inspect(Context context,Scoped subject){
             if(subject.reply().isPresent()){
                 var reply=subject.reply().get();
                 if(subject.actor()!=null || reply.answer()!=Answer.TASK_DENIED && reply.answer()!=Answer.TASK_INVALID)
@@ -1166,7 +1167,54 @@ final class Root implements App {
             if(facts.mature()<query.quantity())return new CommandReply(Answer.TASK_SUPPLY);
             if(facts.space()<query.quantity())return new CommandReply(Answer.TASK_SPACE);
             if(facts.carrying()<1)return new CommandReply(Answer.TASK_CARRY);
-            return new CommandReply(Answer.TASK_OBSERVED);
+            return new Lookup.Request(query,stages.getFirst());
+        }
+        void forward(Object next){
+            handoffs++;lastProgress=tick;
+            value=next;
+            due=tick+delay;
+        }
+        Lookup.Input current(Context context,Lookup.View view){
+            var request=view.request();
+            var original=request.authorized();
+            var catalog=((cc.adapter.FileStore)store).catalog();
+            if(!catalog.authorized(request) || view.fault()==Reason.AUTHORITY_DENIED)
+                return new Lookup.Input(view,stages.getLast(),view.revision(),false,graph.support(),Optional.empty());
+            long revision=catalog.revision();
+            if(view.fault()!=Reason.NONE || revision!=view.revision())
+                return new Lookup.Input(view,stages.getLast(),revision,true,graph.support(),Optional.empty());
+            // Renew the Domain read in its original scope. The enclosing resolver
+            // retains the actual third sequence and Knowledge output link.
+            var first=original.context();
+            var fresh=new Context(scope,source.epoch(),id,generation,deadline,context.budget(),
+                first.sequence(),first.predecessor(),tick,false);
+            var query=new Tasks.Read(fresh,source,command,original.grant());
+            var observation=((World)player).observe(query);
+            if(observation.request()!=query || !valid(source) || context.tick()!=tick ||
+                !catalog.authorized(request))throw new IllegalStateException("stale renewed observation");
+            return new Lookup.Input(view,stages.getLast(),catalog.revision(),true,graph.support(),Optional.of(observation));
+        }
+        CommandReply resolved(Lookup.Decision decision){
+            return new CommandReply(switch(decision.route()){
+                case RESOLVED -> Answer.LOOKUP_KNOWN;
+                case MISSING_IMPLEMENTATION -> Answer.LOOKUP_MISSING;
+                case INCOMPATIBLE -> Answer.LOOKUP_INCOMPATIBLE;
+                case UNAUTHORIZED -> Answer.LOOKUP_DENIED;
+                case UNSUPPORTED_RUNTIME -> Answer.LOOKUP_UNSUPPORTED;
+                case NEEDS_PLANNING -> Answer.LOOKUP_PLANNING;
+                case BLOCKED -> switch(decision.reason()){
+                    case STORAGE_UNAVAILABLE,ARTIFACT_INVALID -> Answer.LOOKUP_UNAVAILABLE;
+                    case STALE_OBSERVATION -> Answer.LOOKUP_STALE;
+                    case ACTOR_UNAVAILABLE -> Answer.LOOKUP_ACTOR;
+                    case TARGET_UNAVAILABLE -> Answer.LOOKUP_TARGET;
+                    case TARGET_INVALID -> Answer.LOOKUP_REACH;
+                    case RESOURCE_MISSING -> Answer.LOOKUP_SUPPLY;
+                    case STORAGE_LIMIT_REACHED -> decision.input().observation().orElseThrow()
+                        instanceof Tasks.Facts facts && facts.space()<facts.request().quantity()
+                        ? Answer.LOOKUP_SPACE:Answer.LOOKUP_CARRY;
+                    default -> Answer.LOOKUP_BLOCKED;
+                };
+            });
         }
         void receiveCommand(Object output,Context context){
             if(!valid(source)){cancel(Reason.AUTHORITY_DENIED);return;}
@@ -1177,7 +1225,9 @@ final class Root implements App {
                         || !scope.domain().equals(subject.domain()))throw new IllegalStateException("subject");
                 if(purpose==Action.REQUEST){
                     if(!Tasks.request(command))throw new IllegalStateException("unregistered task");
-                    reply=inspect(context,subject);
+                    var checked=inspect(context,subject);
+                    if(checked instanceof Lookup.Request){forward(checked);return;}
+                    reply=(CommandReply)checked;
                 }else if(route.size()==2){
                     if(subject.actor()!=null || subject.reply().isPresent())throw new IllegalStateException("disclosure");
                     handoffs++;lastProgress=tick;
@@ -1197,6 +1247,12 @@ final class Root implements App {
                     }else if(purpose!=Action.CITIZENS || subject.actor()!=null || reply.answer()!=Answer.CITIZENS)
                         throw new IllegalStateException("listing");
                 }
+            }else if(stages.size()==2 && output instanceof Lookup.View view &&
+                    purpose==Action.REQUEST && view.request()==value && view.context()==context){
+                forward(view);return;
+            }else if(stages.size()==3 && output instanceof Lookup.Decision decision &&
+                    purpose==Action.REQUEST && decision.input()==value){
+                reply=resolved(decision);
             }else if(stages.size()==2 && output instanceof Inventory result
                     && !result.simulated() && value.equals(result.scope())){
                 reply=result.reply().orElseThrow();
@@ -1279,6 +1335,7 @@ final class Root implements App {
                 }
                 // A rejected inspection has not crossed the execution boundary.
                 executionAttempted=owner==Execution && graph.needsIntent();
+                if(command!=null && owner==Resolver && value instanceof Lookup.View view)value=current(context,view);
                 Step<?> step=command!=null ? graph.command(owner,context,value,source,player,store,host)
                     : waiting==null ? graph.invoke(owner,context,value)
                     : graph.continuation(waiting).pollWork(context,waiting);

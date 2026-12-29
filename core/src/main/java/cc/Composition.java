@@ -4,6 +4,7 @@ import java.nio.file.Path;
 import java.util.*;
 import cc.contract.Ports.*;
 import cc.contract.Continuation;
+import cc.contract.Lookup;
 import cc.contract.Types.*;
 import cc.contract.Outcomes.*;
 import cc.platform.Lifecycle;
@@ -263,6 +264,11 @@ public final class Composition {
                 throw new IllegalStateException("no continuation");
             return port;
         }
+        Lookup.Support support(){
+            // A new executor must independently establish its capability envelope.
+            return ports.get(Execution) instanceof cc.execution.Unavailable
+                ? Lookup.Support.ABSENT : Lookup.Support.UNKNOWN;
+        }
         boolean handles(Object input,Storage storage){
             if(simulation || !(storage instanceof FileStore files) || !(input instanceof Intent intent))return false;
             if(intent.purpose()==Action.REQUEST)
@@ -271,6 +277,12 @@ public final class Composition {
         }
         Step<?> command(Component owner,Context context,Object value,PrincipalSource source,
                         Player player,Storage storage,Host host){
+            if(!simulation && !context.preview() && host==Host.SERVER && storage instanceof FileStore files){
+                if(owner==Knowledge && value instanceof Lookup.Request request)
+                    return new cc.knowledge.Real(files.catalog()).lookup(context,request);
+                if(owner==Resolver && value instanceof Lookup.Input input)
+                    return new cc.resolver.Real().resolve(context,input);
+            }
             requireReal((Value)value);
             if(simulation || context.preview())throw new IllegalArgumentException("command mode");
             return switch(owner){

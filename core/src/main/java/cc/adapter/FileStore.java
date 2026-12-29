@@ -23,6 +23,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import static java.nio.file.StandardOpenOption.*;
 
 public final class FileStore implements AdmissionStore,cc.contract.Ports.Membership,cc.contract.Tasks.Directory {
+    private volatile cc.knowledge.artifactstore.Contract catalog;
+    public cc.knowledge.artifactstore.Contract catalog(){return Objects.requireNonNull(catalog);}
     private volatile TaskDirectory tasks=TaskDirectory.EMPTY;
     public boolean registered(String key){return tasks.registered(key);}
     public Optional<cc.contract.Tasks.Grant> lookup(Scope scope,Intent intent){return tasks.lookup(scope,intent);}
@@ -181,12 +183,13 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         boolean command=commandResult(status);
         if(command){
             if(!canonical(row.scope()) || row.revision()!=2 || status.phase()!=Phase.CLOSED ||
-                    status.terminal().isEmpty() || status.stages().isEmpty() || status.stages().size()>2)
+                    status.terminal().isEmpty() || status.stages().isEmpty() || status.stages().size()>3)
                 throw new IOException("command shape");
             if(status.reply().isPresent()){
                 var reply=status.reply().get();
                 boolean metadata=reply.answer()==Answer.CATALOG || reply.answer()==Answer.INFERENCE_UNAVAILABLE;
-                if(reply.total()>MAX_RUNS || metadata!=(status.stages().size()==2) ||
+                boolean resolution=reply.answer().name().startsWith("LOOKUP_");
+                if(reply.total()>MAX_RUNS || status.stages().size()!=(resolution?3:metadata?2:1) ||
                         !status.equals(Lifecycle.command(status.run(),status.trace(),status.stages(),status.remaining(),reply)))
                     throw new IOException("command answer");
             }else{
@@ -200,7 +203,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         for(var step:status.stages()){
             if(step.sequence()!=++sequence || step.version()!=(command?2:1) || step.binding()!=binding ||
                     command && (step.previewOnly() || !"command".equals(step.code()) ||
-                        step.owner()!=(sequence==1?Component.Domain:Component.Knowledge)) ||
+                        step.owner()!=(sequence==1?Component.Domain:sequence==2?Component.Knowledge:Component.Resolver)) ||
                     !previous.equals(step.predecessor()) || !outputs.add(step.output()))throw new IOException();
             previous=step.output();
         }
@@ -1352,6 +1355,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 try(var in=new DataInputStream(new ByteArrayInputStream(data))){
                     var id=uuid(in);
                     tasks=TaskDirectory.load(root.resolve("tasks.v1"),id);
+                    catalog=new cc.knowledge.artifactstore.Real(root,id,tasks,this);
                     return id;
                 }
             }
