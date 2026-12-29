@@ -32,7 +32,11 @@ public final class Ports {
     public interface Clock { long tick(); }
     public record Query(UUID actor,long revision) {}
     public record Permit(UUID actor,UUID intent) {}
+    /** A native provider supplies a single-turn observation only after scope validation. */
     public interface World {
+        default Tasks.Observation observe(Tasks.Read request){
+            return new Tasks.Blocked(request,Tasks.Blocker.TARGET);
+        }
         Optional<UUID> read(Query query);
         Step<UUID> apply(Permit permit, UUID intent);
     }

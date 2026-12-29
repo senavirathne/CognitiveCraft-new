@@ -67,7 +67,8 @@ public final class Types {
             this(form,operation,key,arguments,simulated,Action.REQUEST);
         }
     }
-    public enum Answer { ENROLLED, ENROLLMENT_UNAVAILABLE, CITIZENS, CATALOG, INFERENCE_UNAVAILABLE }
+    public enum Answer { ENROLLED, ENROLLMENT_UNAVAILABLE, CITIZENS, CATALOG, INFERENCE_UNAVAILABLE,
+        TASK_DENIED,TASK_INVALID,TASK_ACTOR,TASK_TARGET,TASK_REACH,TASK_SUPPLY,TASK_SPACE,TASK_CARRY,TASK_OBSERVED }
     public record CommandReply(Answer answer,List<UUID> villagers,int total) {
         public CommandReply {
             Objects.requireNonNull(answer);
