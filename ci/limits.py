@@ -268,7 +268,7 @@ def harvest_contracts(git, base):
     return base|set(HARVEST_CONTRACTS)
 
 PICKUP_PARENT = 'd1fe089a323ffc777fdd21ca37208d8b7cddd9da'
-PICKUP_HANDOFF = 'cd0e003aeef0441f61daa82fa6e5310f098263f0'
+PICKUP_HANDOFF = 'c208d3a34b829db278b7c31048a06d06904c98fe'
 PICKUP_CONTRACTS = ('core/src/main/java/cc/execution/pickup/Contract.java', 'core/src/main/java/cc/execution/inventoryread/Contract.java',
     'core/src/main/java/cc/execution/custodyledger/Contract.java')
 PICKUP_SOURCES = ('core/src/main/java/cc/execution/pickup/Real.java', 'core/src/main/java/cc/adapter/PickupCodec.java', 'fabric/src/main/java/cc/FabricPickup.java',
