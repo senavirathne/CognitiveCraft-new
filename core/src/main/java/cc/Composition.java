@@ -333,9 +333,11 @@ public final class Composition {
                     if(!current(plan,files))throw new IllegalArgumentException("superseded plan");
                     return new ReadAssignment(owner).acquire(context,plan,leases);
                 }
-                if(owner==Execution && value instanceof Cells.Claim claim && player instanceof World world)
-                    return new cc.execution.irinterpreter.Real(c->leases.held(c) && current(c.plan(),files))
-                        .execute(context,claim,world);
+                if(owner==Execution && value instanceof Cells.Claim claim && player instanceof World world){
+                    var interpreter=new cc.execution.irinterpreter.Real(c->leases.held(c) && current(c.plan(),files));
+                    return claim.plan().program().readsInventory()
+                        ?interpreter.readInventory(context,claim,world):interpreter.execute(context,claim,world);
+                }
                 if(owner==Knowledge && value instanceof Lookup.Request request)
                     return new cc.knowledge.Real(files.catalog()).lookup(context,request);
                 if(owner==Resolver && value instanceof Lookup.Input input)

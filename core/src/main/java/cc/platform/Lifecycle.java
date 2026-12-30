@@ -63,8 +63,18 @@ public final class Lifecycle {
         var p=result.point();
         return state+" at "+p.x()+" "+p.y()+" "+p.z();
     }
+    private static String inventory(CommandReply reply){
+        var result=reply.inventory().orElseThrow();
+        var item=result.item();
+        var actor=result.actorInventory();
+        var destination=result.destinationInventory();
+        return "Inventory observed for "+item+". Actor stock "+actor.stock(item)+", room "+actor.room(item)
+            +". Destination stock "+destination.stock(item)+", room "+destination.room(item)+".";
+    }
     public static Status command(UUID run,UUID trace,List<Stage> stages,long left,CommandReply reply){
         String text=switch(reply.answer()){
+            case INVENTORY_READ -> inventory(reply);
+            case INVENTORY_REFUSED -> "Inventory unavailable";
             case PICKED_UP -> "Collected one item, delivery pending";
             case PICKUP_REFUSED -> "Crop harvested, collection unavailable";
             case HARVESTED -> "Crop harvested";
@@ -109,7 +119,7 @@ public final class Lifecycle {
             case LOOKUP_CARRY -> "Task carrier full";
         };
         var reason=switch(reply.answer()){
-            case PICKUP_REFUSED,HARVEST_REFUSED,MOVE_STOPPED,CELL_REFUSED -> Reason.TARGET_UNAVAILABLE;
+            case PICKUP_REFUSED,HARVEST_REFUSED,MOVE_STOPPED,CELL_REFUSED,INVENTORY_REFUSED -> Reason.TARGET_UNAVAILABLE;
             case CELL_NO_MODEL -> Reason.MODEL_UNAVAILABLE;
             case LOOKUP_UNAVAILABLE -> Reason.STORAGE_UNAVAILABLE;
             case LOOKUP_INVALID -> Reason.ARTIFACT_INVALID;

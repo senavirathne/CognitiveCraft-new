@@ -1,0 +1,115 @@
+package cc;
+
+import cc.execution.inventoryread.Contract;
+import cc.execution.inventoryread.Contract.Reference;
+import cc.execution.inventoryread.Contract.Slot;
+import cc.execution.inventoryread.Contract.SlotInfo;
+import cc.execution.inventoryread.Contract.Slots;
+import cc.execution.inventoryread.Contract.Ticket;
+import cc.execution.inventoryread.Contract.View;
+import java.util.ArrayList;
+import java.util.Optional;
+import java.util.function.BooleanSupplier;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.Container;
+import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.ChestBlock;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.state.properties.ChestType;
+
+final class FabricInventoryRead {
+    private FabricInventoryRead() {}
+
+    private record Loaded(Villager actor, Container carried, ChestBlockEntity chest) {
+        boolean sameObjects(Loaded other) {
+            return actor == other.actor && carried == other.carried && chest == other.chest;
+        }
+    }
+
+    static Optional<Reference> bind(ServerPlayer player, Ticket ticket, BooleanSupplier connected) {
+        var level = player.level();
+        var loaded = locate(player, ticket, connected);
+        if (loaded.isEmpty()) return Optional.empty();
+
+        var id = Identifier.tryParse(ticket.read().grant().item());
+        var item = id == null ? null : BuiltInRegistries.ITEM.getOptional(id).orElse(null);
+        if (item == null) return Optional.empty();
+        var requested = item.getDefaultInstance();
+        if (requested.isEmpty()) return Optional.empty();
+        var original = loaded.get();
+        var tick = level.getServer().getTickCount();
+        var revision = level.getLevelData().getGameTime();
+        return sample(ticket, original, requested, revision).map(before -> () -> {
+            if (!level.getServer().isSameThread() || player.level() != level ||
+                level.getServer().getTickCount() != tick ||
+                level.getLevelData().getGameTime() != revision)
+                return Optional.empty();
+            return locate(player, ticket, connected).filter(original::sameObjects)
+                .flatMap(current -> sample(ticket, current, requested, revision)).filter(before::equals);
+        });
+    }
+
+    private static Optional<Loaded> locate(ServerPlayer player, Ticket ticket, BooleanSupplier connected) {
+        var level = player.level();
+        var grant = ticket.read().grant();
+        if (!level.getServer().isSameThread() || !connected.getAsBoolean() ||
+            !player.isAlive() || player.isRemoved() || player.isSpectator() ||
+            !player.getUUID().equals(grant.principal()) ||
+            !level.dimension().identifier().toString().equals(grant.dimension()))
+            return Optional.empty();
+
+        if (!(level.getEntity(grant.actor()) instanceof Villager actor) || actor.level() != level ||
+            !actor.getUUID().equals(grant.actor()) || !actor.isAlive() || actor.isRemoved() ||
+            actor.isBaby() || actor.isNoAi() ||
+            !FabricWorld.loaded(player, actor.blockPosition()) ||
+            !player.mayInteract(level, actor.blockPosition()))
+            return Optional.empty();
+
+        var at = grant.target();
+        var pos = new BlockPos(at.x(), at.y(), at.z());
+        if (!FabricWorld.loaded(player, pos) || !player.mayInteract(level, pos))
+            return Optional.empty();
+        var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null) return Optional.empty();
+        var state = chunk.getBlockState(pos);
+        // Even CHECK can promote pending block entity data. Only inspect an existing live object.
+        if (!(state.getBlock() instanceof ChestBlock) || state.getValue(ChestBlock.TYPE) != ChestType.SINGLE ||
+            !(chunk.getBlockEntities().get(pos) instanceof ChestBlockEntity chest) ||
+            chest.getLevel() != level || !chest.getBlockPos().equals(pos) ||
+            chest.isRemoved() || chest.isLocked() ||
+            chest.getLootTable() != null || ChestBlock.isChestBlockedAt(level, pos))
+            return Optional.empty();
+
+        return Optional.of(new Loaded(actor, actor.getInventory(), chest));
+    }
+
+    private static Optional<View> sample(Ticket ticket, Loaded loaded, ItemStack requested, long revision) {
+        var actor = slots(loaded.carried(), requested, Contract.ACTOR_SLOTS);
+        if (actor.isEmpty()) return Optional.empty();
+        return slots(loaded.chest(), requested, Contract.DESTINATION_SLOTS)
+            .map(destination -> new View(ticket, revision, actor.get(), destination));
+    }
+
+    private static Optional<Slots> slots(Container inventory, ItemStack requested, int size) {
+        var limit = inventory.getMaxStackSize(requested);
+        if (inventory.getContainerSize() != size || limit < 0 || limit > 99)
+            return Optional.empty();
+        var slots = new ArrayList<SlotInfo>(size);
+        for (int index = 0; index < size; index++) {
+            var item = inventory.getItem(index);
+            var slot = new Slot("", 0);
+            if (!item.isEmpty()) {
+                if (item.getCount() > 99 ||
+                    !ItemStack.isSameItemSameComponents(item, item.getItem().getDefaultInstance()))
+                    return Optional.empty();
+                slot = new Slot(BuiltInRegistries.ITEM.getKey(item.getItem()).toString(), item.getCount());
+            }
+            slots.add(new SlotInfo(slot, inventory.canPlaceItem(index, requested), limit));
+        }
+        return Optional.of(new Slots(slots));
+    }
+}

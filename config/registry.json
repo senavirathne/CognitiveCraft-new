@@ -725,5 +725,28 @@
       "operation": "perform",
       "binding": "REAL"
     }
+  ],
+  "inventory_read_bindings": [
+    {
+      "id": "1.7.10",
+      "name": "InventoryRead",
+      "path": "core/src/main/java/cc/execution/inventoryread/Real.java",
+      "operation": "read",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.7.4",
+      "name": "IRInterpreter",
+      "path": "core/src/main/java/cc/execution/irinterpreter/Real.java",
+      "operation": "readInventory",
+      "binding": "REAL"
+    },
+    {
+      "id": "adapter.World",
+      "name": "World",
+      "path": "fabric/src/main/java/cc/FabricInventoryRead.java",
+      "operation": "bind",
+      "binding": "REAL"
+    }
   ]
 }

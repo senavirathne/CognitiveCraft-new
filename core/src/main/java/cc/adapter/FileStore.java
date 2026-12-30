@@ -91,6 +91,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             || Files.isRegularFile(log,LinkOption.NOFOLLOW_LINKS) && Files.isWritable(log);
     }
     private static final int MAX_BYTES=65536;
+    private static final int INVENTORY_RESULT_VERSION=12;
     private static final int MAX_RUNS=8192,EXPIRY=MAX_RUNS/8;
     private static boolean runFile(Path path){return path.getFileName().toString().endsWith(".run");}
     private final Path telemetryDirectory;
@@ -106,10 +107,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         Path root=world.resolve("cognitivecraft").resolve(mode.name().toLowerCase(Locale.ROOT));
         return new FileStore(root,directory==null?null:Path.of(directory));
     }
-    private static void uuid(DataOutputStream out,UUID id)throws IOException{
+    static void uuid(DataOutputStream out,UUID id)throws IOException{
         out.writeLong(id.getMostSignificantBits());out.writeLong(id.getLeastSignificantBits());
     }
-    private static UUID uuid(DataInputStream in)throws IOException{return new UUID(in.readLong(),in.readLong());}
+    static UUID uuid(DataInputStream in)throws IOException{return new UUID(in.readLong(),in.readLong());}
     private static boolean commandResult(Status status){
         return status.reply().isPresent() || !status.stages().isEmpty() && status.stages().getFirst().binding()==Binding.REAL;
     }
@@ -125,10 +126,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // v4 records refusal independently of interruption before the first step.
             // v5 is private from its first byte. Only a separate decision opens the run.
             boolean observation=status.reply().flatMap(CommandReply::observation).isPresent();
+            boolean inventory=status.reply().flatMap(CommandReply::inventory).isPresent();
             boolean collection=status.harvest().map(h->h.ticket().collecting()).orElse(false);
             if(status.harvest().isPresent())out.writeInt(collection?11:10);
             if(status.motion().isPresent())out.writeInt(status.motion().get().workSamples()<0?8:9);
-            out.writeInt(observation?7:commandResult(status)?6:Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
+            out.writeInt(inventory?INVENTORY_RESULT_VERSION:observation?7:commandResult(status)?6:
+                Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
             uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());out.writeUTF(scope.mode().name());
             out.writeLong(s.epoch());out.writeLong(s.generation());out.writeLong(s.revision());
             uuid(out,status.run());uuid(out,status.trace());out.writeLong(status.remaining());
@@ -154,6 +157,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                         out.writeInt(reply.villagers().size());
                         for(var actor:reply.villagers())uuid(out,actor);
                         if(observation)CellCodec.write(out,reply.observation().orElseThrow());
+                        if(inventory)InventoryCodec.write(out,reply.inventory().orElseThrow());
                     }
                 }else if(extended){
                     var last=end.last();
@@ -211,6 +215,18 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 if(MotionCodec.movement(reply.answer()) || HarvestCodec.harvest(reply.answer()) ||
                     PickupCodec.pickup(reply.answer()))expected=5;
                 if(reply.answer()==Answer.CELL_REFUSED)expected=count==4?4:5;
+                if(reply.answer()==Answer.INVENTORY_REFUSED)expected=5;
+                if(reply.inventory().isPresent()){
+                    expected=5;
+                    var inventory=reply.inventory().get();
+                    if(!row.scope().equals(inventory.scope()) || row.epoch()!=inventory.epoch() ||
+                        row.generation()!=inventory.generation() || !status.run().equals(inventory.run()) ||
+                        status.remaining()!=inventory.deadline()-inventory.tick() || count!=5 ||
+                        status.stages().getLast().ticks()!=400-status.remaining() ||
+                        status.stages().get(3).owner()!=Component.Research ||
+                        status.motion().isPresent() || status.harvest().isPresent())
+                        throw new IOException("unbound inventory observation");
+                }
                 if(reply.observation().isPresent()){
                     expected=5;
                     var cell=reply.observation().get();
@@ -272,11 +288,13 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private static Snapshot decode(Path path,byte[] data)throws Exception{
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
+            boolean inventory=version==INVENTORY_RESULT_VERSION;
             boolean collection=version==11;
             boolean harvest=version==10 || collection;
             boolean bounded=version==9;
             boolean motion=version==8 || bounded;
             if(motion || harvest)version=in.readInt();
+            if(inventory)version=6;
             if(version<1 || version>7)throw new UnsupportedOperationException();
             var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
             long epoch=in.readLong(), generation=in.readLong(),revision=in.readLong();
@@ -322,11 +340,13 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 var list=new ArrayList<UUID>(n);
                 for(int i=0;i<n;i++)list.add(uuid(in));
                 status=Lifecycle.command(id,trace,stages,left,new CommandReply(answer,list,total,
-                    version==7?Optional.of(CellCodec.read(in)):Optional.empty()));
+                    version==7?Optional.of(CellCodec.read(in)):Optional.empty(),
+                    inventory?Optional.of(InventoryCodec.read(in)):Optional.empty()));
                 if(!status.terminal().orElseThrow().equals(terminal))throw new IOException("command terminal");
             }
             if(in.available()!=0 || (version>=6)!=commandResult(status) ||
-                (version==7)!=status.reply().flatMap(CommandReply::observation).isPresent())throw new IOException();
+                (version==7)!=status.reply().flatMap(CommandReply::observation).isPresent() ||
+                inventory!=status.reply().flatMap(CommandReply::inventory).isPresent())throw new IOException();
             if(version==5){
                 if(!Lifecycle.refused(status) || revision!=(terminal==null?0:1))
                     throw new IOException("invalid preparation");
@@ -339,7 +359,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if(motion)status=Lifecycle.attach(status,report);
             var row=new Snapshot(scope,epoch,generation,revision,status);
             validate(row);
-            if((motion || harvest || version==7) && !Arrays.equals(data,encode(row)))throw new IOException("noncanonical observation");
+            if((motion || harvest || version==7 || inventory) && !Arrays.equals(data,encode(row)))
+                throw new IOException("noncanonical observation");
             return row;
         }
     }

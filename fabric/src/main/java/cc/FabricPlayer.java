@@ -102,6 +102,21 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
         }
         return new cc.contract.Tasks.Blocked(query,cc.contract.Tasks.Blocker.ACCESS);
     }
+    public Optional<cc.execution.inventoryread.Contract.Reference> inventory(
+            cc.execution.inventoryread.Contract.Ticket ticket) {
+        var subject = ticket.read().subject();
+        if (!subject.world().equals(world)) return Optional.empty();
+        for (var entry : players.entrySet()) {
+            if (!entry.getValue().equals(subject)) continue;
+            var link = entry.getKey();
+            var current = link.getPlayer();
+            return FabricInventoryRead.bind(current, ticket, () ->
+                subject.equals(players.get(link)) && link.isAcceptingMessages() && link.getPlayer() == current &&
+                current.connection == link && current.getUUID().equals(subject.principal()));
+        }
+        return Optional.empty();
+    }
+
     public boolean canEnroll(PrincipalSource player,UUID villager){
         for(var entry:players.entrySet()){
             if(!entry.getValue().equals(player))continue;

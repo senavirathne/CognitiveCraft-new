@@ -16,6 +16,7 @@ public final class Real implements Contract {
                 case "MOVE:source" -> "MOVE source";
                 case "SELECT:source" -> "SELECT source";
                 case "READ:target" -> "READ target";
+                case "READ:inventory" -> "READ inventory";
                 case "CALL:target" -> "CALL target";
                 default -> throw new IllegalArgumentException("unknown or unbound operation");
             };

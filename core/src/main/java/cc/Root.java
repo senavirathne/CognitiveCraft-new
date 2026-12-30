@@ -1517,9 +1517,16 @@ final class Root implements App {
                 }
                 reply=new CommandReply(Answer.CELL_REFUSED);
             }else if(stages.size()==5 && value==claim && claim!=null && output instanceof Optional<?> result){
-                reply=new CommandReply(Answer.CELL_REFUSED);
-                if(result.orElse(null) instanceof Cells.Proof proof && proof.claim()==claim && graph.leases.held(claim)
-                        && context.tick()==tick && graph.current(claim.plan(),(cc.adapter.FileStore)store)){
+                boolean inventoryRead=claim.plan().program().readsInventory();
+                reply=new CommandReply(inventoryRead?Answer.INVENTORY_REFUSED:Answer.CELL_REFUSED);
+                if(inventoryRead && result.orElse(null) instanceof cc.execution.inventoryread.Contract.View view &&
+                        view.ticket().claim()==claim && view.ticket().read().context().tick()==tick &&
+                        context.tick()==tick && graph.leases.held(claim) &&
+                        graph.current(claim.plan(),(cc.adapter.FileStore)store)){
+                    reply=new CommandReply(view.result());
+                }else if(!inventoryRead && result.orElse(null) instanceof Cells.Proof proof &&
+                        proof.claim()==claim && graph.leases.held(claim) &&
+                        context.tick()==tick && graph.current(claim.plan(),(cc.adapter.FileStore)store)){
                     if(claim.plan().program().harvestsSource() || claim.plan().program().collectsSource()){
                         if(harvestAuthorized() && harvested==null){
                             harvested=new cc.execution.harvest.Contract.Report(crop,

@@ -68,6 +68,10 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         pin = PICKUP_HANDOFF
         if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
             raise ValueError('missing pickup ancestor')
+        frozen = inventory_contracts(git, frozen)
+        pin = INVENTORY_HANDOFF
+        if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
+            raise ValueError('missing inventory ancestor')
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -289,6 +293,37 @@ def pickup_contracts(git, base):
         raise ValueError('unexpected pickup contract change')
     return base|set(PICKUP_CONTRACTS)
 
+INVENTORY_PARENT = 'ba72e6ad80fcb1fb5e36bedd0e134a78dda01146'
+INVENTORY_HANDOFF = '2acf6b7873122f50785f37887e362e60fe96bb20'
+INVENTORY_CONTRACT_CHANGES = {
+    'core/src/main/java/cc/contract/Cells.java',
+    'core/src/main/java/cc/contract/Ports.java',
+    'core/src/main/java/cc/contract/Types.java',
+    'core/src/main/java/cc/execution/irinterpreter/Contract.java',
+    'core/src/main/java/cc/execution/inventoryread/Contract.java',
+}
+INVENTORY_SOURCES = (
+    'core/src/main/java/cc/adapter/InventoryCodec.java',
+    'core/src/test/java/cc/execution/InventoryReadTest.java',
+    'fabric/src/main/java/cc/FabricInventoryRead.java',
+)
+INVENTORY_BINDINGS = (
+    ('1.7.10', 'InventoryRead', 'core/src/main/java/cc/execution/inventoryread/Real.java', 'read'),
+    ('1.7.4', 'IRInterpreter', 'core/src/main/java/cc/execution/irinterpreter/Real.java', 'readInventory'),
+    ('adapter.World', 'World', INVENTORY_SOURCES[2], 'bind'),
+)
+
+def inventory_contracts(git, base):
+    if git('show','-s','--format=%P',INVENTORY_HANDOFF).decode().strip()!=INVENTORY_PARENT:
+        raise ValueError('wrong inventory contract parent')
+    git('merge-base','--is-ancestor',PICKUP_HANDOFF,INVENTORY_PARENT)
+    if git('diff','--name-only',PICKUP_HANDOFF,INVENTORY_PARENT,'--',*sorted(base)):
+        raise ValueError('previous pickup contract changed')
+    changed=set(git('diff','--name-only',INVENTORY_PARENT,INVENTORY_HANDOFF).decode().splitlines())
+    if changed!=INVENTORY_CONTRACT_CHANGES or not changed<=base:
+        raise ValueError('unexpected inventory contract change')
+    return base
+
 def task_registry(root):
     def prior(path):
         return json.loads(subprocess.check_output(['git','show',TASK_PARENT+':'+path],cwd=root))
@@ -319,6 +354,9 @@ def task_registry(root):
         raise ValueError('wrong pickup predecessor inventory')
     inventory['contracts'].extend(PICKUP_CONTRACTS)
     inventory['implementation'].extend(PICKUP_SOURCES)
+    if inventory!=json.loads(subprocess.check_output(['git','show',INVENTORY_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong inventory predecessor source inventory')
+    inventory['implementation'].extend(INVENTORY_SOURCES)
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')
@@ -350,9 +388,15 @@ def task_registry(root):
         raise ValueError('wrong pickup predecessor bindings')
     registry['pickup_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
         for id,name,path,operation in PICKUP_BINDINGS]
+    if registry!=json.loads(subprocess.check_output(['git','show',INVENTORY_PARENT+':config/registry.json'],cwd=root)):
+        raise ValueError('wrong inventory predecessor bindings')
+    registry['inventory_read_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
+        for id,name,path,operation in INVENTORY_BINDINGS]
     if read('config/registry.json')!=registry:
         raise ValueError('task binding changed')
-    for entry in registry['task_bindings']+registry['lookup_bindings']+registry['observation_bindings']+registry['source_bindings']+registry['motion_bindings']+registry['harvest_bindings']+registry['pickup_bindings']:
+    groups=('task_bindings','lookup_bindings','observation_bindings','source_bindings',
+            'motion_bindings','harvest_bindings','pickup_bindings','inventory_read_bindings')
+    for entry in (entry for group in groups for entry in registry[group]):
         path=root/entry['path']
         if path.is_symlink() or not path.is_file() or not re.search(r'\b'+entry['operation']+r'\s*\(',path.read_text()):
             raise ValueError('missing task operation')

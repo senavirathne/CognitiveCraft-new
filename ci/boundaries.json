@@ -114,7 +114,10 @@
     "core/src/main/java/cc/adapter/PickupCodec.java",
     "fabric/src/main/java/cc/FabricPickup.java",
     "core/src/main/java/cc/execution/inventoryread/Real.java",
-    "core/src/main/java/cc/execution/custodyledger/Real.java"
+    "core/src/main/java/cc/execution/custodyledger/Real.java",
+    "core/src/main/java/cc/adapter/InventoryCodec.java",
+    "core/src/test/java/cc/execution/InventoryReadTest.java",
+    "fabric/src/main/java/cc/FabricInventoryRead.java"
   ],
   "setup": [
     "AGENTS.md",

@@ -13,15 +13,33 @@ public final class Real extends cc.Composition.Immediate implements Contract {
     public Real(java.util.function.Predicate<Claim> current){
         super(Component.Execution,Binding.REAL);this.current=Objects.requireNonNull(current);
     }
+    private boolean authorized(Context now, Claim claim) {
+        return current.test(claim) && Lookup.sameRun(now, claim.context(), 5, now.predecessor());
+    }
+
+    private static Tasks.Read query(Context now, Claim claim) {
+        var original = claim.plan().request().authorized();
+        var context = new Context(now.scope(), now.epoch(), now.run(), now.generation(), now.deadline(),
+            now.budget(), 1, original.context().predecessor(), now.tick(), false);
+        return new Tasks.Read(context, original.subject(), original.intent(), original.grant());
+    }
+
+    @Override
+    public Step<Optional<cc.execution.inventoryread.Contract.View>> readInventory(
+            Context now, Claim claim, World world) {
+        if (!claim.plan().trial() || !claim.plan().program().readsInventory() || !authorized(now, claim))
+            return answer(now, Optional.empty());
+        var ticket = new cc.execution.inventoryread.Contract.Ticket(claim, query(now, claim));
+        return answer(now, new cc.execution.inventoryread.Real()
+            .read(ticket, world, () -> authorized(now, claim)));
+    }
+
+    @Override
     public Step<Optional<Proof>> execute(Context now,Claim claim,World world){
-        if(!current.test(claim) || !Lookup.sameRun(now,claim.context(),5,now.predecessor()))
+        if(claim.plan().program().readsInventory() || !authorized(now,claim))
             return answer(now,Optional.empty());
         var plan=claim.plan();
-        var original=plan.request().authorized();
-        var first=original.context();
-        var context=new Context(now.scope(),now.epoch(),now.run(),now.generation(),now.deadline(),now.budget(),
-            1,first.predecessor(),now.tick(),false);
-        var query=new Tasks.Read(context,original.subject(),original.intent(),original.grant());
+        var query=query(now,claim);
         if(plan.program().selectsSource() || plan.program().movesSource() || plan.program().harvestsSource() || plan.program().collectsSource()){
             var lookup=new cc.execution.targetlookup.Real();
             var firstScan=world.sources(query,false);
