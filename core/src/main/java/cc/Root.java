@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import cc.contract.Types.*;
 import cc.contract.Tasks;
 import cc.contract.Lookup;
+import cc.contract.Cells;
 import cc.contract.Outcomes.*;
 import cc.contract.Ports.*;
 import cc.platform.Lifecycle;
@@ -708,6 +709,7 @@ final class Root implements App {
         final List<Component> route;
         final String operation;
         final Intent command;
+        Cells.Claim claim;
         final Composition.Inspection inspection;
         final Recorder.Trace events=recorder==null?null:recorder.trace(id,trace);
         final List<Stage> stages=new ArrayList<>();
@@ -893,6 +895,7 @@ final class Root implements App {
             seal(new Terminal(shell,Optional.empty(),stopReason,Optional.of(waiting.owner()),Binding.SIMULATED,effects));
         }
         void publish(Status status){
+            if(claim!=null){graph.leases.release(claim);claim=null;}
             if(command!=null && command.purpose() instanceof Enrollment target)
                 enrolling.remove(target.villager(),id);
             var result=visible(status);
@@ -1152,6 +1155,10 @@ final class Root implements App {
                     !roster.citizens(scope).villagers().equals(List.of(subject.actor())))
                 return new CommandReply(Answer.TASK_DENIED);
             var query=new Tasks.Read(context,source,command,grant);
+            if(store instanceof cc.adapter.FileStore files && files.policy(grant).isPresent()){
+                if(query.quantity()!=1)return new CommandReply(Answer.TASK_INVALID);
+                return new Lookup.Request(query,stages.getFirst());
+            }
             var observation=nativeWorld.observe(query);
             if(observation.request()!=query || !valid(source) || context.tick()!=tick ||
                     context.generation()!=generation || !id.equals(context.run()))
@@ -1189,6 +1196,9 @@ final class Root implements App {
             var fresh=new Context(scope,source.epoch(),id,generation,deadline,context.budget(),
                 first.sequence(),first.predecessor(),tick,false);
             var query=new Tasks.Read(fresh,source,command,original.grant());
+            var policy=((cc.adapter.FileStore)store).policy(query.grant());
+            if(policy.isPresent())return new Lookup.Input(view,stages.getLast(),catalog.revision(),true,
+                Lookup.Support.DIRECT,Optional.of(new Tasks.Clearance(query,policy.get())));
             var observation=((World)player).observe(query);
             if(observation.request()!=query || !valid(source) || context.tick()!=tick ||
                 !catalog.authorized(request))throw new IllegalStateException("stale renewed observation");
@@ -1254,7 +1264,42 @@ final class Root implements App {
                 forward(view);return;
             }else if(stages.size()==3 && output instanceof Lookup.Decision decision &&
                     purpose==Action.REQUEST && decision.input()==value){
-                reply=resolved(decision);
+                var input=decision.input();
+                var request=input.view().request();
+                if(input.observation().orElse(null) instanceof Tasks.Clearance access){
+                    var policy=access.policy();
+                    var revision=input.view().revision();
+                    if(decision.route()==Route.RESOLVED){
+                        var chosen=decision.selected().orElseThrow();
+                        var saved=((cc.adapter.FileStore)store).catalog().method(request);
+                        if(saved.isPresent() && chosen.pin().equals(policy.pin()) &&
+                                saved.get().decision().equals(chosen.admission()) &&
+                                saved.get().program().pin().equals(chosen.pin())){
+                            forward(new Cells.Plan(request,saved.get().program(),revision,chosen.admission(),false));
+                            return;
+                        }
+                        reply=new CommandReply(Answer.LOOKUP_INCOMPATIBLE);
+                    }else if(decision.route()==Route.MISSING_IMPLEMENTATION && operation.equals("teach")){
+                        if(policy.proposal().isPresent()){
+                            forward(new Cells.Plan(request,policy.proposal().get(),revision,id,true));
+                            return;
+                        }
+                        reply=new CommandReply(Answer.CELL_NO_MODEL);
+                    }else reply=resolved(decision);
+                }else reply=resolved(decision);
+            }else if(stages.size()==4 && value instanceof Cells.Plan plan && output instanceof Optional<?> lease){
+                if(lease.orElse(null) instanceof Cells.Claim owned && owned.plan()==plan && graph.leases.held(owned)){
+                    claim=owned;forward(owned);return;
+                }
+                reply=new CommandReply(Answer.CELL_REFUSED);
+            }else if(stages.size()==5 && value==claim && claim!=null && output instanceof Optional<?> result){
+                reply=new CommandReply(Answer.CELL_REFUSED);
+                if(result.orElse(null) instanceof Cells.Proof proof && proof.claim()==claim && graph.leases.held(claim)
+                        && context.tick()==tick && graph.current(claim.plan(),(cc.adapter.FileStore)store)){
+                    var recommendation=new cc.research.admissiondecision.Real().assess(context,proof);
+                    if(recommendation.isPresent())reply=new cc.knowledge.Real(((cc.adapter.FileStore)store).catalog())
+                        .publish(context,claim.plan(),recommendation.get());
+                }
             }else if(stages.size()==2 && output instanceof Inventory result
                     && !result.simulated() && value.equals(result.scope())){
                 reply=result.reply().orElseThrow();
@@ -1323,9 +1368,9 @@ final class Root implements App {
                 int i=stages.size();
                 var owner=route.get(i);
                 var previous=i==0?null:route.get(i-1);
-                boolean preview=owner==Research&&previous==Resolver ||
+                boolean preview=command==null && (owner==Research&&previous==Resolver ||
                     previous==Research&&(owner==Execution||owner==Coordination) ||
-                    previous==Knowledge&&owner==Coordination;
+                    previous==Knowledge&&owner==Coordination);
                 UUID link=i==0?trace:stages.getLast().output();
                 Context context=new Context(scope,source.epoch(),id,generation,deadline,
                     new Budget(start,deadline,120),i+1,link,tick,preview);

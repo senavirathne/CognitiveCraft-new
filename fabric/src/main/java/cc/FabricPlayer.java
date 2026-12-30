@@ -28,6 +28,19 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
     public Step<UUID> apply(cc.contract.Ports.Permit unused,UUID intent){
         throw new UnsupportedOperationException("no effect authority");
     }
+    private Optional<cc.contract.Cells.Sample> sample(cc.contract.Tasks.Read query,boolean witness){
+        var subject=query.subject();
+        if(subject.world().equals(world))for(var entry:players.entrySet()){
+            if(!entry.getValue().equals(subject))continue;
+            var connection=entry.getKey();
+            var current=connection.getPlayer();
+            if(connection.isAcceptingMessages() && current.connection==connection &&
+                current.getUUID().equals(subject.principal()))return FabricWorld.cell(current,query,witness);
+        }
+        return Optional.empty();
+    }
+    public Optional<cc.contract.Cells.Sample> cell(cc.contract.Tasks.Read query){return sample(query,false);}
+    public Optional<cc.contract.Cells.Sample> witness(cc.contract.Tasks.Read query){return sample(query,true);}
     public cc.contract.Tasks.Observation observe(cc.contract.Tasks.Read query){
         var subject=query.subject();
         if(subject.world().equals(world))for(var entry:players.entrySet()){

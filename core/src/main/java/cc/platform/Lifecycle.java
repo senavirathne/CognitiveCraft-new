@@ -57,6 +57,10 @@ public final class Lifecycle {
     }
     public static Status command(UUID run,UUID trace,List<Stage> stages,long left,CommandReply reply){
         String text=switch(reply.answer()){
+            case CELL_TRIAL -> "Observation admitted "+reply.observation().orElseThrow().observed().display();
+            case CELL_READ -> "Observation reused "+reply.observation().orElseThrow().observed().display();
+            case CELL_REFUSED -> "Observation unavailable";
+            case CELL_NO_MODEL -> "Observation model unavailable";
             case ENROLLED -> "Enrolled "+reply.villagers().getFirst();
             case ENROLLMENT_UNAVAILABLE -> "Enrollment unavailable";
             case CITIZENS -> "Citizens ("+reply.total()+")"+(reply.total()==0?"":" "+reply.villagers())
@@ -91,6 +95,8 @@ public final class Lifecycle {
             case LOOKUP_CARRY -> "Task carrier full";
         };
         var reason=switch(reply.answer()){
+            case CELL_REFUSED -> Reason.TARGET_UNAVAILABLE;
+            case CELL_NO_MODEL -> Reason.MODEL_UNAVAILABLE;
             case LOOKUP_UNAVAILABLE -> Reason.STORAGE_UNAVAILABLE;
             case LOOKUP_INVALID -> Reason.ARTIFACT_INVALID;
             case LOOKUP_QUARANTINED -> Reason.ARTIFACT_QUARANTINED;

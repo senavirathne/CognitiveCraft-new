@@ -26,6 +26,8 @@ public final class Real implements Contract {
             case TARGET -> Reason.TARGET_UNAVAILABLE;
             case REACH -> Reason.TARGET_INVALID;
         };
+        if(observed instanceof Tasks.Clearance)
+            return input.support()==Support.DIRECT && read.quantity()==1?Reason.NONE:Reason.UNSUPPORTED_PRIMITIVE;
         var facts=(Tasks.Facts)observed;
         if(facts.mature()<read.quantity())return Reason.RESOURCE_MISSING;
         if(facts.space()<read.quantity() || facts.carrying()<1)return Reason.STORAGE_LIMIT_REACHED;

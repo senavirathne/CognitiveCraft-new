@@ -1,6 +1,9 @@
 package cc;
 
-import java.util.UUID;
+import java.util.*;
+import cc.contract.Cells;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
 import cc.contract.Tasks.*;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -44,6 +47,30 @@ final class FabricWorld {
     }
     private static int distance(Villager actor,BlockPos at){
         return (int)Math.ceil(actor.distanceToSqr(at.getX()+.5,at.getY()+.5,at.getZ()+.5));
+    }
+    private static <T extends Comparable<T>> String value(BlockState state,Property<T> key){
+        return key.getName(state.getValue(key));
+    }
+    // Recheck the session at each port. A missing chunk, claim or permission is never an implicit load.
+    static Optional<Cells.Sample> cell(ServerPlayer player,Read query,boolean witness){
+        var g=query.grant();
+        var level=player.level();
+        var at=g.target();
+        var pos=new BlockPos(at.x(),at.y(),at.z());
+        if(!level.getServer().isSameThread() || !player.isAlive() || player.isSpectator() || player.isRemoved()
+            || !player.getUUID().equals(g.principal()) || !level.dimension().identifier().toString().equals(g.dimension())
+            || !(level.getEntity(g.actor()) instanceof Villager actor) || actor.level()!=level ||
+            !actor.isAlive() || actor.isRemoved() || actor.isBaby() || actor.isNoAi() ||
+            !loaded(player,actor.blockPosition()) || !player.mayInteract(level,actor.blockPosition()) ||
+            !loaded(player,pos) || !player.mayInteract(level,pos))return Optional.empty();
+        var chunk=level.getChunkSource().getChunkNow(pos.getX()>>4,pos.getZ()>>4);
+        if(chunk==null)return Optional.empty();
+        // Independent native paths. Never access block entity payloads.
+        var block=witness?chunk.getBlockState(pos):level.getBlockState(pos);
+        var properties=new TreeMap<String,String>();
+        for(var key:block.getProperties())properties.put(key.getName(),value(block,key));
+        var state=new Cells.State(BuiltInRegistries.BLOCK.getKey(block.getBlock()).toString(),properties);
+        return Optional.of(new Cells.Sample(query,level.getLevelData().getGameTime(),g.dimension(),at,state));
     }
     static Observation observe(ServerPlayer player,Read query){
         var g=query.grant();

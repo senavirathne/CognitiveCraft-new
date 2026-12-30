@@ -3,6 +3,8 @@ package cc.adapter;
 import cc.platform.Lifecycle.AdmissionStore;
 import cc.platform.Recorder;
 import cc.contract.Types.*;
+import cc.contract.Cells;
+import cc.contract.Tasks;
 import cc.contract.Outcomes.*;
 import cc.platform.Lifecycle;
 import cc.platform.StorageWorker;
@@ -26,6 +28,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private volatile cc.knowledge.artifactstore.Contract catalog;
     public cc.knowledge.artifactstore.Contract catalog(){return Objects.requireNonNull(catalog);}
     private volatile TaskDirectory tasks=TaskDirectory.EMPTY;
+    public Optional<Cells.Policy> policy(Tasks.Grant grant){return tasks.policy(grant);}
+    private Cells.Index methods(){
+        var view=published;
+        return view==null?new Cells.Index(0,Map.of()):view.methods();
+    }
     public boolean registered(String key){return tasks.registered(key);}
     public Optional<cc.contract.Tasks.Grant> lookup(Scope scope,Intent intent){return tasks.lookup(scope,intent);}
     // Closing any descriptor for a POSIX lock file can drop this process's
@@ -117,7 +124,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             boolean intent=status.phase()==Phase.PENDING || extended && status.stages().isEmpty();
             // v4 records refusal independently of interruption before the first step.
             // v5 is private from its first byte. Only a separate decision opens the run.
-            out.writeInt(commandResult(status)?6:Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
+            boolean observation=status.reply().flatMap(CommandReply::observation).isPresent();
+            out.writeInt(observation?7:commandResult(status)?6:Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
             uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());out.writeUTF(scope.mode().name());
             out.writeLong(s.epoch());out.writeLong(s.generation());out.writeLong(s.revision());
             uuid(out,status.run());uuid(out,status.trace());out.writeLong(status.remaining());
@@ -139,6 +147,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                         out.writeInt(reply.total());
                         out.writeInt(reply.villagers().size());
                         for(var actor:reply.villagers())uuid(out,actor);
+                        if(observation)CellCodec.write(out,reply.observation().orElseThrow());
                     }
                 }else if(extended){
                     var last=end.last();
@@ -183,13 +192,26 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         boolean command=commandResult(status);
         if(command){
             if(!canonical(row.scope()) || row.revision()!=2 || status.phase()!=Phase.CLOSED ||
-                    status.terminal().isEmpty() || status.stages().isEmpty() || status.stages().size()>3)
+                    status.terminal().isEmpty() || status.stages().isEmpty() || status.stages().size()>5)
                 throw new IOException("command shape");
             if(status.reply().isPresent()){
                 var reply=status.reply().get();
                 boolean metadata=reply.answer()==Answer.CATALOG || reply.answer()==Answer.INFERENCE_UNAVAILABLE;
                 boolean resolution=reply.answer().name().startsWith("LOOKUP_");
-                if(reply.total()>MAX_RUNS || status.stages().size()!=(resolution?3:metadata?2:1) ||
+                int count=status.stages().size();
+                int expected=resolution || reply.answer()==Answer.CELL_NO_MODEL?3:metadata?2:1;
+                if(reply.answer()==Answer.CELL_REFUSED)expected=count==4?4:5;
+                if(reply.observation().isPresent()){
+                    expected=5;
+                    var cell=reply.observation().get();
+                    if(!row.scope().equals(cell.key().scope()) || row.epoch()!=cell.epoch() ||
+                        row.generation()!=cell.generation() || !status.run().equals(cell.run()) ||
+                        status.remaining()!=cell.deadline()-cell.tick() || count!=5 ||
+                        status.stages().getLast().ticks()!=400-status.remaining() ||
+                        cell.trial() && status.stages().get(3).owner()!=Component.Research)
+                        throw new IOException("unbound observation");
+                }
+                if(reply.total()>MAX_RUNS || count!=expected ||
                         !status.equals(Lifecycle.command(status.run(),status.trace(),status.stages(),status.remaining(),reply)))
                     throw new IOException("command answer");
             }else{
@@ -203,7 +225,13 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         for(var step:status.stages()){
             if(step.sequence()!=++sequence || step.version()!=(command?2:1) || step.binding()!=binding ||
                     command && (step.previewOnly() || !"command".equals(step.code()) ||
-                        step.owner()!=(sequence==1?Component.Domain:sequence==2?Component.Knowledge:Component.Resolver)) ||
+                        switch(sequence){
+                            case 1 -> step.owner()!=Component.Domain;
+                            case 2 -> step.owner()!=Component.Knowledge;
+                            case 3 -> step.owner()!=Component.Resolver;
+                            case 4 -> step.owner()!=Component.Research && step.owner()!=Component.Coordination;
+                            default -> step.owner()!=Component.Execution;
+                        }) ||
                     !previous.equals(step.predecessor()) || !outputs.add(step.output()))throw new IOException();
             previous=step.output();
         }
@@ -232,7 +260,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private static Snapshot decode(Path path,byte[] data)throws Exception{
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
-            if(version<1 || version>6)throw new UnsupportedOperationException();
+            if(version<1 || version>7)throw new UnsupportedOperationException();
             var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
             long epoch=in.readLong(), generation=in.readLong(),revision=in.readLong();
             var id=uuid(in);var trace=uuid(in);long left=in.readLong();
@@ -266,16 +294,18 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             }
             var open=version>=4?Phase.RECONCILING:version==3?Phase.PENDING:Phase.ACTIVE;
             var status=Lifecycle.transition(id,trace,terminal==null?open:Phase.CLOSED,stages,left,terminal);
-            if(version==6 && in.readBoolean()){
+            if(version>=6 && in.readBoolean()){
                 var answer=Answer.valueOf(in.readUTF());
                 int total=in.readInt(),n=in.readInt();
                 if(n<0 || n>16)throw new IOException("command count");
                 var list=new ArrayList<UUID>(n);
                 for(int i=0;i<n;i++)list.add(uuid(in));
-                status=Lifecycle.command(id,trace,stages,left,new CommandReply(answer,list,total));
+                status=Lifecycle.command(id,trace,stages,left,new CommandReply(answer,list,total,
+                    version==7?Optional.of(CellCodec.read(in)):Optional.empty()));
                 if(!status.terminal().orElseThrow().equals(terminal))throw new IOException("command terminal");
             }
-            if(in.available()!=0 || (version==6)!=commandResult(status))throw new IOException();
+            if(in.available()!=0 || (version>=6)!=commandResult(status) ||
+                (version==7)!=status.reply().flatMap(CommandReply::observation).isPresent())throw new IOException();
             if(version==5){
                 if(!Lifecycle.refused(status) || revision!=(terminal==null?0:1))
                     throw new IOException("invalid preparation");
@@ -285,6 +315,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             }else if(revision!=(terminal==null?1:2))throw new IOException();
             var row=new Snapshot(scope,epoch,generation,revision,status);
             validate(row);
+            if(version==7 && !Arrays.equals(data,encode(row)))throw new IOException("noncanonical observation");
             return row;
         }
     }
@@ -319,7 +350,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         publish(root.resolve("retained"),buf.array());
     }
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
-    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8;
+    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,
@@ -381,7 +412,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return known==null?members.size()<MAX_RUNS:known.scope().equals(scope);
     }
     private record Published(ConcurrentMap<UUID,Head> heads,Window window,
-            int count,Set<UUID> held,Roster roster) implements Lifecycle.Reservations {
+            int count,Set<UUID> held,Roster roster,Cells.Index methods) implements Lifecycle.Reservations {
         public boolean includes(UUID run){return held.contains(run);}
         public boolean reserved(Status status){
             if(status.phase()!=Phase.CLOSED)return true;
@@ -402,7 +433,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         // Only the worker needs the full set. Above the admission limit
         // the count alone is decisive, even for a private handoff.
         var held=book.held;
-        published=new Published(heads,book.watched,held.size(),held.size()>64?Set.of():Set.copyOf(held),book.roster());
+        published=new Published(heads,book.watched,held.size(),held.size()>64?Set.of():Set.copyOf(held),book.roster(),book.index());
     }
     // A Driver may forward prepare and delay or lose its acknowledgement.
     // Pair the binding with the actual writer before it can retire any rows.
@@ -461,6 +492,28 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         int format=1;
         final Map<Actor,Registration> members=new HashMap<>();
         final Map<Scope,CommandReply> lists=new HashMap<>();
+        // Keep admissions independently of terminal retention. Reuse never advances the index.
+        final Map<cc.contract.Lookup.Key,Cells.Result> methods=new HashMap<>();
+        final Set<UUID> decisions=new HashSet<>();
+        Cells.Index index;
+        Cells.Index index(){
+            if(index==null)index=new Cells.Index(methods.size(),methods);
+            return index;
+        }
+        boolean allows(Cells.Result result){
+            var key=result.key();
+            var member=members.get(new Actor(key.scope(),key.actor()));
+            if(member==null || !member.scope().equals(key.scope()) || result.expected()!=methods.size())return false;
+            var previous=methods.get(key);
+            return result.trial()?previous==null && methods.size()<MAX_RUNS && !decisions.contains(result.decision()):
+                previous!=null && previous.decision().equals(result.decision()) && previous.program().equals(result.program());
+        }
+        void observe(Cells.Result result)throws IOException{
+            if(!allows(result))throw new IOException("superseded observation");
+            if(result.trial()){
+                methods.put(result.key(),result);decisions.add(result.decision());index=null;
+            }
+        }
         Roster roster;
         Roster roster(){
             if(roster==null)roster=new Roster(Map.copyOf(members),Map.copyOf(lists));
@@ -493,8 +546,18 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 .map(id->new Receipt(row.scope().world(),row.scope().mode(),id)).toList();
         }
         void fold(Change event)throws Exception{
+            if(event.kind()==METHOD){
+                // A compacted trial retains its checked body, witness and decision, never a loose file.
+                var result=event.row().status().reply().flatMap(CommandReply::observation).orElseThrow();
+                if(!result.trial() || heads.containsKey(result.run()))throw new IOException("method checkpoint");
+                format=3;
+                observe(result);
+                var digest=MessageDigest.getInstance("SHA-256");
+                advance(event,digest,digest.digest(event.payload()));
+                return;
+            }
             if(event.kind()==MEMBER){
-                format=2;
+                format=Math.max(format,2);
                 register(Registration.read(event.payload()),true);
                 var digest=MessageDigest.getInstance("SHA-256");
                 advance(event,digest,digest.digest(event.payload()));
@@ -524,9 +587,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if(!legal || before==null && heads.size()>=MAX_RUNS)throw new IOException("invalid transition");
             if(commandResult(status)){
                 if(event.kind()!=SETTLE || before.phase()!=Phase.ACTIVE)throw new IOException("command without opening");
-                format=2;
+                format=Math.max(format,2);
                 var record=Registration.enrollment(row);
                 if(record!=null)register(record,false);
+                var cell=status.reply().flatMap(CommandReply::observation);
+                if(cell.isPresent()){format=3;observe(cell.get());}
             }
             for(var key:claims(row))if(!used.add(key))throw new IOException("duplicate execution receipt");
             var digest=MessageDigest.getInstance("SHA-256");
@@ -667,7 +732,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         byte[] publication=sealed(head);
         try(var in=new DataInputStream(new ByteArrayInputStream(publication))){
             int format=in.readInt();
-            if(format!=1 && format!=2)throw new IOException("unknown event format");
+            if(format<1 || format>3)throw new IOException("unknown event format");
             state.slot=in.readInt();
             long end=in.readLong();
             byte[] digest=in.readNBytes(32);
@@ -710,7 +775,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                         extended=false;
                     }
                     if(redo){
-                        if(change.kind()==MEMBER || pending.size()>=128)throw new IOException("unexpected batch");
+                        if(change.kind()==MEMBER || change.kind()==METHOD || pending.size()>=128)throw new IOException("unexpected batch");
                         pending.add(change);
                     }
                 }
@@ -861,16 +926,19 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     while(check.size<book.size){
                         var change=next(in);
                         check.fold(change);
-                        if(change.kind()!=MEMBER && expired.contains(change.row().status().run())){
+                        if(change.kind()!=MEMBER && change.kind()!=METHOD && expired.contains(change.row().status().run())){
                             var record=Registration.enrollment(change.row());
-                            if(record==null || !record.equals(book.members.get(record.actor())))continue;
-                            change=record.checkpoint();
+                            if(record!=null && record.equals(book.members.get(record.actor())))change=record.checkpoint();
+                            else if(change.row().status().reply().flatMap(CommandReply::observation)
+                                    .filter(Cells.Result::trial).isPresent())
+                                change=new Change(METHOD,change.payload(),change.row());
+                            else continue;
                         }
                         replacement.fold(change);
                         append(out,change);
                     }
                     if(check.size!=book.size || !Arrays.equals(check.chain,book.chain)
-                            || !replacement.members.equals(book.members) || !replacement.lists.equals(book.lists))
+                            || !replacement.methods.equals(book.methods) || !replacement.members.equals(book.members) || !replacement.lists.equals(book.lists))
                         throw new IOException("invalid pre-compaction stream");
                 }
                 out.flush();
@@ -1279,6 +1347,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     if(head==null || head.phase()!=Phase.ACTIVE)return conflict;
                     var record=Registration.enrollment(s);
                     if(record!=null && !book.allowed(record))return conflict;
+                    var cell=s.status().reply().flatMap(CommandReply::observation);
+                    if(cell.isPresent() && !book.allows(cell.get()))return conflict;
                 }
                 data=encode(s);
                 if(data.length+32>MAX_BYTES)return ack(s,expected,WriteState.FAILED);
@@ -1355,7 +1425,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 try(var in=new DataInputStream(new ByteArrayInputStream(data))){
                     var id=uuid(in);
                     tasks=TaskDirectory.load(root.resolve("tasks.v1"),id);
-                    catalog=new cc.knowledge.artifactstore.Real(root,id,tasks,this);
+                    catalog=new cc.knowledge.artifactstore.Real(root,id,tasks,this,this::methods);
                     return id;
                 }
             }

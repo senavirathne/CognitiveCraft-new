@@ -44,6 +44,10 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         pin = REPLY_HANDOFF
         if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
             raise ValueError('missing reply ancestor')
+        frozen = observation_contracts(git, frozen)
+        pin = OBSERVATION_HANDOFF
+        if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
+            raise ValueError('missing observation ancestor')
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -142,6 +146,44 @@ def check_reply_contract(git, base):
     if git('diff','--name-only',REPLY_PARENT,REPLY_HANDOFF).decode().splitlines()!=[path]:
         raise ValueError('unexpected reply contract change')
 
+OBSERVATION_PARENT = '00ae3a1b45e8de411478deb8ab2734afb98f79f3'
+OBSERVATION_HANDOFF = 'f2dc05d7ffc0e7afc1a683ee0fd9f518de0004f6'
+OBSERVATION_CONTRACTS = (
+    'core/src/main/java/cc/contract/Cells.java',
+    'core/src/main/java/cc/execution/irinterpreter/Contract.java',
+    'core/src/main/java/cc/coordination/directassignment/Contract.java',
+    'core/src/main/java/cc/research/irvalidation/Contract.java',
+    'core/src/main/java/cc/research/admissiondecision/Contract.java',
+)
+OBSERVATION_SOURCES = (
+    'core/src/main/java/cc/adapter/CellCodec.java',
+    'core/src/main/java/cc/execution/irinterpreter/Real.java',
+    'core/src/main/java/cc/coordination/directassignment/Real.java',
+    'core/src/main/java/cc/research/irvalidation/Real.java',
+    'core/src/main/java/cc/research/admissiondecision/Real.java',
+)
+OBSERVATION_BINDINGS = (
+    ('1.7.4', 'IRInterpreter', 'core/src/main/java/cc/execution/irinterpreter/Real.java', 'execute'),
+    ('1.6.4', 'DirectAssignment', 'core/src/main/java/cc/coordination/directassignment/Real.java', 'claim'),
+    ('1.5.4', 'IRValidation', 'core/src/main/java/cc/research/irvalidation/Real.java', 'validate'),
+    ('1.5.5', 'AdmissionDecision', 'core/src/main/java/cc/research/admissiondecision/Real.java', 'assess'),
+    ('adapter.World', 'World', 'fabric/src/main/java/cc/FabricWorld.java', 'cell'),
+    ('1.3.4', 'ArtifactStore', 'core/src/main/java/cc/knowledge/artifactstore/Real.java', 'method'),
+    ('1.3', 'Knowledge', 'core/src/main/java/cc/knowledge/Real.java', 'publish'),
+)
+
+def observation_contracts(git, base):
+    if git('show','-s','--format=%P',OBSERVATION_HANDOFF).decode().strip()!=OBSERVATION_PARENT:
+        raise ValueError('wrong observation contract parent')
+    git('merge-base','--is-ancestor',REPLY_HANDOFF,OBSERVATION_PARENT)
+    if git('diff','--name-only',REPLY_HANDOFF,OBSERVATION_PARENT,'--',*base):
+        raise ValueError('previous reply contract changed')
+    changed={'core/src/main/java/cc/'+name+'.java' for name in
+             ('contract/Types','contract/Ports','contract/Tasks','knowledge/artifactstore/Contract')}
+    if set(git('diff','--name-only',OBSERVATION_PARENT,OBSERVATION_HANDOFF).decode().splitlines())!=changed|set(OBSERVATION_CONTRACTS):
+        raise ValueError('unexpected observation contract change')
+    return base|set(OBSERVATION_CONTRACTS)
+
 def task_registry(root):
     def prior(path):
         return json.loads(subprocess.check_output(['git','show',TASK_PARENT+':'+path],cwd=root))
@@ -152,6 +194,10 @@ def task_registry(root):
         raise ValueError('wrong task predecessor inventory')
     inventory['contracts'].extend(LOOKUP_CONTRACTS)
     inventory['implementation'].extend(LOOKUP_SOURCES)
+    if inventory!=json.loads(subprocess.check_output(['git','show',OBSERVATION_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong lookup predecessor inventory')
+    inventory['contracts'].extend(OBSERVATION_CONTRACTS)
+    inventory['implementation'].extend(OBSERVATION_SOURCES)
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')
@@ -163,9 +209,13 @@ def task_registry(root):
     sources=('core/src/main/java/cc/knowledge/Real.java',*LOOKUP_SOURCES)
     registry['lookup_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
         for path,(id,name,operation) in zip(sources,LOOKUP_OWNERS,strict=True)]
+    if registry!=json.loads(subprocess.check_output(['git','show',OBSERVATION_PARENT+':config/registry.json'],cwd=root)):
+        raise ValueError('wrong lookup predecessor bindings')
+    registry['observation_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
+        for id,name,path,operation in OBSERVATION_BINDINGS]
     if read('config/registry.json')!=registry:
         raise ValueError('task binding changed')
-    for entry in registry['task_bindings']+registry['lookup_bindings']:
+    for entry in registry['task_bindings']+registry['lookup_bindings']+registry['observation_bindings']:
         path=root/entry['path']
         if path.is_symlink() or not path.is_file() or not re.search(r'\b'+entry['operation']+r'\s*\(',path.read_text()):
             raise ValueError('missing task operation')

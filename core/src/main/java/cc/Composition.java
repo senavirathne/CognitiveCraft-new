@@ -5,6 +5,7 @@ import java.util.*;
 import cc.contract.Ports.*;
 import cc.contract.Continuation;
 import cc.contract.Lookup;
+import cc.contract.Cells;
 import cc.contract.Types.*;
 import cc.contract.Outcomes.*;
 import cc.platform.Lifecycle;
@@ -219,7 +220,25 @@ public final class Composition {
         }
     }
 
+    private static final class ReadAssignment extends Immediate {
+        ReadAssignment(Component owner){super(owner,Binding.REAL);}
+        Step<Optional<Cells.Claim>> acquire(Context now,Cells.Plan plan,
+                cc.coordination.directassignment.Contract leases){
+            return answer(now,leases.claim(plan,now));
+        }
+    }
     static final class Graph {
+        final cc.coordination.directassignment.Contract leases=new cc.coordination.directassignment.Real();
+        boolean current(Cells.Plan plan,FileStore files){
+            var catalog=files.catalog();
+            var request=plan.request();
+            if(!catalog.authorized(request) || plan.expected()!=catalog.revision())return false;
+            var policy=files.policy(request.authorized().grant()).orElse(null);
+            if(policy==null || !plan.program().pin().equals(policy.pin()))return false;
+            var method=catalog.method(request);
+            return plan.trial()?method.isEmpty() && policy.proposal().filter(plan.program()::equals).isPresent():
+                method.filter(row->row.program().equals(plan.program()) && row.decision().equals(plan.decision())).isPresent();
+        }
         private final EnumMap<Component,Object> ports=new EnumMap<>(Component.class);
         private final boolean simulation;
 
@@ -281,6 +300,13 @@ public final class Composition {
         Step<?> command(Component owner,Context context,Object value,PrincipalSource source,
                         Player player,Storage storage,Host host){
             if(!simulation && !context.preview() && host==Host.SERVER && storage instanceof FileStore files){
+                if((owner==Coordination || owner==Research) && value instanceof Cells.Plan plan){
+                    if(!current(plan,files))throw new IllegalArgumentException("superseded plan");
+                    return new ReadAssignment(owner).acquire(context,plan,leases);
+                }
+                if(owner==Execution && value instanceof Cells.Claim claim && player instanceof World world)
+                    return new cc.execution.irinterpreter.Real(c->leases.held(c) && current(c.plan(),files))
+                        .execute(context,claim,world);
                 if(owner==Knowledge && value instanceof Lookup.Request request)
                     return new cc.knowledge.Real(files.catalog()).lookup(context,request);
                 if(owner==Resolver && value instanceof Lookup.Input input)

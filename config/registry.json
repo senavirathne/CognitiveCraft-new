@@ -596,5 +596,56 @@
       "operation": "decide",
       "binding": "REAL"
     }
+  ],
+  "observation_bindings": [
+    {
+      "id": "1.7.4",
+      "name": "IRInterpreter",
+      "path": "core/src/main/java/cc/execution/irinterpreter/Real.java",
+      "operation": "execute",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.6.4",
+      "name": "DirectAssignment",
+      "path": "core/src/main/java/cc/coordination/directassignment/Real.java",
+      "operation": "claim",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.5.4",
+      "name": "IRValidation",
+      "path": "core/src/main/java/cc/research/irvalidation/Real.java",
+      "operation": "validate",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.5.5",
+      "name": "AdmissionDecision",
+      "path": "core/src/main/java/cc/research/admissiondecision/Real.java",
+      "operation": "assess",
+      "binding": "REAL"
+    },
+    {
+      "id": "adapter.World",
+      "name": "World",
+      "path": "fabric/src/main/java/cc/FabricWorld.java",
+      "operation": "cell",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.3.4",
+      "name": "ArtifactStore",
+      "path": "core/src/main/java/cc/knowledge/artifactstore/Real.java",
+      "operation": "method",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.3",
+      "name": "Knowledge",
+      "path": "core/src/main/java/cc/knowledge/Real.java",
+      "operation": "publish",
+      "binding": "REAL"
+    }
   ]
 }

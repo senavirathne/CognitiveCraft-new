@@ -38,7 +38,12 @@
     "core/src/main/java/cc/knowledge/compatibilitycheck/Contract.java",
     "core/src/main/java/cc/resolver/candidatefacts/Contract.java",
     "core/src/main/java/cc/resolver/pinchoice/Contract.java",
-    "core/src/main/java/cc/resolver/routedecision/Contract.java"
+    "core/src/main/java/cc/resolver/routedecision/Contract.java",
+    "core/src/main/java/cc/contract/Cells.java",
+    "core/src/main/java/cc/execution/irinterpreter/Contract.java",
+    "core/src/main/java/cc/coordination/directassignment/Contract.java",
+    "core/src/main/java/cc/research/irvalidation/Contract.java",
+    "core/src/main/java/cc/research/admissiondecision/Contract.java"
   ],
   "implementation": [
     "core/src/main/java/cc/Root.java",
@@ -86,7 +91,12 @@
     "core/src/main/java/cc/knowledge/compatibilitycheck/Real.java",
     "core/src/main/java/cc/resolver/candidatefacts/Real.java",
     "core/src/main/java/cc/resolver/pinchoice/Real.java",
-    "core/src/main/java/cc/resolver/routedecision/Real.java"
+    "core/src/main/java/cc/resolver/routedecision/Real.java",
+    "core/src/main/java/cc/adapter/CellCodec.java",
+    "core/src/main/java/cc/execution/irinterpreter/Real.java",
+    "core/src/main/java/cc/coordination/directassignment/Real.java",
+    "core/src/main/java/cc/research/irvalidation/Real.java",
+    "core/src/main/java/cc/research/admissiondecision/Real.java"
   ],
   "setup": [
     "AGENTS.md",

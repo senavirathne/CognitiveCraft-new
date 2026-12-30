@@ -1,6 +1,7 @@
 package cc.adapter;
 
 import cc.contract.Tasks.*;
+import cc.contract.Cells;
 import cc.contract.Types.*;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -13,9 +14,12 @@ final class TaskDirectory implements Directory {
     private record Address(UUID principal,String key,String source,String destination){}
     private final Map<Address,Grant> grants;
     private final Set<String> keys;
-    static final TaskDirectory EMPTY=new TaskDirectory(Map.of());
+    static final TaskDirectory EMPTY=new TaskDirectory(Map.of(),Map.of());
+    private final Map<Grant,Cells.Policy> policies;
+    Optional<Cells.Policy> policy(Grant grant){return Optional.ofNullable(policies.get(grant));}
 
-    private TaskDirectory(Map<Address,Grant> rows){
+    private TaskDirectory(Map<Address,Grant> rows,Map<Grant,Cells.Policy> rules){
+        policies=Map.copyOf(rules);
         grants=Map.copyOf(rows);
         var names=new HashSet<String>();
         for(var row:rows.values())names.add(row.key());
@@ -34,17 +38,27 @@ final class TaskDirectory implements Directory {
             var data=stream.readNBytes(65537);
             if(data.length>65536)return EMPTY;
             var entries=new HashMap<Address,Grant>();
+            var rules=new HashMap<Grant,Cells.Policy>();
+            var kinds=new HashMap<String,Boolean>();
             var lines=new String(data,StandardCharsets.US_ASCII).lines().iterator();
             while(lines.hasNext()){
                 var v=lines.next().split(" ",-1);
-                if(v.length!=18 || !v[0].equals("v1") || !v[1].equals(world.toString()))return EMPTY;
+                boolean cell=v[0].equals("v2");
+                if((cell?v.length<19 || v.length>23:v.length!=18 || !v[0].equals("v1")) ||
+                   !v[1].equals(world.toString()))return EMPTY;
                 var grant=new Grant(world,UUID.fromString(v[2]),UUID.fromString(v[3]),v[4],v[5],v[6],v[7],v[8],
                     point(v,9),Integer.parseInt(v[12]),Integer.parseInt(v[13]),v[14],point(v,15));
                 if(!v[2].equals(grant.principal().toString()) || !v[3].equals(grant.actor().toString()))return EMPTY;
+                if(kinds.computeIfAbsent(grant.key(),id->cell)!=cell)return EMPTY;
+                if(cell){
+                    var proposal=v.length==19?Optional.<Cells.Program>empty():Optional.of(
+                        new cc.research.irvalidation.Real().validate(grant.key(),v[18],Arrays.asList(v).subList(19,v.length)));
+                    rules.put(grant,new Cells.Policy(v[18],proposal));
+                }
                 var key=new Address(grant.principal(),grant.key(),grant.source(),grant.destination());
                 if(entries.putIfAbsent(key,grant)!=null)return EMPTY;
             }
-            return new TaskDirectory(entries);
+            return new TaskDirectory(entries,rules);
         }catch(IOException|IllegalArgumentException invalid){return EMPTY;}
     }
     private static Point point(String[] v,int i){
