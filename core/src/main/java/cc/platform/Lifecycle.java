@@ -1,5 +1,6 @@
 package cc.platform;
 import cc.contract.Types.*;
+import cc.execution.movement.Contract.Report;
 import cc.contract.Outcomes.*;
 import java.util.*;
 import java.util.concurrent.CompletionStage;
@@ -64,6 +65,8 @@ public final class Lifecycle {
     }
     public static Status command(UUID run,UUID trace,List<Stage> stages,long left,CommandReply reply){
         String text=switch(reply.answer()){
+            case MOVE_ARRIVED -> "Movement arrived";
+            case MOVE_STOPPED -> "Movement stopped";
             case CELL_TRIAL -> "Observation admitted "+observation(reply);
             case CELL_READ -> "Observation reused "+observation(reply);
             case CELL_REFUSED -> "Observation unavailable";
@@ -102,7 +105,7 @@ public final class Lifecycle {
             case LOOKUP_CARRY -> "Task carrier full";
         };
         var reason=switch(reply.answer()){
-            case CELL_REFUSED -> Reason.TARGET_UNAVAILABLE;
+            case MOVE_STOPPED,CELL_REFUSED -> Reason.TARGET_UNAVAILABLE;
             case CELL_NO_MODEL -> Reason.MODEL_UNAVAILABLE;
             case LOOKUP_UNAVAILABLE -> Reason.STORAGE_UNAVAILABLE;
             case LOOKUP_INVALID -> Reason.ARTIFACT_INVALID;
@@ -128,6 +131,10 @@ public final class Lifecycle {
         var row=status(text,run,trace,Phase.CLOSED,stages,left,terminal);
         return new Status(run,trace,row.phase(),stages,row.remaining(),row.terminal(),row.message(),Optional.of(reply));
     }
+    public static Status attach(Status base,Report report){
+        return new Status(base.run(),base.trace(),base.phase(),base.stages(),base.remaining(),
+            base.terminal(),base.message(),base.reply(),Optional.of(report));
+    }
     /** PENDING at the storage boundary is an open execution intent. Without a
      * terminal, a restart cannot tell whether the effect or its cleanup ran. */
     public static Status interrupt(Status start,boolean neverDispatched){
@@ -135,7 +142,10 @@ public final class Lifecycle {
         if(start.phase()==Phase.PENDING && !neverDispatched)
             terminal=new Terminal(Shell.INTERRUPTED,Optional.empty(),Reason.INTERRUPTED,
                 Optional.empty(),Binding.REAL,new Effects(Certainty.UNCERTAIN,0,0,List.of()));
-        return transition(start.run(),start.trace(),Phase.CLOSED,start.stages(),0,terminal);
+        var row=transition(start.run(),start.trace(),Phase.CLOSED,start.stages(),0,terminal);
+        return start.motion().isEmpty()?row:attach(row,new Report(start.motion().get().ticket(),
+            neverDispatched?cc.execution.movement.Contract.Outcome.DENIED:
+                cc.execution.movement.Contract.Outcome.UNCERTAIN,List.of()));
     }
     /** A refusal never grants the server permission to dispatch or expose the ID. */
     public static Snapshot refuse(Snapshot prior,boolean settle){

@@ -5,6 +5,9 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.nio.charset.StandardCharsets;
 import cc.contract.Types.*;
+import cc.execution.movement.Contract;
+import cc.execution.movement.Contract.Ticket;
+import cc.execution.movement.Contract.Report;
 import cc.contract.Tasks;
 import cc.contract.Lookup;
 import cc.contract.Cells;
@@ -46,6 +49,7 @@ final class Root implements App {
     // join must not revive a departed connection or its pending submission.
     private record Session(long epoch,boolean connected){}
     // Serialize competing offers until the existing writer has settled the first.
+    private final Set<UUID> uncertainMotion=new HashSet<>();
     private final Map<UUID,UUID> enrolling=new HashMap<>();
     private final Map<UUID,Session> sessions=new HashMap<>();
     private static final int HOT_LIMIT=64;
@@ -265,6 +269,8 @@ final class Root implements App {
         if(Lifecycle.refused(row.status()))return;
         // Keep the saved terminal distinct from a temporary storage fence.
         // Its private presentation is derived only at the owner boundary.
+        row.status().motion().filter(r->r.outcome()==Contract.Outcome.UNCERTAIN)
+            .ifPresent(r->uncertainMotion.add(r.ticket().grant().actor()));
         remember(row.scope(),row.status());
         if(history.size()>HOT_LIMIT){broken=true;return;}
         var id=row.status().run();
@@ -516,6 +522,7 @@ final class Root implements App {
             return;
         }
         stopped=true;
+        scheduler.slice(Run::stopNavigation);
         sessions.clear();
         try{store.close();}
         catch(RuntimeException|Error failure){closeFailure=failure;throw failure;}
@@ -693,7 +700,7 @@ final class Root implements App {
             if(lastExpiry==cutoff)return;
             lastExpiry=cutoff;
             Component owner=switch(activity){
-                case COMPONENT_WAIT,CLEANUP_WAIT -> waiting==null?null:waiting.owner();
+                case COMPONENT_WAIT,CLEANUP_WAIT -> moving!=null?Execution:waiting==null?null:waiting.owner();
                 case DISPATCH -> stages.size()<route.size()?route.get(stages.size()):null;
                 default -> null;
             };
@@ -710,6 +717,9 @@ final class Root implements App {
         final String operation;
         final Intent command;
         Cells.Claim claim;
+        Ticket ticket;
+        Contract moving;
+        Report report;
         final Composition.Inspection inspection;
         final Recorder.Trace events=recorder==null?null:recorder.trace(id,trace);
         final List<Stage> stages=new ArrayList<>();
@@ -743,8 +753,21 @@ final class Root implements App {
         Status current(){
             return phase==Phase.FENCED?fenced(id,trace,stages,deadline-tick,fence):transition(id,trace,phase,stages,deadline-tick,null);
         }
+        private Ticket reserveMotion(){
+            if(command==null || host!=Host.SERVER || mode!=Mode.PRODUCTION || !"teach".equals(operation)
+                || !Tasks.parameters(command) || !"1".equals(command.arguments().get("quantity"))
+                || !(store instanceof cc.adapter.FileStore files) || !(player instanceof World))return null;
+            var grant=files.lookup(scope,command).orElse(null);
+            if(grant==null || !grant.matches(scope,grant.actor(),command) || uncertainMotion.contains(grant.actor()) ||
+                !files.citizens(scope).villagers().equals(List.of(grant.actor())))return null;
+            var program=files.policy(grant).flatMap(Cells.Policy::proposal).filter(Cells.Program::movesSource);
+            return program.isEmpty()?null:new Ticket(scope,id,trace,source.epoch(),generation,deadline,
+                grant,program.get().pin());
+        }
         void start(Phase open){
-            var status=transition(id,trace,open,List.of(),400,null);
+            ticket=reserveMotion();
+            var status=transition(id,trace,ticket==null?open:Phase.PENDING,List.of(),400,null);
+            if(ticket!=null)status=attach(status,new Report(ticket,Contract.Outcome.ARMED,List.of()));
             if(!(store instanceof AdmissionStore writer)){
                 write(status,0);
                 return;
@@ -756,6 +779,14 @@ final class Root implements App {
             ack=writer.prepare(prepared,withdrawn).toCompletableFuture();
         }
         void write(Status status,long revision){
+            if(ticket!=null && revision==1){
+                if(report==null)report=new Report(ticket,Contract.Outcome.DENIED,List.of());
+                if(report.outcome()==Contract.Outcome.UNCERTAIN){
+                    uncertainMotion.add(ticket.grant().actor());
+                    status=Lifecycle.interrupt(admission.status(),false);
+                }
+                status=attach(status,report);
+            }
             expected=new Snapshot(scope,source.epoch(),generation,revision+1,status);
             publication=Math.min(tick+100,deadline);
             ack=(status.reply().isPresent()?Composition.settlement(store,expected,revision,null)
@@ -829,7 +860,14 @@ final class Root implements App {
             try{write(transition(id,trace,Phase.CLOSED,stages,deadline-tick,terminal),1);}
             catch(RuntimeException ex){fail(Fence.STORAGE);}
         }
+        private void stopNavigation(){
+            if(moving!=null){
+                report=moving.cancel(tick);
+                moving=null;
+            }
+        }
         void cancel(Reason why){
+            stopNavigation();
             if(events!=null)events.cancelled(why);
             generation++;
             value=null;
@@ -895,7 +933,9 @@ final class Root implements App {
             seal(new Terminal(shell,Optional.empty(),stopReason,Optional.of(waiting.owner()),Binding.SIMULATED,effects));
         }
         void publish(Status status){
-            if(claim!=null){graph.leases.release(claim);claim=null;}
+            if(claim!=null && (ticket==null || !uncertainMotion.contains(ticket.grant().actor()))){
+                graph.leases.release(claim);claim=null;
+            }
             if(command!=null && command.purpose() instanceof Enrollment target)
                 enrolling.remove(target.villager(),id);
             var result=visible(status);
@@ -918,6 +958,14 @@ final class Root implements App {
                         interrupted.terminal().orElseThrow().owner(),interrupted.terminal().orElseThrow().binding(),
                         new Effects(Certainty.UNCERTAIN,0,0,List.of()));
                     interrupted=transition(id,trace,Phase.CLOSED,stages,0,end);
+                }
+                if(ticket!=null){
+                    stopNavigation();
+                    interrupted=Lifecycle.interrupt(admission.status(),report==null);
+                    if(report!=null){
+                        uncertainMotion.add(ticket.grant().actor());
+                        interrupted=attach(interrupted,new Report(ticket,Contract.Outcome.UNCERTAIN,report.samples()));
+                    }
                 }
                 expected=new Snapshot(scope,source.epoch()+1,++generation,2,interrupted);
                 value=null;
@@ -1228,6 +1276,27 @@ final class Root implements App {
                 };
             });
         }
+        private boolean stillAuthorized(){
+            return valid(source) && accepted && admission==offer && admission.status().motion()
+                .filter(r->r.ticket().equals(ticket) && r.outcome()==Contract.Outcome.ARMED).isPresent()
+                && generation==ticket.generation() && !uncertainMotion.contains(ticket.grant().actor())
+                && claim!=null && graph.leases.held(claim) && claim.plan().decision().equals(id)
+                && graph.current(claim.plan(),(cc.adapter.FileStore)store);
+        }
+        private void navigate(){
+            var outcome=moving.advance(tick,stillAuthorized());
+            if(outcome.isEmpty())return;
+            report=outcome.get();
+            if(report.outcome()==Contract.Outcome.TIMEOUT)
+                expired(tick==deadline-120?TimeoutLimit.EXECUTION_WINDOW:TimeoutLimit.OPERATION_WAIT,
+                    TimeoutActivity.COMPONENT_WAIT,tick);
+            moving=null;
+            value=null;
+            phase=Phase.CLOSING;
+            handoffs++;lastProgress=tick;
+            var answer=report.outcome()==Contract.Outcome.ARRIVED?Answer.MOVE_ARRIVED:Answer.MOVE_STOPPED;
+            write(Lifecycle.command(id,trace,stages,deadline-tick,new CommandReply(answer)),1);
+        }
         void receiveCommand(Object output,Context context){
             if(!valid(source)){cancel(Reason.AUTHORITY_DENIED);return;}
             var purpose=command.purpose();
@@ -1296,9 +1365,22 @@ final class Root implements App {
                 reply=new CommandReply(Answer.CELL_REFUSED);
                 if(result.orElse(null) instanceof Cells.Proof proof && proof.claim()==claim && graph.leases.held(claim)
                         && context.tick()==tick && graph.current(claim.plan(),(cc.adapter.FileStore)store)){
-                    var recommendation=new cc.research.admissiondecision.Real().assess(context,proof);
-                    if(recommendation.isPresent())reply=new cc.knowledge.Real(((cc.adapter.FileStore)store).catalog())
-                        .publish(context,claim.plan(),recommendation.get());
+                    if(claim.plan().program().movesSource()){
+                        if(ticket!=null && stillAuthorized()){
+                            var handle=graph.motion(context,proof,ticket,(cc.adapter.FileStore)store,(World)player);
+                            if(handle.isPresent()){
+                                // The only legal program is a single instruction with no previous attempt.
+                                moving=new cc.execution.movement.Real(ticket,handle.get(),0,0);
+                                navigate();
+                                return;
+                            }
+                            reply=new CommandReply(Answer.MOVE_STOPPED);
+                        }
+                    }else{
+                        var recommendation=new cc.research.admissiondecision.Real().assess(context,proof);
+                        if(recommendation.isPresent())reply=new cc.knowledge.Real(((cc.adapter.FileStore)store).catalog())
+                            .publish(context,claim.plan(),recommendation.get());
+                    }
                 }
             }else if(stages.size()==2 && output instanceof Inventory result
                     && !result.simulated() && value.equals(result.scope())){
@@ -1359,6 +1441,7 @@ final class Root implements App {
                     admit();
                     return;
                 }
+                if(moving!=null){navigate();return;}
                 if(tick>=deadline-120){
                     expired(TimeoutLimit.EXECUTION_WINDOW,waiting==null?TimeoutActivity.DISPATCH:
                         TimeoutActivity.COMPONENT_WAIT,deadline-120);
@@ -1435,7 +1518,11 @@ final class Root implements App {
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);
             }catch(RuntimeException ex){
                 // An invalid or missing reply does not disprove the persisted intent.
-                if(phase==Phase.CLEANUP || phase==Phase.ACTIVE && executionAttempted)lostOutcome();
+                if(phase==Phase.ACTIVE && ticket!=null){
+                    stopNavigation();
+                    if(report!=null)report=new Report(ticket,Contract.Outcome.UNCERTAIN,report.samples());
+                    finish(Shell.FAILED,Reason.ACTION_FAILED);
+                }else if(phase==Phase.CLEANUP || phase==Phase.ACTIVE && executionAttempted)lostOutcome();
                 else if(phase==Phase.ACTIVE)finish(Shell.FAILED,Reason.ACTION_FAILED);
                 else fail(Fence.STORAGE);
             }

@@ -31,7 +31,7 @@ final class FabricWorld {
     }
 
     // Validate every address without a chunk load. Never open a menu or generate loot.
-    private static boolean loaded(ServerPlayer player,BlockPos pos){
+    static boolean loaded(ServerPlayer player,BlockPos pos){
         var level=player.level();
         return level.isInWorldBounds(pos) && level.getWorldBorder().isWithinBounds(pos)
             && level.getChunkSource().hasChunk(pos.getX()>>4,pos.getZ()>>4);

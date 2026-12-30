@@ -22,7 +22,7 @@ public final class Real extends cc.Composition.Immediate implements Contract {
         var context=new Context(now.scope(),now.epoch(),now.run(),now.generation(),now.deadline(),now.budget(),
             1,first.predecessor(),now.tick(),false);
         var query=new Tasks.Read(context,original.subject(),original.intent(),original.grant());
-        if(plan.program().selectsSource()){
+        if(plan.program().selectsSource() || plan.program().movesSource()){
             var lookup=new cc.execution.targetlookup.Real();
             var firstScan=world.sources(query,false);
             if(firstScan.isEmpty() || firstScan.get().request()!=query || !current.test(claim))

@@ -663,5 +663,21 @@
       "operation": "sources",
       "binding": "REAL"
     }
+  ],
+  "motion_bindings": [
+    {
+      "id": "1.7.7",
+      "name": "Movement",
+      "path": "core/src/main/java/cc/execution/movement/Real.java",
+      "operation": "advance",
+      "binding": "REAL"
+    },
+    {
+      "id": "adapter.World",
+      "name": "World",
+      "path": "fabric/src/main/java/cc/FabricMovement.java",
+      "operation": "start",
+      "binding": "REAL"
+    }
   ]
 }

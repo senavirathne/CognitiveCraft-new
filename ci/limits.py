@@ -52,6 +52,10 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         pin = SOURCE_HANDOFF
         if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
             raise ValueError('missing source ancestor')
+        frozen = motion_contracts(git, frozen)
+        pin = MOTION_HANDOFF
+        if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
+            raise ValueError('missing movement ancestor')
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -205,6 +209,23 @@ def source_contracts(git, base):
         raise ValueError('unexpected source contract change')
     return base|set(SOURCE_CONTRACTS)
 
+MOTION_PARENT = '0e5e45ad577e1415f80a09d22e364af250e23878'
+MOTION_HANDOFF = '5ea8f55629e399758359bff4854dd858f7f391a8'
+MOTION_CONTRACTS = ('core/src/main/java/cc/execution/movement/Contract.java',)
+MOTION_SOURCES = ('core/src/main/java/cc/execution/movement/Real.java', 'core/src/main/java/cc/adapter/MotionCodec.java', 'fabric/src/main/java/cc/FabricMovement.java')
+MOTION_BINDINGS = (('1.7.7', 'Movement', 'core/src/main/java/cc/execution/movement/Real.java', 'advance'), ('adapter.World', 'World', 'fabric/src/main/java/cc/FabricMovement.java', 'start'))
+
+def motion_contracts(git, base):
+    if git('show','-s','--format=%P',MOTION_HANDOFF).decode().strip()!=MOTION_PARENT:
+        raise ValueError('wrong movement contract parent')
+    git('merge-base','--is-ancestor',SOURCE_HANDOFF,MOTION_PARENT)
+    if git('diff','--name-only',SOURCE_HANDOFF,MOTION_PARENT,'--',*base):
+        raise ValueError('previous source contract changed')
+    changed={'core/src/main/java/cc/contract/'+name+'.java' for name in ('Cells','Ports','Types')}
+    if set(git('diff','--name-only',MOTION_PARENT,MOTION_HANDOFF).decode().splitlines())!=changed|set(MOTION_CONTRACTS):
+        raise ValueError('unexpected movement contract change')
+    return base|set(MOTION_CONTRACTS)
+
 def task_registry(root):
     def prior(path):
         return json.loads(subprocess.check_output(['git','show',TASK_PARENT+':'+path],cwd=root))
@@ -223,6 +244,10 @@ def task_registry(root):
         raise ValueError('wrong observation predecessor inventory')
     inventory['contracts'].extend(SOURCE_CONTRACTS)
     inventory['implementation'].extend(SOURCE_SOURCES)
+    if inventory!=json.loads(subprocess.check_output(['git','show',MOTION_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong source predecessor inventory')
+    inventory['contracts'].extend(MOTION_CONTRACTS)
+    inventory['implementation'].extend(MOTION_SOURCES)
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')
@@ -242,9 +267,13 @@ def task_registry(root):
         raise ValueError('wrong observation predecessor bindings')
     registry['source_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
         for id,name,path,operation in SOURCE_BINDINGS]
+    if registry!=json.loads(subprocess.check_output(['git','show',MOTION_PARENT+':config/registry.json'],cwd=root)):
+        raise ValueError('wrong source predecessor bindings')
+    registry['motion_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
+        for id,name,path,operation in MOTION_BINDINGS]
     if read('config/registry.json')!=registry:
         raise ValueError('task binding changed')
-    for entry in registry['task_bindings']+registry['lookup_bindings']+registry['observation_bindings']+registry['source_bindings']:
+    for entry in registry['task_bindings']+registry['lookup_bindings']+registry['observation_bindings']+registry['source_bindings']+registry['motion_bindings']:
         path=root/entry['path']
         if path.is_symlink() or not path.is_file() or not re.search(r'\b'+entry['operation']+r'\s*\(',path.read_text()):
             raise ValueError('missing task operation')

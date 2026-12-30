@@ -52,6 +52,19 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
         }
         return Optional.empty();
     }
+    public Optional<cc.execution.movement.Contract.Navigator> navigation(
+            cc.execution.movement.Contract.Ticket ticket,cc.contract.Cells.Sample sample){
+        var subject=sample.read().subject();
+        if(subject.world().equals(world))for(var entry:players.entrySet()){
+            if(!entry.getValue().equals(subject))continue;
+            var link=entry.getKey();
+            var current=link.getPlayer();
+            return FabricMovement.bind(current,ticket,sample,()->subject.equals(players.get(link)) &&
+                link.isAcceptingMessages() && link.getPlayer()==current && current.connection==link &&
+                current.getUUID().equals(subject.principal()));
+        }
+        return Optional.empty();
+    }
     public cc.contract.Tasks.Observation observe(cc.contract.Tasks.Read query){
         var subject=query.subject();
         if(subject.world().equals(world))for(var entry:players.entrySet()){

@@ -229,6 +229,24 @@ public final class Composition {
     }
     static final class Graph {
         final cc.coordination.directassignment.Contract leases=new cc.coordination.directassignment.Real();
+        Optional<cc.execution.movement.Contract.Navigator> motion(Context now,Cells.Proof proof,
+                cc.execution.movement.Contract.Ticket ticket,FileStore files,World world){
+            var claim=proof.claim();
+            var plan=claim.plan();
+            var read=plan.request().authorized();
+            var sample=proof.observed();
+            var query=sample.read();
+            if(!leases.held(claim) || !current(plan,files) || !plan.trial() || !plan.program().movesSource() ||
+                !ticket.matches(now) || !ticket.trace().equals(read.context().predecessor()) ||
+                !ticket.grant().equals(read.grant()) || !ticket.pin().equals(plan.program().pin()) ||
+                !Lookup.sameRun(now,claim.context(),5,now.predecessor()) ||
+                !Lookup.sameRun(query.context(),read.context(),1,ticket.trace()) || query.context().tick()!=now.tick() ||
+                !query.intent().equals(read.intent()) || !query.grant().equals(read.grant()) ||
+                !query.subject().equals(read.subject()) || !sample.source() || !sample.point().equals(read.grant().first()) ||
+                proof.witness()==sample || proof.witness().read()!=query || !sample.equals(proof.witness()))
+                return Optional.empty();
+            return world.navigation(ticket,sample);
+        }
         boolean current(Cells.Plan plan,FileStore files){
             var catalog=files.catalog();
             var request=plan.request();

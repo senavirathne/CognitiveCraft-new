@@ -125,10 +125,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // v4 records refusal independently of interruption before the first step.
             // v5 is private from its first byte. Only a separate decision opens the run.
             boolean observation=status.reply().flatMap(CommandReply::observation).isPresent();
+            if(status.motion().isPresent())out.writeInt(8);
             out.writeInt(observation?7:commandResult(status)?6:Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
             uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());out.writeUTF(scope.mode().name());
             out.writeLong(s.epoch());out.writeLong(s.generation());out.writeLong(s.revision());
             uuid(out,status.run());uuid(out,status.trace());out.writeLong(status.remaining());
+            if(status.motion().isPresent())MotionCodec.write(out,status.motion().get());
             out.writeInt(status.stages().size());
             for(var stage:status.stages()){
                 out.writeUTF(stage.owner().name());out.writeUTF(stage.binding().name());out.writeLong(stage.sequence());
@@ -183,6 +185,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return payload;
     }
     private static void validate(Snapshot row)throws IOException{
+        MotionCodec.validate(row);
         var status=row.status();
         if(status.stages().size()>7 || status.remaining()<0 || status.remaining()>400 ||
                 row.epoch()<0 || row.generation()<1)throw new IOException();
@@ -200,6 +203,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 boolean resolution=reply.answer().name().startsWith("LOOKUP_");
                 int count=status.stages().size();
                 int expected=resolution || reply.answer()==Answer.CELL_NO_MODEL?3:metadata?2:1;
+                if(MotionCodec.movement(reply.answer()))expected=5;
                 if(reply.answer()==Answer.CELL_REFUSED)expected=count==4?4:5;
                 if(reply.observation().isPresent()){
                     expected=5;
@@ -211,8 +215,9 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                         cell.trial() && status.stages().get(3).owner()!=Component.Research)
                         throw new IOException("unbound observation");
                 }
+                var base=Lifecycle.command(status.run(),status.trace(),status.stages(),status.remaining(),reply);
                 if(reply.total()>MAX_RUNS || count!=expected ||
-                        !status.equals(Lifecycle.command(status.run(),status.trace(),status.stages(),status.remaining(),reply)))
+                        !status.equals(status.motion().map(r->Lifecycle.attach(base,r)).orElse(base)))
                     throw new IOException("command answer");
             }else{
                 var end=status.terminal().get();
@@ -260,10 +265,13 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private static Snapshot decode(Path path,byte[] data)throws Exception{
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
+            boolean motion=version==8;
+            if(motion)version=in.readInt();
             if(version<1 || version>7)throw new UnsupportedOperationException();
             var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
             long epoch=in.readLong(), generation=in.readLong(),revision=in.readLong();
             var id=uuid(in);var trace=uuid(in);long left=in.readLong();
+            var report=motion?MotionCodec.read(in,scope,id,trace):null;
             if(path!=null && !path.getFileName().toString().equals(id+".run"))throw new IOException();
             int count=in.readInt();
             if(count<0 || count>7)throw new IOException();
@@ -313,9 +321,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 if(!Lifecycle.refused(status) || revision!=2 && !(revision==3 && terminal!=null))
                     throw new IOException("invalid refusal");
             }else if(revision!=(terminal==null?1:2))throw new IOException();
+            if(motion)status=Lifecycle.attach(status,report);
             var row=new Snapshot(scope,epoch,generation,revision,status);
             validate(row);
-            if(version==7 && !Arrays.equals(data,encode(row)))throw new IOException("noncanonical observation");
+            if((motion || version==7) && !Arrays.equals(data,encode(row)))throw new IOException("noncanonical observation");
             return row;
         }
     }
@@ -354,7 +363,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,
-            boolean refused,byte[] fingerprint,Status answer){}
+            boolean refused,byte[] fingerprint,Status answer,cc.execution.movement.Contract.Ticket intent){}
     // A host lookup must never touch the filesystem or observe the worker's
     // tentative Book. Replace membership and corrected opening answers together.
     // Between replacements the same single writer updates only published rows.
@@ -584,9 +593,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                         : status.phase()==Phase.CLOSED && (!before.refused() || Lifecycle.refused(status)));
                 default -> false;
             };
+            if(event.kind()==SETTLE && !Objects.equals(before==null?null:before.intent(),MotionCodec.ticket(status)) ||
+                status.motion().isPresent() && event.kind()!=SETTLE && event.kind()!=ACCEPT && event.kind()!=LEGACY)
+                throw new IOException("unbound movement");
             if(!legal || before==null && heads.size()>=MAX_RUNS)throw new IOException("invalid transition");
             if(commandResult(status)){
-                if(event.kind()!=SETTLE || before.phase()!=Phase.ACTIVE)throw new IOException("command without opening");
+                if(event.kind()!=SETTLE || before.phase()!=Phase.ACTIVE && before.intent()==null)throw new IOException("command without opening");
                 format=Math.max(format,2);
                 var record=Registration.enrollment(row);
                 if(record!=null)register(record,false);
@@ -606,7 +618,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                         && watched.ids().contains(status.run()))answer=status;
             }
             heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
-                row.generation(),status.phase(),Lifecycle.refused(status),fingerprint,answer));
+                row.generation(),status.phase(),Lifecycle.refused(status),fingerprint,answer,MotionCodec.ticket(status)));
             advance(event,digest,fingerprint);
         }
         void advance(Change event,MessageDigest digest,byte[] fingerprint)throws IOException{
@@ -641,7 +653,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private Snapshot checked(Path file,boolean recovery)throws Exception{
         byte[] data=sealed(file);
         var row=decode(file,data);
-        if(commandResult(row.status()) && !book.published)throw new IOException("unpublished command");
+        if((commandResult(row.status()) || row.status().motion().isPresent()) && !book.published)throw new IOException("unpublished command");
         book.verify(row,data);
         if(recovery && book.scan!=null){
             try{book.scan.fold(new Change(LEGACY,data,row));}
@@ -1343,8 +1355,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             byte[] data;
             try{
                 validate(s);
+                if(closing && !Objects.equals(head.intent(),MotionCodec.ticket(s.status())) ||
+                    s.status().motion().isPresent() && !closing && !deciding)return conflict;
                 if(commandResult(s.status())){
-                    if(head==null || head.phase()!=Phase.ACTIVE)return conflict;
+                    if(head==null || head.phase()!=Phase.ACTIVE && head.intent()==null)return conflict;
                     var record=Registration.enrollment(s);
                     if(record!=null && !book.allowed(record))return conflict;
                     var cell=s.status().reply().flatMap(CommandReply::observation);
