@@ -304,13 +304,12 @@ INVENTORY_CONTRACT_CHANGES = {
 }
 INVENTORY_SOURCES = (
     'core/src/main/java/cc/adapter/InventoryCodec.java',
-    'core/src/test/java/cc/execution/InventoryReadTest.java',
     'fabric/src/main/java/cc/FabricInventoryRead.java',
 )
 INVENTORY_BINDINGS = (
     ('1.7.10', 'InventoryRead', 'core/src/main/java/cc/execution/inventoryread/Real.java', 'read'),
     ('1.7.4', 'IRInterpreter', 'core/src/main/java/cc/execution/irinterpreter/Real.java', 'readInventory'),
-    ('adapter.World', 'World', INVENTORY_SOURCES[2], 'bind'),
+    ('adapter.World', 'World', INVENTORY_SOURCES[1], 'bind'),
 )
 
 def inventory_contracts(git, base):
