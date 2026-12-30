@@ -32,8 +32,12 @@ public final class Ports {
     public interface Clock { long tick(); }
     public record Query(UUID actor,long revision) {}
     public record Permit(UUID actor,UUID intent) {}
-    /** A native provider supplies a single-turn observation only after scope validation. */
+    /** Separate observation from explicitly scoped native motion. */
     public interface World {
+        default Optional<cc.execution.movement.Contract.Navigator> navigation(
+                cc.execution.movement.Contract.Ticket intent,Cells.Sample source){
+            return Optional.empty();
+        }
         default Optional<cc.execution.targetlookup.Contract.Scan> sources(Tasks.Read request,boolean witness){
             return Optional.empty();
         }
