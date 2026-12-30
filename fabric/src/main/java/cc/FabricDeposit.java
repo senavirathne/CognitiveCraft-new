@@ -57,6 +57,7 @@ final class FabricDeposit implements Destination {
     }
 
     private boolean permitted() {
+        // A queued path can coexist with an actor at physical rest.
         var grant = ticket.pickup().ticket().origin().ticket().grant();
         if (!level.getServer().isSameThread() || !connected.getAsBoolean() ||
             player.level() != level || !player.isAlive() || player.isRemoved() || player.isSpectator() ||
@@ -65,7 +66,7 @@ final class FabricDeposit implements Destination {
             actor.level() != level || level.getEntity(grant.actor()) != actor ||
             !actor.isAlive() || actor.isRemoved() || actor.isNoAi() || actor.isBaby() ||
             actor.isSleeping() || actor.isPassenger() || actor.isLeashed() ||
-            !actor.onGround() || !actor.getNavigation().isDone() ||
+            !actor.onGround() || actor.getDeltaMovement().horizontalDistanceSqr() != 0 ||
             !level.getGameRules().get(GameRules.MOB_GRIEFING) ||
             !FabricWorld.loaded(player, actor.blockPosition()) || !FabricWorld.loaded(player, target) ||
             !player.mayInteract(level, actor.blockPosition()) || !player.mayInteract(level, target) ||
