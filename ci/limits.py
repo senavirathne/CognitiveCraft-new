@@ -40,6 +40,10 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         pin = LOOKUP_HANDOFF
         if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
             raise ValueError('missing lookup ancestor')
+        check_reply_contract(git, frozen)
+        pin = REPLY_HANDOFF
+        if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
+            raise ValueError('missing reply ancestor')
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -124,6 +128,19 @@ def lookup_contracts(git, base):
     if set(git('diff','--name-only',LOOKUP_PARENT,LOOKUP_HANDOFF).decode().splitlines())!=changes|set(LOOKUP_CONTRACTS):
         raise ValueError('unexpected lookup contract change')
     return base|set(LOOKUP_CONTRACTS)
+
+REPLY_PARENT = 'f468910edf98610ff533e6f0140503ef8a23ece2'
+REPLY_HANDOFF = '9a35b4ceaa35e08160a52bbeb1a720f5d34fa5ee'
+
+def check_reply_contract(git, base):
+    if git('show','-s','--format=%P',REPLY_HANDOFF).decode().strip()!=REPLY_PARENT:
+        raise ValueError('wrong reply contract parent')
+    git('merge-base','--is-ancestor',LOOKUP_HANDOFF,REPLY_PARENT)
+    if git('diff','--name-only',LOOKUP_HANDOFF,REPLY_PARENT,'--',*base):
+        raise ValueError('previous lookup contract changed')
+    path = 'core/src/main/java/cc/contract/Types.java'
+    if git('diff','--name-only',REPLY_PARENT,REPLY_HANDOFF).decode().splitlines()!=[path]:
+        raise ValueError('unexpected reply contract change')
 
 def task_registry(root):
     def prior(path):

@@ -1203,7 +1203,9 @@ final class Root implements App {
                 case UNSUPPORTED_RUNTIME -> Answer.LOOKUP_UNSUPPORTED;
                 case NEEDS_PLANNING -> Answer.LOOKUP_PLANNING;
                 case BLOCKED -> switch(decision.reason()){
-                    case STORAGE_UNAVAILABLE,ARTIFACT_INVALID -> Answer.LOOKUP_UNAVAILABLE;
+                    case STORAGE_UNAVAILABLE -> Answer.LOOKUP_UNAVAILABLE;
+                    case ARTIFACT_INVALID -> Answer.LOOKUP_INVALID;
+                    case ARTIFACT_QUARANTINED -> Answer.LOOKUP_QUARANTINED;
                     case STALE_OBSERVATION -> Answer.LOOKUP_STALE;
                     case ACTOR_UNAVAILABLE -> Answer.LOOKUP_ACTOR;
                     case TARGET_UNAVAILABLE -> Answer.LOOKUP_TARGET;

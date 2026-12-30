@@ -76,6 +76,8 @@ public final class Lifecycle {
             case LOOKUP_DENIED -> "Task access denied";
             case LOOKUP_STALE -> "Task observation expired";
             case LOOKUP_UNAVAILABLE -> "Task knowledge unavailable";
+            case LOOKUP_INVALID -> "Task knowledge inventory invalid";
+            case LOOKUP_QUARANTINED -> "Task method quarantined";
             case LOOKUP_BLOCKED -> "Task prerequisite unavailable";
             case LOOKUP_INCOMPATIBLE -> "Task method incompatible";
             case LOOKUP_MISSING -> "Task method missing";
@@ -90,6 +92,8 @@ public final class Lifecycle {
         };
         var reason=switch(reply.answer()){
             case LOOKUP_UNAVAILABLE -> Reason.STORAGE_UNAVAILABLE;
+            case LOOKUP_INVALID -> Reason.ARTIFACT_INVALID;
+            case LOOKUP_QUARANTINED -> Reason.ARTIFACT_QUARANTINED;
             case LOOKUP_STALE -> Reason.STALE_OBSERVATION;
             case LOOKUP_UNSUPPORTED -> Reason.UNSUPPORTED_PRIMITIVE;
             case LOOKUP_BLOCKED,LOOKUP_MISSING,LOOKUP_PLANNING -> Reason.KNOWLEDGE_REQUIRED;

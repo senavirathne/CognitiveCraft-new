@@ -22,7 +22,7 @@ public final class Real implements Contract {
     private static final class Closure {
         final Map<String,Integer> depth=new HashMap<>();
         final Set<String> active=new HashSet<>();
-        boolean quarantined,denied,blocked;
+        boolean quarantined,knowledgeRequired,denied,blocked;
         boolean visit(Entry entry,Page page,int level){
             if(level>4 || entry==null || entry.revision()>page.revision())return false;
             String hash=entry.hash();
@@ -32,7 +32,8 @@ public final class Real implements Contract {
             var body=entry.body();
             if(depth.size()>16 || body.ir()!=1 || body.runtime()!=1 || !digest(body).equals(hash))return false;
             quarantined|=entry.quarantined();
-            denied|=!entry.permitted() || !entry.eligible();
+            knowledgeRequired|=!entry.eligible();
+            denied|=!entry.permitted();
             blocked|=!entry.ready();
             active.add(hash);
             for(var pin:body.dependencies()){
@@ -46,8 +47,10 @@ public final class Real implements Contract {
     public Candidate check(Entry entry,Page page){
         var graph=new Closure();
         var reason=!graph.visit(entry,page,1)?Reason.DEPENDENCY_INCOMPATIBLE:
-            graph.quarantined?Reason.ARTIFACT_QUARANTINED:graph.denied?Reason.AUTHORITY_DENIED:
-            graph.blocked?Reason.RESOURCE_MISSING:Reason.NONE;
+            graph.quarantined?Reason.ARTIFACT_QUARANTINED:
+            graph.blocked?Reason.RESOURCE_MISSING:
+            graph.knowledgeRequired?Reason.KNOWLEDGE_REQUIRED:
+            graph.denied?Reason.AUTHORITY_DENIED:Reason.NONE;
         return new Candidate(entry.hash(),entry.decision(),reason);
     }
 }

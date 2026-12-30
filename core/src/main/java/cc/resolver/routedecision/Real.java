@@ -21,6 +21,7 @@ public final class Real implements Contract {
         var reasons=EnumSet.noneOf(Reason.class);
         for(var c:input.view().candidates())reasons.add(c.reason());
         if(reasons.contains(Reason.RESOURCE_MISSING))return stop(input,Route.BLOCKED,Reason.RESOURCE_MISSING);
+        if(reasons.contains(Reason.KNOWLEDGE_REQUIRED))return stop(input,Route.BLOCKED,Reason.KNOWLEDGE_REQUIRED);
         if(reasons.contains(Reason.AUTHORITY_DENIED))return stop(input,Route.UNAUTHORIZED,Reason.AUTHORITY_DENIED);
         if(reasons.contains(Reason.DEPENDENCY_INCOMPATIBLE))
             return stop(input,Route.INCOMPATIBLE,Reason.DEPENDENCY_INCOMPATIBLE);
