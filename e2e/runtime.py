@@ -24,6 +24,19 @@ def prepare():
                     p=SDK/'lib'/Path(entry).name
                     p.parent.mkdir(exist_ok=True)
                     p.write_bytes(z.read(entry))
+def client_asset_hashes(index):
+    # Headless verification uses visual assets and fonts, with audio disabled.
+    audio_suffixes = {'.aac', '.aif', '.aiff', '.flac', '.m4a', '.mid', '.midi',
+                      '.mp3', '.oga', '.ogg', '.opus', '.wav', '.wma'}
+    required = set()
+    audio = set()
+    for name, entry in index['objects'].items():
+        resource = Path(name.lower())
+        if {'music', 'sounds'}.intersection(resource.parts[:-1]) or resource.suffix in audio_suffixes:
+            audio.add(entry['hash'])
+        else:
+            required.add(entry['hash'])
+    return sorted(required - audio)
 def clients():
     h=LOCK['version_sha1']
     meta=json.loads(obtain('version.json',f'https://piston-meta.mojang.com/v1/packages/{h}/26.3.json',h,'sha1').read_bytes())
@@ -36,7 +49,7 @@ def clients():
     pool(shared+[('client26.jar',c['url'],c['sha1'],'sha1')])
     idx=meta['assetIndex']
     asset=json.loads(obtain('assets/indexes/'+idx['id']+'.json',idx['url'],idx['sha1'],'sha1').read_bytes())
-    hashes={e['hash'] for e in asset['objects'].values()}
+    hashes=client_asset_hashes(asset)
     pool([('assets/objects/'+h[:2]+'/'+h,'https://resources.download.minecraft.net/'+h[:2]+'/'+h,h,'sha1') for h in hashes])
     native=SDK/'natives'
     native.mkdir(exist_ok=True)
