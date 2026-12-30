@@ -185,10 +185,11 @@ public final class Lifecycle {
             ?base.terminal():state.terminal();
         if(report.delivered()==1){
             var row=terminal.orElseThrow();
-            var receipts=new ArrayList<>(row.effects().receipts());
-            receipts.add(report.ticket().operation());
-            terminal=Optional.of(new Terminal(row.shell(),row.last(),row.reason(),row.owner(),row.binding(),
-                new Effects(Certainty.PARTIAL,1,0,receipts)));
+            var demand=new cc.execution.custodyledger.Contract.Demand(pickup.ticket().origin().ticket(),1);
+            var receipt=new cc.execution.custodyledger.Contract.DepositReceipt(pickup,
+                report.ticket().operation(),report.ticket().pickupSequence());
+            var effects=new cc.execution.custodyledger.Real().completion(demand,List.of(receipt));
+            terminal=Optional.of(new Terminal(row.shell(),row.last(),row.reason(),row.owner(),row.binding(),effects));
         }
         return new Status(state.run(),state.trace(),state.phase(),state.stages(),state.remaining(),
             terminal,state.message(),state.reply(),state.motion(),state.harvest(),state.pickup(),Optional.of(report));

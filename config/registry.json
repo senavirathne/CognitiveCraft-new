@@ -764,5 +764,14 @@
       "operation": "perform",
       "binding": "REAL"
     }
+  ],
+  "custody_completion_bindings": [
+    {
+      "id": "1.7.12",
+      "name": "CustodyLedger",
+      "path": "core/src/main/java/cc/execution/custodyledger/Real.java",
+      "operation": "completion",
+      "binding": "REAL"
+    }
   ]
 }

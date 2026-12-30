@@ -75,6 +75,9 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         frozen = deposit_contracts(git, frozen)
         pin = DEPOSIT_HANDOFF
         git('merge-base','--is-ancestor',pin,head)
+        frozen = custody_completion_contracts(git, frozen)
+        pin = CUSTODY_COMPLETION_HANDOFF
+        git('merge-base','--is-ancestor',pin,head)
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -356,6 +359,22 @@ def deposit_contracts(git, base):
         raise ValueError('unexpected deposit contract change')
     return base|{DEPOSIT_CONTRACT}
 
+CUSTODY_COMPLETION_PARENT = '46395bdd240746e38bbb9e975ce0d7d6532bd853'
+CUSTODY_COMPLETION_HANDOFF = 'a2726bcfb31015889f938bdba83f5eee135dc877'
+CUSTODY_COMPLETION_CONTRACT = 'core/src/main/java/cc/execution/custodyledger/Contract.java'
+CUSTODY_COMPLETION_SOURCE = 'core/src/main/java/cc/execution/custodyledger/Real.java'
+
+def custody_completion_contracts(git, base):
+    if git('show','-s','--format=%P',CUSTODY_COMPLETION_HANDOFF).decode().strip() != CUSTODY_COMPLETION_PARENT:
+        raise ValueError('wrong custody completion contract parent')
+    git('merge-base','--is-ancestor',DEPOSIT_HANDOFF,CUSTODY_COMPLETION_PARENT)
+    if git('diff','--name-only', DEPOSIT_HANDOFF,CUSTODY_COMPLETION_PARENT,'--',*sorted(base)):
+        raise ValueError('previous deposit contract changed')
+    changed = set(git('diff','--name-only',CUSTODY_COMPLETION_PARENT,CUSTODY_COMPLETION_HANDOFF).decode().splitlines())
+    if changed != {CUSTODY_COMPLETION_CONTRACT} or not changed <= base:
+        raise ValueError('unexpected custody completion contract change')
+    return base
+
 def task_registry(root):
     def prior(path):
         return json.loads(subprocess.check_output(['git','show',TASK_PARENT+':'+path],cwd=root))
@@ -432,10 +451,16 @@ def task_registry(root):
         raise ValueError('wrong deposit predecessor bindings')
     registry['deposit_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
         for id,name,path,operation in DEPOSIT_BINDINGS]
+    if registry != json.loads(subprocess.check_output(
+            ['git','show',CUSTODY_COMPLETION_PARENT+':config/registry.json'],cwd=root)):
+        raise ValueError('wrong custody completion predecessor bindings')
+    registry['custody_completion_bindings'] = [
+        dict(id='1.7.12', name='CustodyLedger', path=CUSTODY_COMPLETION_SOURCE, operation='completion', binding='REAL')]
     if read('config/registry.json')!=registry:
         raise ValueError('task binding changed')
     groups=('task_bindings','lookup_bindings','observation_bindings','source_bindings',
-            'motion_bindings','harvest_bindings','pickup_bindings','inventory_read_bindings','deposit_bindings')
+            'motion_bindings','harvest_bindings','pickup_bindings','inventory_read_bindings','deposit_bindings',
+            'custody_completion_bindings')
     for entry in (entry for group in groups for entry in registry[group]):
         path=root/entry['path']
         if path.is_symlink() or not path.is_file() or not re.search(r'\b'+entry['operation']+r'\s*\(',path.read_text()):
