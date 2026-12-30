@@ -21,13 +21,18 @@ public final class Cells {
         public Program {
             bodies=List.copyOf(bodies);
             if(bodies.isEmpty() || bodies.size()>4)throw new IllegalArgumentException("closure depth");
+            boolean collection=bodies.size()==2 && bodies.getFirst().program().equals("HARVEST source") &&
+                bodies.getLast().program().equals("PICKUP yield");
             String expected=pin;
             var seen=new HashSet<String>();
             for(var body:bodies){
                 if(!seen.add(expected) || !body.capability().equals(bodies.getFirst().capability()) ||
                     body.ir()!=1 || body.runtime()!=1 || !digest(body).equals(expected))
                     throw new IllegalArgumentException("unbound body");
-                if(body.dependencies().isEmpty() && body.program().equals("READ target"))expected=null;
+                if(collection && body==bodies.getFirst() && body.dependencies().size()==1)
+                    expected=body.dependencies().getFirst();
+                else if(collection && body==bodies.getLast() && body.dependencies().isEmpty())expected=null;
+                else if(body.dependencies().isEmpty() && body.program().equals("READ target"))expected=null;
                 else if(bodies.size()==1 && body.dependencies().isEmpty() && Set.of("SELECT source","MOVE source","HARVEST source").contains(body.program()))expected=null;
                 else if(body.dependencies().size()==1 && body.program().equals("CALL target"))
                     expected=body.dependencies().getFirst();
@@ -35,6 +40,11 @@ public final class Cells {
             }
             if(expected!=null)throw new IllegalArgumentException("missing dependency");
         }
+        public static String collectionPin(String key){
+            var pickup=new Body(key,1,1,"PICKUP yield",List.of());
+            return digest(new Body(key,1,1,"HARVEST source",List.of(digest(pickup))));
+        }
+        public boolean collectsSource(){return bodies.getLast().program().equals("PICKUP yield");}
         public boolean harvestsSource(){return bodies.getLast().program().equals("HARVEST source");}
         public boolean movesSource(){return bodies.getLast().program().equals("MOVE source");}
         public boolean selectsSource(){return bodies.getLast().program().equals("SELECT source");}
@@ -103,7 +113,7 @@ public final class Cells {
                          long tick,long deadline,String dimension,Tasks.Point point,long revision,State observed,State witness){
         public Result {
             Objects.requireNonNull(decision);Objects.requireNonNull(run);Objects.requireNonNull(point);
-            if(program.movesSource() || program.harvestsSource() || !program.capability().equals(key.capability()) || key.scope().mode()!=Mode.PRODUCTION ||
+            if(program.movesSource() || program.harvestsSource() || program.collectsSource() || !program.capability().equals(key.capability()) || key.scope().mode()!=Mode.PRODUCTION ||
                 !dimension.matches("[a-z0-9_.:/-]{1,96}") || expected<0 || epoch<0 || generation<1 ||
                 tick<0 || deadline<=tick || deadline-tick<=120 || deadline-tick>400 ||
                 revision<0 || !observed.equals(witness))throw new IllegalArgumentException("invalid evidence");

@@ -15,9 +15,11 @@ public interface Contract {
             if(scope.mode()!=Mode.PRODUCTION || !scope.world().equals(grant.world()) ||
                 !scope.principal().equals(grant.principal()) || epoch<0 || generation<1 || deadline<400 ||
                 grant.width()!=1 || grant.depth()!=1 || grant.first().equals(grant.target()) ||
-                !Cells.digest(new Lookup.Body(grant.key(),1,1,"HARVEST source",List.of())).equals(pin))
+                !Cells.digest(new Lookup.Body(grant.key(),1,1,"HARVEST source",List.of())).equals(pin) &&
+                !Cells.Program.collectionPin(grant.key()).equals(pin))
                 throw new IllegalArgumentException("harvest binding");
         }
+        public boolean collecting(){return Cells.Program.collectionPin(grant.key()).equals(pin);}
         public boolean matches(Context now){
             return !now.preview() && scope.equals(now.scope()) && run.equals(now.run()) && now.epoch()==epoch
                 && now.generation()==generation && now.deadline()==deadline && now.tick()>=deadline-400

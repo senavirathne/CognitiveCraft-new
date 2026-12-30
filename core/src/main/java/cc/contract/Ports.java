@@ -32,8 +32,13 @@ public final class Ports {
     public interface Clock { long tick(); }
     public record Query(UUID actor,long revision) {}
     public record Permit(UUID actor,UUID intent) {}
-    /** Observation, motion and harvesting require separate grants. */
+    /** Each physical method needs its own grant. A previous host cannot opt in implicitly. */
     public interface World {
+        default Optional<cc.execution.harvest.Contract.Action> collectingHarvest(
+                cc.execution.harvest.Contract.Ticket ticket,Cells.Sample source,
+                java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture){
+            return Optional.empty();
+        }
         default Optional<cc.execution.harvest.Contract.Action> harvest(
                 cc.execution.harvest.Contract.Ticket ticket,Cells.Sample source){
             return Optional.empty();

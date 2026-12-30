@@ -72,7 +72,7 @@ public final class Types {
         LOOKUP_UNAVAILABLE,LOOKUP_STALE,LOOKUP_DENIED,LOOKUP_UNSUPPORTED,LOOKUP_BLOCKED,
         LOOKUP_MISSING,LOOKUP_KNOWN,LOOKUP_INCOMPATIBLE,LOOKUP_PLANNING,
         LOOKUP_ACTOR,LOOKUP_TARGET,LOOKUP_REACH,LOOKUP_SUPPLY,LOOKUP_SPACE,LOOKUP_CARRY,
-        LOOKUP_QUARANTINED,LOOKUP_INVALID,CELL_TRIAL,CELL_READ,CELL_REFUSED,CELL_NO_MODEL,MOVE_ARRIVED,MOVE_STOPPED,HARVESTED,HARVEST_REFUSED }
+        LOOKUP_QUARANTINED,LOOKUP_INVALID,CELL_TRIAL,CELL_READ,CELL_REFUSED,CELL_NO_MODEL,MOVE_ARRIVED,MOVE_STOPPED,HARVESTED,HARVEST_REFUSED,PICKED_UP,PICKUP_REFUSED }
     public record CommandReply(Answer answer,List<UUID> villagers,int total,Optional<Cells.Result> observation) {
         public CommandReply(Answer answer,List<UUID> villagers,int total){this(answer,villagers,total,Optional.empty());}
         public CommandReply(Cells.Result result){
@@ -122,7 +122,14 @@ public final class Types {
     public record Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
                          Optional<Terminal> terminal,String message,Optional<CommandReply> reply,
                          Optional<cc.execution.movement.Contract.Report> motion,
-                         Optional<cc.execution.harvest.Contract.Report> harvest) {
+                         Optional<cc.execution.harvest.Contract.Report> harvest,
+                         Optional<cc.execution.pickup.Contract.Report> pickup) {
+        public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
+                      Optional<Terminal> terminal,String message,Optional<CommandReply> reply,
+                      Optional<cc.execution.movement.Contract.Report> motion,
+                      Optional<cc.execution.harvest.Contract.Report> harvest){
+            this(run,trace,phase,stages,remaining,terminal,message,reply,motion,harvest,Optional.empty());
+        }
         public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
                       Optional<Terminal> terminal,String message,Optional<CommandReply> reply,
                       Optional<cc.execution.movement.Contract.Report> motion){
@@ -134,6 +141,8 @@ public final class Types {
         }
         public Status {
             if(motion.isPresent() && harvest.isPresent())throw new IllegalArgumentException("mixed intents");
+            if(pickup.isPresent() && !harvest.equals(Optional.of(pickup.get().ticket().origin())))
+                throw new IllegalArgumentException("unrelated pickup");
             Objects.requireNonNull(harvest);stages=List.copyOf(stages);Objects.requireNonNull(reply);
         }
         public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
