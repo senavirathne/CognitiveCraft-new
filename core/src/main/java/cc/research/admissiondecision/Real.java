@@ -19,6 +19,7 @@ public final class Real implements Contract {
             read.context().tick()!=now.tick() || !read.context().run().equals(now.run()) ||
             !first.intent().equals(read.intent()) || !first.grant().equals(read.grant()) ||
             !first.subject().equals(read.subject()) || sample==witness ||
+            sample.source()!=plan.program().selectsSource() ||
             read!=witness.read() || !sample.equals(witness))return Optional.empty();
         return Optional.of(new Result(plan.request().key(),plan.program(),plan.expected(),plan.decision(),
             now.run(),now.epoch(),now.generation(),now.tick(),now.deadline(),sample.dimension(),

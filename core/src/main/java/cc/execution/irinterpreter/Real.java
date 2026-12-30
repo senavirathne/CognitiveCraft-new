@@ -22,6 +22,20 @@ public final class Real extends cc.Composition.Immediate implements Contract {
         var context=new Context(now.scope(),now.epoch(),now.run(),now.generation(),now.deadline(),now.budget(),
             1,first.predecessor(),now.tick(),false);
         var query=new Tasks.Read(context,original.subject(),original.intent(),original.grant());
+        if(plan.program().selectsSource()){
+            var lookup=new cc.execution.targetlookup.Real();
+            var firstScan=world.sources(query,false);
+            if(firstScan.isEmpty() || firstScan.get().request()!=query || !current.test(claim))
+                return answer(now,Optional.empty());
+            var secondScan=world.sources(query,true);
+            if(secondScan.isEmpty() || secondScan.get().request()!=query ||
+                firstScan.get()==secondScan.get() || !firstScan.equals(secondScan) || !current.test(claim))
+                return answer(now,Optional.empty());
+            var selected=lookup.select(query,firstScan.get());
+            var checked=lookup.select(query,secondScan.get());
+            if(selected.isEmpty() || !selected.equals(checked))return answer(now,Optional.empty());
+            return answer(now,Optional.of(new Proof(claim,selected.get(),checked.get())));
+        }
         // Program construction verified the pin, every edge and the unique terminal.
         for(var body:plan.program().bodies()){
             if(body.program().equals("CALL target"))continue;

@@ -2,6 +2,7 @@ package cc;
 
 import java.util.*;
 import cc.contract.Cells;
+import cc.execution.targetlookup.Contract.Scan;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
 import cc.contract.Tasks.*;
@@ -67,10 +68,42 @@ final class FabricWorld {
         if(chunk==null)return Optional.empty();
         // Independent native paths. Never access block entity payloads.
         var block=witness?chunk.getBlockState(pos):level.getBlockState(pos);
+        return Optional.of(new Cells.Sample(query,level.getLevelData().getGameTime(),g.dimension(),at,state(block)));
+    }
+    private static Cells.State state(BlockState block){
         var properties=new TreeMap<String,String>();
         for(var key:block.getProperties())properties.put(key.getName(),value(block,key));
-        var state=new Cells.State(BuiltInRegistries.BLOCK.getKey(block.getBlock()).toString(),properties);
-        return Optional.of(new Cells.Sample(query,level.getLevelData().getGameTime(),g.dimension(),at,state));
+        return new Cells.State(BuiltInRegistries.BLOCK.getKey(block.getBlock()).toString(),properties);
+    }
+    static Optional<Scan> sources(ServerPlayer player,Read query,boolean witness){
+        var g=query.grant();
+        var level=player.level();
+        if(!level.getServer().isSameThread() || !player.isAlive() || player.isSpectator() || player.isRemoved()
+            || !player.getUUID().equals(g.principal()) || !level.dimension().identifier().toString().equals(g.dimension())
+            || !(level.getEntity(g.actor()) instanceof Villager actor) || actor.level()!=level ||
+            !actor.isAlive() || actor.isRemoved() || actor.isBaby() || actor.isNoAi() ||
+            !loaded(player,actor.blockPosition()) || !player.mayInteract(level,actor.blockPosition()))
+            return Optional.empty();
+        var id=Identifier.tryParse(g.crop());
+        if(id==null || !(BuiltInRegistries.BLOCK.getOptional(id).orElse(null) instanceof CropBlock crop))
+            return Optional.empty();
+        var first=g.first();
+        var positions=new ArrayList<BlockPos>();
+        // Check the entire address set before reading a single crop. Never acquire a chunk ticket.
+        for(int dx=0;dx<g.width();dx++)for(int dz=0;dz<g.depth();dz++){
+            var at=new BlockPos(first.x()+dx,first.y(),first.z()+dz);
+            if(!loaded(player,at) || !player.mayInteract(level,at))return Optional.empty();
+            positions.add(at);
+        }
+        var cells=new HashMap<Point,Optional<Cells.State>>();
+        for(var at:positions){
+            var chunk=level.getChunkSource().getChunkNow(at.getX()>>4,at.getZ()>>4);
+            if(chunk==null)return Optional.empty();
+            var block=witness?chunk.getBlockState(at):level.getBlockState(at);
+            var match=block.is(crop) && crop.isMaxAge(block);
+            cells.put(new Point(at.getX(),at.getY(),at.getZ()),match?Optional.of(state(block)):Optional.empty());
+        }
+        return Optional.of(new Scan(query,level.getLevelData().getGameTime(),actor.getX(),actor.getY(),actor.getZ(),cells));
     }
     static Observation observe(ServerPlayer player,Read query){
         var g=query.grant();

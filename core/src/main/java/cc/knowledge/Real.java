@@ -33,7 +33,10 @@ public final class Real extends cc.Composition.Immediate implements Knowledge.V2
         if(!source.authorized(request) || result.expected()!=source.revision() || result.expected()!=plan.expected()
             || !result.run().equals(now.run()) || !result.key().equals(request.key()) || now.preview()
             || !result.decision().equals(plan.decision()) || !result.program().equals(plan.program())
-            || !result.point().equals(request.authorized().grant().target()) || now.tick()!=result.tick()
+            || (plan.program().selectsSource()
+                ? !Cells.inside(request.authorized().grant(),result.point())
+                    || !request.authorized().grant().crop().equals(result.observed().block())
+                : !result.point().equals(request.authorized().grant().target())) || now.tick()!=result.tick()
             || !result.dimension().equals(request.authorized().grant().dimension())
             || !Lookup.sameRun(now,request.authorized().context(),5,now.predecessor()))
             return new CommandReply(Answer.CELL_REFUSED);

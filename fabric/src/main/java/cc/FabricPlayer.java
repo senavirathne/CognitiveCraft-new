@@ -41,6 +41,17 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
     }
     public Optional<cc.contract.Cells.Sample> cell(cc.contract.Tasks.Read query){return sample(query,false);}
     public Optional<cc.contract.Cells.Sample> witness(cc.contract.Tasks.Read query){return sample(query,true);}
+    public Optional<cc.execution.targetlookup.Contract.Scan> sources(cc.contract.Tasks.Read query,boolean witness){
+        var subject=query.subject();
+        if(subject.world().equals(world))for(var entry:players.entrySet()){
+            if(!entry.getValue().equals(subject))continue;
+            var link=entry.getKey();
+            var current=link.getPlayer();
+            if(link.isAcceptingMessages() && current.connection==link &&
+                current.getUUID().equals(subject.principal()))return FabricWorld.sources(current,query,witness);
+        }
+        return Optional.empty();
+    }
     public cc.contract.Tasks.Observation observe(cc.contract.Tasks.Read query){
         var subject=query.subject();
         if(subject.world().equals(world))for(var entry:players.entrySet()){

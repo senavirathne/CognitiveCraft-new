@@ -647,5 +647,21 @@
       "operation": "publish",
       "binding": "REAL"
     }
+  ],
+  "source_bindings": [
+    {
+      "id": "1.7.6",
+      "name": "TargetLookup",
+      "path": "core/src/main/java/cc/execution/targetlookup/Real.java",
+      "operation": "select",
+      "binding": "REAL"
+    },
+    {
+      "id": "adapter.World",
+      "name": "World",
+      "path": "fabric/src/main/java/cc/FabricWorld.java",
+      "operation": "sources",
+      "binding": "REAL"
+    }
   ]
 }

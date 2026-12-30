@@ -43,7 +43,8 @@
     "core/src/main/java/cc/execution/irinterpreter/Contract.java",
     "core/src/main/java/cc/coordination/directassignment/Contract.java",
     "core/src/main/java/cc/research/irvalidation/Contract.java",
-    "core/src/main/java/cc/research/admissiondecision/Contract.java"
+    "core/src/main/java/cc/research/admissiondecision/Contract.java",
+    "core/src/main/java/cc/execution/targetlookup/Contract.java"
   ],
   "implementation": [
     "core/src/main/java/cc/Root.java",
@@ -96,7 +97,8 @@
     "core/src/main/java/cc/execution/irinterpreter/Real.java",
     "core/src/main/java/cc/coordination/directassignment/Real.java",
     "core/src/main/java/cc/research/irvalidation/Real.java",
-    "core/src/main/java/cc/research/admissiondecision/Real.java"
+    "core/src/main/java/cc/research/admissiondecision/Real.java",
+    "core/src/main/java/cc/execution/targetlookup/Real.java"
   ],
   "setup": [
     "AGENTS.md",

@@ -55,10 +55,17 @@ public final class Lifecycle {
         };
         return status(text,run,trace,phase,stages,left,terminal);
     }
+    private static String observation(CommandReply reply){
+        var result=reply.observation().orElseThrow();
+        var state=result.observed().display();
+        if(!result.program().selectsSource())return state;
+        var p=result.point();
+        return state+" at "+p.x()+" "+p.y()+" "+p.z();
+    }
     public static Status command(UUID run,UUID trace,List<Stage> stages,long left,CommandReply reply){
         String text=switch(reply.answer()){
-            case CELL_TRIAL -> "Observation admitted "+reply.observation().orElseThrow().observed().display();
-            case CELL_READ -> "Observation reused "+reply.observation().orElseThrow().observed().display();
+            case CELL_TRIAL -> "Observation admitted "+observation(reply);
+            case CELL_READ -> "Observation reused "+observation(reply);
             case CELL_REFUSED -> "Observation unavailable";
             case CELL_NO_MODEL -> "Observation model unavailable";
             case ENROLLED -> "Enrolled "+reply.villagers().getFirst();
