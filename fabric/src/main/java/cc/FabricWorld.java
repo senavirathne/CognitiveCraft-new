@@ -70,7 +70,7 @@ final class FabricWorld {
         var block=witness?chunk.getBlockState(pos):level.getBlockState(pos);
         return Optional.of(new Cells.Sample(query,level.getLevelData().getGameTime(),g.dimension(),at,state(block)));
     }
-    private static Cells.State state(BlockState block){
+    static Cells.State state(BlockState block){
         var properties=new TreeMap<String,String>();
         for(var key:block.getProperties())properties.put(key.getName(),value(block,key));
         return new Cells.State(BuiltInRegistries.BLOCK.getKey(block.getBlock()).toString(),properties);

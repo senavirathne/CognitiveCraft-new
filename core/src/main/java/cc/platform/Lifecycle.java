@@ -65,6 +65,8 @@ public final class Lifecycle {
     }
     public static Status command(UUID run,UUID trace,List<Stage> stages,long left,CommandReply reply){
         String text=switch(reply.answer()){
+            case HARVESTED -> "Crop harvested";
+            case HARVEST_REFUSED -> "Harvest unavailable";
             case MOVE_ARRIVED -> "Movement arrived";
             case MOVE_STOPPED -> "Movement stopped";
             case CELL_TRIAL -> "Observation admitted "+observation(reply);
@@ -105,7 +107,7 @@ public final class Lifecycle {
             case LOOKUP_CARRY -> "Task carrier full";
         };
         var reason=switch(reply.answer()){
-            case MOVE_STOPPED,CELL_REFUSED -> Reason.TARGET_UNAVAILABLE;
+            case HARVEST_REFUSED,MOVE_STOPPED,CELL_REFUSED -> Reason.TARGET_UNAVAILABLE;
             case CELL_NO_MODEL -> Reason.MODEL_UNAVAILABLE;
             case LOOKUP_UNAVAILABLE -> Reason.STORAGE_UNAVAILABLE;
             case LOOKUP_INVALID -> Reason.ARTIFACT_INVALID;
@@ -135,6 +137,18 @@ public final class Lifecycle {
         return new Status(base.run(),base.trace(),base.phase(),base.stages(),base.remaining(),
             base.terminal(),base.message(),base.reply(),Optional.of(report));
     }
+    public static Status attach(Status base,cc.execution.harvest.Contract.Report report){
+        var terminal=base.terminal();
+        if(report.outcome()==cc.execution.harvest.Contract.Outcome.HARVESTED){
+            var row=terminal.orElseThrow();
+            var ids=report.change().orElseThrow().drops().stream().map(cc.execution.harvest.Contract.Drop::entity).toList();
+            // A harvest establishes provenance. No unit has been collected or delivered yet.
+            terminal=Optional.of(new Terminal(row.shell(),row.last(),row.reason(),row.owner(),row.binding(),
+                new Effects(Certainty.PARTIAL,0,1,ids)));
+        }
+        return new Status(base.run(),base.trace(),base.phase(),base.stages(),base.remaining(),
+            terminal,base.message(),base.reply(),base.motion(),Optional.of(report));
+    }
     /** PENDING at the storage boundary is an open execution intent. Without a
      * terminal, a restart cannot tell whether the effect or its cleanup ran. */
     public static Status interrupt(Status start,boolean neverDispatched){
@@ -143,6 +157,9 @@ public final class Lifecycle {
             terminal=new Terminal(Shell.INTERRUPTED,Optional.empty(),Reason.INTERRUPTED,
                 Optional.empty(),Binding.REAL,new Effects(Certainty.UNCERTAIN,0,0,List.of()));
         var row=transition(start.run(),start.trace(),Phase.CLOSED,start.stages(),0,terminal);
+        if(start.harvest().isPresent())return attach(row,new cc.execution.harvest.Contract.Report(
+            start.harvest().get().ticket(),neverDispatched?cc.execution.harvest.Contract.Outcome.DENIED:
+                cc.execution.harvest.Contract.Outcome.UNCERTAIN));
         return start.motion().isEmpty()?row:attach(row,new Report(start.motion().get().ticket(),
             neverDispatched?cc.execution.movement.Contract.Outcome.DENIED:
                 cc.execution.movement.Contract.Outcome.UNCERTAIN,List.of()));

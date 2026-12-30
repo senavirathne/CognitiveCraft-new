@@ -45,7 +45,8 @@
     "core/src/main/java/cc/research/irvalidation/Contract.java",
     "core/src/main/java/cc/research/admissiondecision/Contract.java",
     "core/src/main/java/cc/execution/targetlookup/Contract.java",
-    "core/src/main/java/cc/execution/movement/Contract.java"
+    "core/src/main/java/cc/execution/movement/Contract.java",
+    "core/src/main/java/cc/execution/harvest/Contract.java"
   ],
   "implementation": [
     "core/src/main/java/cc/Root.java",
@@ -102,7 +103,10 @@
     "core/src/main/java/cc/execution/targetlookup/Real.java",
     "core/src/main/java/cc/execution/movement/Real.java",
     "core/src/main/java/cc/adapter/MotionCodec.java",
-    "fabric/src/main/java/cc/FabricMovement.java"
+    "fabric/src/main/java/cc/FabricMovement.java",
+    "core/src/main/java/cc/execution/harvest/Real.java",
+    "core/src/main/java/cc/adapter/HarvestCodec.java",
+    "fabric/src/main/java/cc/FabricHarvest.java"
   ],
   "setup": [
     "AGENTS.md",

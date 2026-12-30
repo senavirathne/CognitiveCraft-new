@@ -679,5 +679,21 @@
       "operation": "start",
       "binding": "REAL"
     }
+  ],
+  "harvest_bindings": [
+    {
+      "id": "1.7.8",
+      "name": "Harvest",
+      "path": "core/src/main/java/cc/execution/harvest/Real.java",
+      "operation": "execute",
+      "binding": "REAL"
+    },
+    {
+      "id": "adapter.World",
+      "name": "World",
+      "path": "fabric/src/main/java/cc/FabricHarvest.java",
+      "operation": "perform",
+      "binding": "REAL"
+    }
   ]
 }

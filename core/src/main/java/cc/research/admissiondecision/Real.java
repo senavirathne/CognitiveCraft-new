@@ -10,7 +10,7 @@ public final class Real implements Contract {
     public Optional<Result> assess(Context now,Proof proof){
         var claim=proof.claim();
         var plan=claim.plan();
-        if(plan.program().movesSource())return Optional.empty();
+        if(plan.program().movesSource() || plan.program().harvestsSource())return Optional.empty();
         var first=plan.request().authorized();
         var sample=proof.observed();
         var witness=proof.witness();

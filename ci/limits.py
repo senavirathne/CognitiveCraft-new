@@ -60,6 +60,10 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         pin = STOP_HANDOFF
         if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
             raise ValueError('missing stop confirmation ancestor')
+        frozen = harvest_contracts(git, frozen)
+        pin = HARVEST_HANDOFF
+        if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
+            raise ValueError('missing harvest ancestor')
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -242,6 +246,23 @@ def stop_contracts(git, frozen):
     if git('diff','--name-only',STOP_PARENT,STOP_HANDOFF).decode().splitlines()!=list(MOTION_CONTRACTS):
         raise ValueError('unexpected stop confirmation contract change')
 
+HARVEST_PARENT = 'f9077a1717dda6f96d13094d7b36e4663a5cf1f4'
+HARVEST_HANDOFF = 'c31e7ac4fa274afb11c402598ad18947a3b349b2'
+HARVEST_CONTRACTS = ('core/src/main/java/cc/execution/harvest/Contract.java',)
+HARVEST_SOURCES = ('core/src/main/java/cc/execution/harvest/Real.java', 'core/src/main/java/cc/adapter/HarvestCodec.java', 'fabric/src/main/java/cc/FabricHarvest.java')
+HARVEST_BINDINGS = (('1.7.8', 'Harvest', HARVEST_SOURCES[0], 'execute'), ('adapter.World', 'World', HARVEST_SOURCES[2], 'perform'))
+
+def harvest_contracts(git, base):
+    if git('show','-s','--format=%P',HARVEST_HANDOFF).decode().strip()!=HARVEST_PARENT:
+        raise ValueError('wrong harvest contract parent')
+    git('merge-base','--is-ancestor',STOP_HANDOFF,HARVEST_PARENT)
+    if git('diff','--name-only',STOP_HANDOFF,HARVEST_PARENT,'--',*base):
+        raise ValueError('previous stop contract changed')
+    changed={'core/src/main/java/cc/contract/'+name+'.java' for name in ('Cells','Ports','Types')}
+    if set(git('diff','--name-only',HARVEST_PARENT,HARVEST_HANDOFF).decode().splitlines())!=changed|set(HARVEST_CONTRACTS):
+        raise ValueError('unexpected harvest contract change')
+    return base|set(HARVEST_CONTRACTS)
+
 def task_registry(root):
     def prior(path):
         return json.loads(subprocess.check_output(['git','show',TASK_PARENT+':'+path],cwd=root))
@@ -264,6 +285,10 @@ def task_registry(root):
         raise ValueError('wrong source predecessor inventory')
     inventory['contracts'].extend(MOTION_CONTRACTS)
     inventory['implementation'].extend(MOTION_SOURCES)
+    if inventory!=json.loads(subprocess.check_output(['git','show',HARVEST_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong harvest predecessor inventory')
+    inventory['contracts'].extend(HARVEST_CONTRACTS)
+    inventory['implementation'].extend(HARVEST_SOURCES)
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')
@@ -287,9 +312,13 @@ def task_registry(root):
         raise ValueError('wrong source predecessor bindings')
     registry['motion_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
         for id,name,path,operation in MOTION_BINDINGS]
+    if registry!=json.loads(subprocess.check_output(['git','show',HARVEST_PARENT+':config/registry.json'],cwd=root)):
+        raise ValueError('wrong harvest predecessor bindings')
+    registry['harvest_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
+        for id,name,path,operation in HARVEST_BINDINGS]
     if read('config/registry.json')!=registry:
         raise ValueError('task binding changed')
-    for entry in registry['task_bindings']+registry['lookup_bindings']+registry['observation_bindings']+registry['source_bindings']+registry['motion_bindings']:
+    for entry in registry['task_bindings']+registry['lookup_bindings']+registry['observation_bindings']+registry['source_bindings']+registry['motion_bindings']+registry['harvest_bindings']:
         path=root/entry['path']
         if path.is_symlink() or not path.is_file() or not re.search(r'\b'+entry['operation']+r'\s*\(',path.read_text()):
             raise ValueError('missing task operation')

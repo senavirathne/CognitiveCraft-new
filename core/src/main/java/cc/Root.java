@@ -60,6 +60,13 @@ final class Root implements App {
     private final Queue<Snapshot> recovery=new ArrayDeque<>();
     // Independent of the 64-entry status window. Rebuilt during the all-page scan.
     private final Set<UUID> receipts=new HashSet<>();
+    // These observations may overlap earlier receipts. They confer no credit but preclude future reuse.
+    private final Set<UUID> uncertainDrops=new HashSet<>();
+    private boolean unavailable(UUID id){return receipts.contains(id) || uncertainDrops.contains(id);}
+    private void hold(cc.execution.harvest.Contract.Report report){
+        uncertainMotion.add(report.ticket().grant().actor());
+        report.change().ifPresent(c->c.drops().forEach(d->uncertainDrops.add(d.entity())));
+    }
     // Each unresolved save owns a protected status or a private pending-start slot.
     private final List<Run> unresolved=new ArrayList<>(HOT_LIMIT);
     private static final int READ_AHEAD_PAGES=8;
@@ -271,6 +278,8 @@ final class Root implements App {
         // Its private presentation is derived only at the owner boundary.
         row.status().motion().filter(r->r.outcome()==Contract.Outcome.UNCERTAIN)
             .ifPresent(r->uncertainMotion.add(r.ticket().grant().actor()));
+        row.status().harvest().filter(h->h.outcome()==cc.execution.harvest.Contract.Outcome.UNCERTAIN)
+            .ifPresent(this::hold);
         remember(row.scope(),row.status());
         if(history.size()>HOT_LIMIT){broken=true;return;}
         var id=row.status().run();
@@ -717,6 +726,8 @@ final class Root implements App {
         final String operation;
         final Intent command;
         Cells.Claim claim;
+        cc.execution.harvest.Contract.Ticket crop;
+        cc.execution.harvest.Contract.Report harvested;
         Ticket ticket;
         Contract moving;
         Report report;
@@ -760,14 +771,22 @@ final class Root implements App {
             var grant=files.lookup(scope,command).orElse(null);
             if(grant==null || !grant.matches(scope,grant.actor(),command) || uncertainMotion.contains(grant.actor()) ||
                 !files.citizens(scope).villagers().equals(List.of(grant.actor())))return null;
-            var program=files.policy(grant).flatMap(Cells.Policy::proposal).filter(Cells.Program::movesSource);
+            var candidate=files.policy(grant).flatMap(Cells.Policy::proposal);
+            if(candidate.filter(Cells.Program::harvestsSource).isPresent() && files.eligible(scope,grant.actor())){
+                crop=new cc.execution.harvest.Contract.Ticket(scope,id,trace,source.epoch(),generation,deadline,
+                    grant,candidate.get().pin());
+                return null;
+            }
+            var program=candidate.filter(Cells.Program::movesSource);
             return program.isEmpty()?null:new Ticket(scope,id,trace,source.epoch(),generation,deadline,
                 grant,program.get().pin());
         }
         void start(Phase open){
             ticket=reserveMotion();
-            var status=transition(id,trace,ticket==null?open:Phase.PENDING,List.of(),400,null);
+            var status=transition(id,trace,ticket==null && crop==null?open:Phase.PENDING,List.of(),400,null);
             if(ticket!=null)status=attach(status,new Report(ticket,Contract.Outcome.ARMED,List.of()));
+            if(crop!=null)status=attach(status,new cc.execution.harvest.Contract.Report(crop,
+                cc.execution.harvest.Contract.Outcome.ARMED));
             if(!(store instanceof AdmissionStore writer)){
                 write(status,0);
                 return;
@@ -779,6 +798,15 @@ final class Root implements App {
             ack=writer.prepare(prepared,withdrawn).toCompletableFuture();
         }
         void write(Status status,long revision){
+            if(crop!=null && revision==1){
+                if(harvested==null)harvested=new cc.execution.harvest.Contract.Report(crop,
+                    cc.execution.harvest.Contract.Outcome.DENIED);
+                if(harvested.outcome()==cc.execution.harvest.Contract.Outcome.UNCERTAIN){
+                    hold(harvested);
+                    status=Lifecycle.interrupt(admission.status(),false);
+                }
+                status=attach(status,harvested);
+            }
             if(ticket!=null && revision==1){
                 if(report==null)report=new Report(ticket,Contract.Outcome.DENIED,List.of());
                 if(report.outcome()==Contract.Outcome.UNCERTAIN){
@@ -900,7 +928,7 @@ final class Root implements App {
         Effects distinct(Effects effects){
             var ids=List.copyOf(new LinkedHashSet<>(effects.receipts()));
             if(stages.getLast().owner()==Execution){
-                if((effects.confirmed()>0 && ids.isEmpty()) || ids.stream().anyMatch(receipts::contains))
+                if((effects.confirmed()>0 && ids.isEmpty()) || ids.stream().anyMatch(Root.this::unavailable))
                     return new Effects(Certainty.UNCERTAIN,0,0,List.of());
                 // Reserve on the single host thread. The writer independently checks competing owners.
                 receipts.addAll(ids);
@@ -949,7 +977,7 @@ final class Root implements App {
             seal(new Terminal(shell,Optional.empty(),stopReason,Optional.of(waiting.owner()),Binding.SIMULATED,effects));
         }
         void publish(Status status){
-            if(claim!=null && (ticket==null || !uncertainMotion.contains(ticket.grant().actor()))){
+            if(claim!=null && ((ticket==null && crop==null) || !uncertainMotion.contains(claim.plan().request().key().actor()))){
                 graph.leases.release(claim);claim=null;
             }
             if(command!=null && command.purpose() instanceof Enrollment target)
@@ -974,6 +1002,15 @@ final class Root implements App {
                         interrupted.terminal().orElseThrow().owner(),interrupted.terminal().orElseThrow().binding(),
                         new Effects(Certainty.UNCERTAIN,0,0,List.of()));
                     interrupted=transition(id,trace,Phase.CLOSED,stages,0,end);
+                }
+                if(crop!=null){
+                    interrupted=Lifecycle.interrupt(admission.status(),harvested==null);
+                    if(harvested!=null){
+                        harvested=new cc.execution.harvest.Contract.Report(crop,
+                            cc.execution.harvest.Contract.Outcome.UNCERTAIN,harvested.change());
+                        hold(harvested);
+                        interrupted=attach(interrupted,harvested);
+                    }
                 }
                 if(ticket!=null){
                     stopNavigation();
@@ -1292,6 +1329,16 @@ final class Root implements App {
                 };
             });
         }
+        private boolean harvestAuthorized(){
+            if(crop==null || !valid(source) || !accepted || admission!=offer || generation!=crop.generation()
+                || phase!=Phase.ACTIVE || tick>=deadline-120 || uncertainMotion.contains(crop.grant().actor())
+                || admission.status().harvest().filter(h->h.ticket().equals(crop) &&
+                    h.outcome()==cc.execution.harvest.Contract.Outcome.ARMED).isEmpty())return false;
+            var files=(cc.adapter.FileStore)store;
+            return claim!=null && graph.leases.held(claim) && files.eligible(scope,crop.grant().actor())
+                && files.citizens(scope).villagers().equals(List.of(crop.grant().actor()))
+                && files.lookup(scope,command).filter(crop.grant()::equals).isPresent();
+        }
         private boolean stillAuthorized(){
             return valid(source) && accepted && admission==offer && admission.status().motion()
                 .filter(r->r.ticket().equals(ticket) && r.outcome()==Contract.Outcome.ARMED).isPresent()
@@ -1400,7 +1447,24 @@ final class Root implements App {
                 reply=new CommandReply(Answer.CELL_REFUSED);
                 if(result.orElse(null) instanceof Cells.Proof proof && proof.claim()==claim && graph.leases.held(claim)
                         && context.tick()==tick && graph.current(claim.plan(),(cc.adapter.FileStore)store)){
-                    if(claim.plan().program().movesSource()){
+                    if(claim.plan().program().harvestsSource()){
+                        if(harvestAuthorized() && harvested==null){
+                            harvested=new cc.execution.harvest.Contract.Report(crop,
+                                cc.execution.harvest.Contract.Outcome.UNCERTAIN);
+                            harvested=graph.harvest(context,proof,crop,(cc.adapter.FileStore)store,(World)player,
+                                this::harvestAuthorized);
+                            if(harvested.outcome()==cc.execution.harvest.Contract.Outcome.HARVESTED){
+                                var ids=harvested.change().orElseThrow().drops().stream()
+                                    .map(cc.execution.harvest.Contract.Drop::entity).toList();
+                                if(ids.stream().anyMatch(Root.this::unavailable))
+                                    harvested=new cc.execution.harvest.Contract.Report(crop,
+                                        cc.execution.harvest.Contract.Outcome.UNCERTAIN,harvested.change());
+                                else receipts.addAll(ids);
+                            }
+                            reply=new CommandReply(harvested.outcome()==cc.execution.harvest.Contract.Outcome.HARVESTED?
+                                Answer.HARVESTED:Answer.HARVEST_REFUSED);
+                        }
+                    }else if(claim.plan().program().movesSource()){
                         if(ticket!=null && stillAuthorized()){
                             var handle=graph.motion(context,proof,ticket,(cc.adapter.FileStore)store,(World)player);
                             if(handle.isPresent()){
@@ -1553,7 +1617,11 @@ final class Root implements App {
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);
             }catch(RuntimeException ex){
                 // An invalid or missing reply does not disprove the persisted intent.
-                if((phase==Phase.ACTIVE || phase==Phase.CLEANUP) && ticket!=null){
+                if(phase==Phase.ACTIVE && crop!=null){
+                    if(harvested!=null)harvested=new cc.execution.harvest.Contract.Report(crop,
+                        cc.execution.harvest.Contract.Outcome.UNCERTAIN,harvested.change());
+                    finish(Shell.FAILED,Reason.ACTION_FAILED);
+                }else if((phase==Phase.ACTIVE || phase==Phase.CLEANUP) && ticket!=null){
                     stopNavigation();
                     if(report!=null)report=report.uncertain();
                     finish(Shell.FAILED,Reason.ACTION_FAILED);

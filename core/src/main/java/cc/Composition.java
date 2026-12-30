@@ -247,6 +247,12 @@ public final class Composition {
                 return Optional.empty();
             return world.navigation(ticket,sample);
         }
+        cc.execution.harvest.Contract.Report harvest(Context now,Cells.Proof proof,
+                cc.execution.harvest.Contract.Ticket ticket,FileStore files,World world,
+                java.util.function.BooleanSupplier approved){
+            return new cc.execution.harvest.Real(ticket,now,proof,world,
+                ()->leases.held(proof.claim()) && current(proof.claim().plan(),files) && approved.getAsBoolean()).execute();
+        }
         boolean current(Cells.Plan plan,FileStore files){
             var catalog=files.catalog();
             var request=plan.request();
