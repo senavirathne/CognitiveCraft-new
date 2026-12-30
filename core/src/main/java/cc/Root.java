@@ -788,7 +788,7 @@ final class Root implements App {
             var grant=files.lookup(scope,command).orElse(null);
             if(grant==null || !grant.matches(scope,grant.actor(),command) || uncertainMotion.contains(grant.actor()) ||
                 !files.citizens(scope).villagers().equals(List.of(grant.actor())))return null;
-            var candidate=files.policy(grant).flatMap(Cells.Policy::proposal);
+            var candidate=files.policy(grant).flatMap(Cells.Policy::proposal).filter(p->!p.repeatsDelivery());
             if(candidate.filter(p->p.harvestsSource() || p.collectsSource()).isPresent() && files.eligible(scope,grant.actor())){
                 crop=new cc.execution.harvest.Contract.Ticket(scope,id,trace,source.epoch(),generation,deadline,
                     grant,candidate.get().pin());
@@ -1317,9 +1317,15 @@ final class Root implements App {
                     !roster.citizens(scope).villagers().equals(List.of(subject.actor())))
                 return new CommandReply(Answer.TASK_DENIED);
             var query=new Tasks.Read(context,source,command,grant);
-            if(store instanceof cc.adapter.FileStore files && files.policy(grant).isPresent()){
-                if(query.quantity()!=1)return new CommandReply(Answer.TASK_INVALID);
-                return new Lookup.Request(query,stages.getFirst());
+            if(store instanceof cc.adapter.FileStore files){
+                var policy=files.policy(grant);
+                if(policy.isPresent()){
+                    var repeat=policy.get().proposal().filter(Cells.Program::repeatsDelivery);
+                    if(repeat.isPresent())
+                        return new CommandReply(repeat.get().acceptsQuantity(query)?Answer.LOOKUP_UNSUPPORTED:Answer.TASK_INVALID);
+                    if(query.quantity()!=1)return new CommandReply(Answer.TASK_INVALID);
+                    return new Lookup.Request(query,stages.getFirst());
+                }
             }
             var observation=nativeWorld.observe(query);
             if(observation.request()!=query || !valid(source) || context.tick()!=tick ||

@@ -11,6 +11,7 @@ public final class Real implements Contract {
         var bodies=new ArrayList<Body>();
         for(var token:instructions.reversed()){
             String opcode=switch(token){
+                case "REPEAT:quantity" -> "REPEAT quantity";
                 case "HARVEST:source" -> "HARVEST source";
                 case "PICKUP:yield" -> "PICKUP yield";
                 case "DEPOSIT:destination" -> "DEPOSIT destination";

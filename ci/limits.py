@@ -78,6 +78,9 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         frozen = custody_completion_contracts(git, frozen)
         pin = CUSTODY_COMPLETION_HANDOFF
         git('merge-base','--is-ancestor',pin,head)
+        frozen = bounded_program_contracts(git, frozen)
+        pin = BOUNDED_PROGRAM_HANDOFF
+        git('merge-base','--is-ancestor',pin,head)
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -373,6 +376,21 @@ def custody_completion_contracts(git, base):
     changed = set(git('diff','--name-only',CUSTODY_COMPLETION_PARENT,CUSTODY_COMPLETION_HANDOFF).decode().splitlines())
     if changed != {CUSTODY_COMPLETION_CONTRACT} or not changed <= base:
         raise ValueError('unexpected custody completion contract change')
+    return base
+
+BOUNDED_PROGRAM_PARENT = '3937469e3a67105249a86ddd79dd16f297002351'
+BOUNDED_PROGRAM_HANDOFF = '0060fd81798bd7a06b852722eac697f14c532b03'
+BOUNDED_PROGRAM_CONTRACT = 'core/src/main/java/cc/contract/Cells.java'
+
+def bounded_program_contracts(git, base):
+    if git('show','-s','--format=%P',BOUNDED_PROGRAM_HANDOFF).decode().strip() != BOUNDED_PROGRAM_PARENT:
+        raise ValueError('wrong bounded program contract parent')
+    git('merge-base','--is-ancestor',CUSTODY_COMPLETION_HANDOFF,BOUNDED_PROGRAM_PARENT)
+    if git('diff','--name-only',CUSTODY_COMPLETION_HANDOFF,BOUNDED_PROGRAM_PARENT,'--',*sorted(base)):
+        raise ValueError('previous custody completion contract changed')
+    changed = set(git('diff','--name-only',BOUNDED_PROGRAM_PARENT,BOUNDED_PROGRAM_HANDOFF).decode().splitlines())
+    if changed != {BOUNDED_PROGRAM_CONTRACT} or not changed <= base:
+        raise ValueError('unexpected bounded program contract change')
     return base
 
 def task_registry(root):
