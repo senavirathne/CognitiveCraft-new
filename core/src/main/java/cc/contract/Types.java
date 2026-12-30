@@ -72,7 +72,7 @@ public final class Types {
         LOOKUP_UNAVAILABLE,LOOKUP_STALE,LOOKUP_DENIED,LOOKUP_UNSUPPORTED,LOOKUP_BLOCKED,
         LOOKUP_MISSING,LOOKUP_KNOWN,LOOKUP_INCOMPATIBLE,LOOKUP_PLANNING,
         LOOKUP_ACTOR,LOOKUP_TARGET,LOOKUP_REACH,LOOKUP_SUPPLY,LOOKUP_SPACE,LOOKUP_CARRY,
-        LOOKUP_QUARANTINED,LOOKUP_INVALID,CELL_TRIAL,CELL_READ,CELL_REFUSED,CELL_NO_MODEL,MOVE_ARRIVED,MOVE_STOPPED }
+        LOOKUP_QUARANTINED,LOOKUP_INVALID,CELL_TRIAL,CELL_READ,CELL_REFUSED,CELL_NO_MODEL,MOVE_ARRIVED,MOVE_STOPPED,HARVESTED,HARVEST_REFUSED }
     public record CommandReply(Answer answer,List<UUID> villagers,int total,Optional<Cells.Result> observation) {
         public CommandReply(Answer answer,List<UUID> villagers,int total){this(answer,villagers,total,Optional.empty());}
         public CommandReply(Cells.Result result){
@@ -121,12 +121,21 @@ public final class Types {
                            Reason reason,boolean simulated) implements Value {}
     public record Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
                          Optional<Terminal> terminal,String message,Optional<CommandReply> reply,
-                         Optional<cc.execution.movement.Contract.Report> motion) {
+                         Optional<cc.execution.movement.Contract.Report> motion,
+                         Optional<cc.execution.harvest.Contract.Report> harvest) {
+        public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
+                      Optional<Terminal> terminal,String message,Optional<CommandReply> reply,
+                      Optional<cc.execution.movement.Contract.Report> motion){
+            this(run,trace,phase,stages,remaining,terminal,message,reply,motion,Optional.empty());
+        }
         public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
                       Optional<Terminal> terminal,String message,Optional<CommandReply> reply){
             this(run,trace,phase,stages,remaining,terminal,message,reply,Optional.empty());
         }
-        public Status { Objects.requireNonNull(motion); stages=List.copyOf(stages); Objects.requireNonNull(reply); }
+        public Status {
+            if(motion.isPresent() && harvest.isPresent())throw new IllegalArgumentException("mixed intents");
+            Objects.requireNonNull(harvest);stages=List.copyOf(stages);Objects.requireNonNull(reply);
+        }
         public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
                       Optional<Terminal> terminal,String message){
             this(run,trace,phase,stages,remaining,terminal,message,Optional.empty());

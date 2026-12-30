@@ -32,8 +32,12 @@ public final class Ports {
     public interface Clock { long tick(); }
     public record Query(UUID actor,long revision) {}
     public record Permit(UUID actor,UUID intent) {}
-    /** Separate observation from explicitly scoped native motion. */
+    /** Observation, motion and harvesting require separate grants. */
     public interface World {
+        default Optional<cc.execution.harvest.Contract.Action> harvest(
+                cc.execution.harvest.Contract.Ticket ticket,Cells.Sample source){
+            return Optional.empty();
+        }
         default Optional<cc.execution.movement.Contract.Navigator> navigation(
                 cc.execution.movement.Contract.Ticket intent,Cells.Sample source){
             return Optional.empty();
