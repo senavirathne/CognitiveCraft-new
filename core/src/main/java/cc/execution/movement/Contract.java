@@ -37,20 +37,49 @@ public interface Contract {
         }
     }
     enum Outcome { ARMED, DENIED, ARRIVED, BLOCKED, TIMEOUT, CANCELLED, REVOKED, UNCERTAIN }
-    record Report(Ticket ticket,Outcome outcome,List<Position> samples) {
+    /** workSamples splits work from cleanup. The historical format had no such boundary. */
+    record Report(Ticket ticket,Outcome outcome,List<Position> samples,int workSamples,boolean stopped) {
+        public Report(Ticket ticket,Outcome outcome,List<Position> samples){
+            this(ticket,outcome,samples,-1,false);
+        }
+        public Report uncertain(){return new Report(ticket,Outcome.UNCERTAIN,samples,workSamples,stopped);}
         public Report {
             Objects.requireNonNull(ticket);Objects.requireNonNull(outcome);
             samples=List.copyOf(samples);
-            if(samples.size()>41 || (outcome==Outcome.ARMED || outcome==Outcome.DENIED) && !samples.isEmpty())
+            boolean legacy=workSamples==-1;
+            if(legacy && (stopped || samples.size()>41) ||
+                !legacy && (workSamples<1 || workSamples>41 || workSamples>samples.size() ||
+                    samples.size()-workSamples>20 || !stopped && samples.size()!=workSamples) ||
+                (outcome==Outcome.ARMED || outcome==Outcome.DENIED) && !samples.isEmpty())
                 throw new IllegalArgumentException("invalid attempt");
             if(!samples.isEmpty()){
-                long tick=samples.getFirst().tick();
-                if(tick<ticket.deadline()-400 || tick>=ticket.deadline()-120)
+                long first=samples.getFirst().tick();
+                long workEnd=ticket.deadline()-120;
+                if(first<ticket.deadline()-400 || first>=workEnd)
                     throw new IllegalArgumentException("invalid dispatch");
-                for(var pos:samples)if(pos.tick()!=tick++ || pos.tick()>ticket.deadline()-120)
-                    throw new IllegalArgumentException("invalid poll");
+                for(int i=0;i<samples.size();i++){
+                    var pos=samples.get(i);
+                    if(pos.tick()!=first+i || pos.tick()>(legacy || i<workSamples?workEnd:workEnd+20))
+                        throw new IllegalArgumentException("invalid poll");
+                    if(!legacy && outcome!=Outcome.UNCERTAIN && i>0 && pos.distance(samples.get(i-1))>1)
+                        throw new IllegalArgumentException("unaccounted displacement");
+                }
                 if(outcome!=Outcome.UNCERTAIN && travel(samples)>32)
                     throw new IllegalArgumentException("travel exceeded");
+                if(!legacy && outcome!=Outcome.UNCERTAIN){
+                    int n=samples.size();
+                    var lastWork=samples.get(workSamples-1);
+                    if(!stopped){
+                        if(workSamples!=1 || outcome!=Outcome.BLOCKED)
+                            throw new IllegalArgumentException("missing stop");
+                    }else if(n-workSamples<2 || samples.getLast().distance(samples.get(n-2))!=0 ||
+                        samples.getLast().distance(samples.get(n-3))!=0)
+                        throw new IllegalArgumentException("unsettled actor");
+                    if(outcome==Outcome.ARRIVED && (workSamples<2 || !lastWork.reached(ticket.grant().first())))
+                        throw new IllegalArgumentException("late arrival");
+                    if(outcome==Outcome.TIMEOUT && lastWork.tick()!=Math.min(first+40,workEnd))
+                        throw new IllegalArgumentException("wrong cutoff");
+                }
             }
             if(outcome==Outcome.ARRIVED && (samples.size()<2 || travel(samples)<=0 ||
                 samples.getFirst().reached(ticket.grant().first()) || !samples.getLast().reached(ticket.grant().first())))
@@ -69,7 +98,13 @@ public interface Contract {
         boolean start();
         boolean following();
         boolean stop();
+        /** A controlled, exclusive host has no other writers. Shared native hosts must recheck ownership. */
+        default boolean isolated(){return true;}
     }
     Optional<Report> advance(long tick,boolean authorized);
+    /** Request cancellation and keep observing this attempt until it can settle. */
+    Optional<Report> requestStop(long tick);
+    Optional<Outcome> stopping();
+    /** Shutdown cannot wait for later host observations. Unconfirmed attempts remain fenced. */
     Report cancel(long tick);
 }
