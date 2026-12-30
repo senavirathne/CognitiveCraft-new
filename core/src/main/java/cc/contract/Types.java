@@ -72,10 +72,17 @@ public final class Types {
         LOOKUP_UNAVAILABLE,LOOKUP_STALE,LOOKUP_DENIED,LOOKUP_UNSUPPORTED,LOOKUP_BLOCKED,
         LOOKUP_MISSING,LOOKUP_KNOWN,LOOKUP_INCOMPATIBLE,LOOKUP_PLANNING,
         LOOKUP_ACTOR,LOOKUP_TARGET,LOOKUP_REACH,LOOKUP_SUPPLY,LOOKUP_SPACE,LOOKUP_CARRY,
-        LOOKUP_QUARANTINED,LOOKUP_INVALID }
-    public record CommandReply(Answer answer,List<UUID> villagers,int total) {
+        LOOKUP_QUARANTINED,LOOKUP_INVALID,CELL_TRIAL,CELL_READ,CELL_REFUSED,CELL_NO_MODEL }
+    public record CommandReply(Answer answer,List<UUID> villagers,int total,Optional<Cells.Result> observation) {
+        public CommandReply(Answer answer,List<UUID> villagers,int total){this(answer,villagers,total,Optional.empty());}
+        public CommandReply(Cells.Result result){
+            this(result.trial()?Answer.CELL_TRIAL:Answer.CELL_READ,List.of(),0,Optional.of(result));
+        }
         public CommandReply {
             Objects.requireNonNull(answer);
+            if((answer==Answer.CELL_TRIAL || answer==Answer.CELL_READ)!=observation.isPresent() ||
+               observation.isPresent() && observation.get().trial()!=(answer==Answer.CELL_TRIAL))
+                throw new IllegalArgumentException("observation answer");
             villagers=List.copyOf(villagers);
             if(total<0 || villagers.size()!=Math.min(16,total) ||
                     new HashSet<>(villagers).size()!=villagers.size() ||

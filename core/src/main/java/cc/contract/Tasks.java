@@ -56,7 +56,11 @@ public final class Tasks {
         public int quantity(){return Integer.parseInt(intent.arguments().get("quantity"));}
     }
     public enum Blocker { ACCESS, ACTOR, TARGET, REACH }
-    public sealed interface Observation permits Blocked,Facts { Read request(); }
+    public sealed interface Observation permits Blocked,Facts,Clearance { Read request(); }
+    /** Permission to resolve a read method. Contains no inferred native facts. */
+    public record Clearance(Read request,Cells.Policy policy) implements Observation {
+        public Clearance {Objects.requireNonNull(request);Objects.requireNonNull(policy);}
+    }
     public record Blocked(Read request,Blocker blocker) implements Observation {
         public Blocked {Objects.requireNonNull(request);Objects.requireNonNull(blocker);}
     }
