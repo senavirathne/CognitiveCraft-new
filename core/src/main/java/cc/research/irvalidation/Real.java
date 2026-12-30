@@ -13,6 +13,7 @@ public final class Real implements Contract {
             String opcode=switch(token){
                 case "HARVEST:source" -> "HARVEST source";
                 case "PICKUP:yield" -> "PICKUP yield";
+                case "DEPOSIT:destination" -> "DEPOSIT destination";
                 case "MOVE:source" -> "MOVE source";
                 case "SELECT:source" -> "SELECT source";
                 case "READ:target" -> "READ target";

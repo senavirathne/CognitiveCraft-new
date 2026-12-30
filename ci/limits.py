@@ -72,6 +72,9 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         pin = INVENTORY_HANDOFF
         if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
             raise ValueError('missing inventory ancestor')
+        frozen = deposit_contracts(git, frozen)
+        pin = DEPOSIT_HANDOFF
+        git('merge-base','--is-ancestor',pin,head)
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -323,6 +326,36 @@ def inventory_contracts(git, base):
         raise ValueError('unexpected inventory contract change')
     return base
 
+DEPOSIT_PARENT = 'e947b2920c278633b55959aa2f7fa7798656814b'
+DEPOSIT_HANDOFF = 'cbb1b6b76c4e6d043ae60c700483ac6a286c96be'
+DEPOSIT_CONTRACT = 'core/src/main/java/cc/execution/deposit/Contract.java'
+DEPOSIT_CONTRACT_CHANGES = {
+    'core/src/main/java/cc/contract/Cells.java',
+    'core/src/main/java/cc/contract/Ports.java',
+    'core/src/main/java/cc/contract/Types.java',
+    'core/src/main/java/cc/execution/harvest/Contract.java',
+}
+DEPOSIT_SOURCES = (
+    'core/src/main/java/cc/execution/deposit/Real.java',
+    'core/src/main/java/cc/adapter/DepositCodec.java',
+    'fabric/src/main/java/cc/FabricDeposit.java',
+)
+DEPOSIT_BINDINGS = (
+    ('1.7.11', 'Deposit', DEPOSIT_SOURCES[0], 'execute'),
+    ('adapter.World', 'World', DEPOSIT_SOURCES[2], 'perform'),
+)
+
+def deposit_contracts(git, base):
+    if git('show','-s','--format=%P',DEPOSIT_HANDOFF).decode().strip()!=DEPOSIT_PARENT:
+        raise ValueError('wrong deposit contract parent')
+    git('merge-base','--is-ancestor',INVENTORY_HANDOFF,DEPOSIT_PARENT)
+    if git('diff','--name-only',INVENTORY_HANDOFF,DEPOSIT_PARENT,'--',*sorted(base)):
+        raise ValueError('previous inventory contract changed')
+    changed=set(git('diff','--name-only',DEPOSIT_PARENT,DEPOSIT_HANDOFF).decode().splitlines())
+    if not DEPOSIT_CONTRACT_CHANGES<=base or changed!=DEPOSIT_CONTRACT_CHANGES|{DEPOSIT_CONTRACT}:
+        raise ValueError('unexpected deposit contract change')
+    return base|{DEPOSIT_CONTRACT}
+
 def task_registry(root):
     def prior(path):
         return json.loads(subprocess.check_output(['git','show',TASK_PARENT+':'+path],cwd=root))
@@ -356,6 +389,10 @@ def task_registry(root):
     if inventory!=json.loads(subprocess.check_output(['git','show',INVENTORY_PARENT+':ci/boundaries.json'],cwd=root)):
         raise ValueError('wrong inventory predecessor source inventory')
     inventory['implementation'].extend(INVENTORY_SOURCES)
+    if inventory!=json.loads(subprocess.check_output(['git','show',DEPOSIT_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong deposit predecessor source inventory')
+    inventory['contracts'].append(DEPOSIT_CONTRACT)
+    inventory['implementation'].extend(DEPOSIT_SOURCES)
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')
@@ -391,10 +428,14 @@ def task_registry(root):
         raise ValueError('wrong inventory predecessor bindings')
     registry['inventory_read_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
         for id,name,path,operation in INVENTORY_BINDINGS]
+    if registry!=json.loads(subprocess.check_output(['git','show',DEPOSIT_PARENT+':config/registry.json'],cwd=root)):
+        raise ValueError('wrong deposit predecessor bindings')
+    registry['deposit_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
+        for id,name,path,operation in DEPOSIT_BINDINGS]
     if read('config/registry.json')!=registry:
         raise ValueError('task binding changed')
     groups=('task_bindings','lookup_bindings','observation_bindings','source_bindings',
-            'motion_bindings','harvest_bindings','pickup_bindings','inventory_read_bindings')
+            'motion_bindings','harvest_bindings','pickup_bindings','inventory_read_bindings','deposit_bindings')
     for entry in (entry for group in groups for entry in registry[group]):
         path=root/entry['path']
         if path.is_symlink() or not path.is_file() or not re.search(r'\b'+entry['operation']+r'\s*\(',path.read_text()):

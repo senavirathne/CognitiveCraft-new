@@ -282,6 +282,8 @@ final class Root implements App {
             .ifPresent(this::hold);
         row.status().pickup().filter(p->p.outcome()==cc.execution.pickup.Contract.Outcome.UNCERTAIN)
             .ifPresent(p->{hold(p.ticket().origin());uncertainDrops.add(p.ticket().operation());});
+        row.status().deposit().filter(p->p.outcome()==cc.execution.deposit.Contract.TransferOutcome.UNCERTAIN)
+            .ifPresent(p->{hold(p.ticket().pickup().ticket().origin());uncertainDrops.add(p.ticket().operation());});
         remember(row.scope(),row.status());
         if(history.size()>HOT_LIMIT){broken=true;return;}
         var id=row.status().run();
@@ -736,6 +738,12 @@ final class Root implements App {
         cc.execution.pickup.Contract pickup;
         Snapshot pickupIntent;
         CompletableFuture<cc.execution.pickup.Contract.Confirmation> pickupAck;
+        cc.execution.deposit.Contract.TransferTicket transfer;
+        cc.execution.deposit.Contract.TransferReport deposited;
+        cc.execution.deposit.Contract.Destination destination;
+        cc.execution.deposit.Contract deposit;
+        Snapshot depositIntent;
+        CompletableFuture<cc.execution.deposit.Contract.TransferConfirmation> depositAck;
         Ticket ticket;
         Contract moving;
         Report report;
@@ -806,7 +814,16 @@ final class Root implements App {
             ack=writer.prepare(prepared,withdrawn).toCompletableFuture();
         }
         void write(Status status,long revision){
-            if(collecting!=null && revision==1){
+            if(transfer!=null && revision==1){
+                if(deposited==null)deposited=new cc.execution.deposit.Contract.TransferReport(transfer,
+                    cc.execution.deposit.Contract.TransferOutcome.UNCERTAIN);
+                if(deposited.outcome()==cc.execution.deposit.Contract.TransferOutcome.UNCERTAIN){
+                    hold(harvested);
+                    uncertainMotion.add(transfer.pickup().ticket().origin().ticket().grant().actor());
+                    status=Lifecycle.interrupt(depositIntent.status(),false);
+                }
+                status=attach(status,deposited);
+            }else if(collecting!=null && revision==1){
                 if(picked==null)picked=new cc.execution.pickup.Contract.Report(collecting,
                     cc.execution.pickup.Contract.Outcome.DENIED);
                 if(picked.outcome()==cc.execution.pickup.Contract.Outcome.UNCERTAIN){
@@ -1024,7 +1041,11 @@ final class Root implements App {
                         new Effects(Certainty.UNCERTAIN,0,0,List.of()));
                     interrupted=transition(id,trace,Phase.CLOSED,stages,0,end);
                 }
-                if(collecting!=null){
+                if(depositIntent!=null){
+                    interrupted=Lifecycle.interrupt(depositIntent.status(),false);
+                    uncertainMotion.add(crop.grant().actor());
+                    hold(harvested);
+                }else if(collecting!=null){
                     interrupted=Lifecycle.interrupt(pickupIntent.status(),false);
                     hold(harvested);
                 }else if(crop!=null){
@@ -1207,7 +1228,13 @@ final class Root implements App {
                     if(phase!=Phase.FENCED){fail(Fence.STORAGE);return true;}
                     // Reissue only the exact proposed close, and only over our own committed start.
                     // Never redispatch the route or grant a fresh execution budget.
-                    if(pickupIntent!=null && snap.equals(admission) && canRetry()){
+                    if(depositIntent!=null && snap.equals(pickupIntent) && canRetry()){
+                        // Only the earlier pickup intent is durable. Keep its native origin fenced on settlement.
+                        hold(harvested);
+                        var interrupted=Lifecycle.interrupt(pickupIntent.status(),false);
+                        expected=new Snapshot(scope,expected.epoch(),expected.generation(),2,interrupted);
+                        repair=settlement.save(expected,1).toCompletableFuture();
+                    }else if(pickupIntent!=null && snap.equals(admission) && canRetry()){
                         // The worker never stored the dependent intent. Keep the known origin fenced.
                         var lost=new cc.execution.harvest.Contract.Report(crop,
                             cc.execution.harvest.Contract.Outcome.UNCERTAIN,harvested.change());
@@ -1215,7 +1242,8 @@ final class Root implements App {
                         var interrupted=attach(Lifecycle.interrupt(admission.status(),false),lost);
                         expected=new Snapshot(scope,expected.epoch(),expected.generation(),2,interrupted);
                         repair=settlement.save(expected,1).toCompletableFuture();
-                    }else if(snap.equals(pickupIntent==null?admission:pickupIntent) && canRetry())
+                    }else if(snap.equals(depositIntent!=null?depositIntent:
+                            pickupIntent==null?admission:pickupIntent) && canRetry())
                         repair=settlement.save(expected,admission.revision()).toCompletableFuture();
                     due=tick+READ_RETRY;
                     return false;
@@ -1407,9 +1435,59 @@ final class Root implements App {
             var result=pickup.advance(tick);
             if(result.isEmpty())return;
             picked=result.get();
+            if(picked.held()==1 && claim.plan().program().depositsAtTarget()){
+                armDeposit();
+                return;
+            }
             phase=Phase.CLOSING;
             value=null;handoffs++;lastProgress=tick;
             var answer=picked.held()==1?Answer.PICKED_UP:Answer.PICKUP_REFUSED;
+            write(Lifecycle.command(id,trace,stages,deadline-tick,new CommandReply(answer)),1);
+        }
+        private void armDeposit(){
+            var operationId=UUID.randomUUID();
+            if(unavailable(operationId))throw new IllegalStateException("duplicate operation");
+            receipts.add(operationId);
+            transfer=new cc.execution.deposit.Contract.TransferTicket(picked,operationId,
+                pickupAck.join().ack().sequence());
+            try{
+                destination=((World)player).bindDeposit(transfer,source).orElse(null);
+            }catch(RuntimeException unavailable){
+                // Binding only observes World. Failure there cannot be an attempted transfer.
+                destination=null;
+            }
+            if(destination==null){
+                closeDeposit(new cc.execution.deposit.Contract.TransferReport(transfer,
+                    cc.execution.deposit.Contract.TransferOutcome.DENIED));
+                return;
+            }
+            var status=attach(transition(id,trace,Phase.PENDING,List.of(),400,null),
+                new cc.execution.deposit.Contract.TransferReport(transfer,
+                    cc.execution.deposit.Contract.TransferOutcome.ARMED));
+            depositIntent=new Snapshot(scope,source.epoch(),generation,1,status);
+            depositAck=Composition.armDeposit((cc.adapter.FileStore)store,depositIntent).toCompletableFuture();
+        }
+        private void transfer(){
+            if(!collectionAuthorized()){cancel(Reason.AUTHORITY_DENIED);return;}
+            if(deposit==null){
+                if(!depositAck.isDone())return;
+                var confirmation=depositAck.join();
+                if(!confirmation.confirms(transfer)){
+                    finish(Shell.FAILED,Reason.STORAGE_UNAVAILABLE);
+                    return;
+                }
+                deposit=new cc.execution.deposit.Real(transfer,confirmation,destination,this::collectionAuthorized);
+                lastProgress=tick;
+            }
+            closeDeposit(deposit.execute(tick));
+        }
+        private void closeDeposit(cc.execution.deposit.Contract.TransferReport result){
+            deposited=result;
+            phase=Phase.CLOSING;
+            value=null;
+            handoffs++;
+            lastProgress=tick;
+            var answer=result.delivered()==1?Answer.DEPOSITED:Answer.DEPOSIT_REFUSED;
             write(Lifecycle.command(id,trace,stages,deadline-tick,new CommandReply(answer)),1);
         }
         private boolean stillAuthorized(){
@@ -1632,6 +1710,7 @@ final class Root implements App {
                         TimeoutActivity.COMPONENT_WAIT,deadline-120);
                     cancel(Reason.BUDGET_EXHAUSTED);return;
                 }
+                if(depositIntent!=null){transfer();return;}
                 if(collecting!=null){collect();return;}
                 if(tick<due)return;
                 int i=stages.size();
@@ -1704,7 +1783,9 @@ final class Root implements App {
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);
             }catch(RuntimeException ex){
                 // An invalid or missing reply does not disprove the persisted intent.
-                if(phase==Phase.ACTIVE && collecting!=null){
+                if(phase==Phase.ACTIVE && depositIntent!=null){
+                    finish(Shell.FAILED,Reason.ACTION_FAILED);
+                }else if(phase==Phase.ACTIVE && collecting!=null){
                     picked=new cc.execution.pickup.Contract.Report(collecting,
                         cc.execution.pickup.Contract.Outcome.UNCERTAIN);
                     finish(Shell.FAILED,Reason.ACTION_FAILED);

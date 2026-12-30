@@ -76,6 +76,8 @@ public final class Lifecycle {
             case INVENTORY_READ -> inventory(reply);
             case INVENTORY_REFUSED -> "Inventory unavailable";
             case PICKED_UP -> "Collected one item, delivery pending";
+            case DEPOSITED -> "Delivered one item";
+            case DEPOSIT_REFUSED -> "Collected one item, destination transfer unavailable";
             case PICKUP_REFUSED -> "Crop harvested, collection unavailable";
             case HARVESTED -> "Crop harvested";
             case HARVEST_REFUSED -> "Harvest unavailable";
@@ -119,7 +121,7 @@ public final class Lifecycle {
             case LOOKUP_CARRY -> "Task carrier full";
         };
         var reason=switch(reply.answer()){
-            case PICKUP_REFUSED,HARVEST_REFUSED,MOVE_STOPPED,CELL_REFUSED,INVENTORY_REFUSED -> Reason.TARGET_UNAVAILABLE;
+            case PICKUP_REFUSED,HARVEST_REFUSED,MOVE_STOPPED,CELL_REFUSED,INVENTORY_REFUSED,DEPOSIT_REFUSED -> Reason.TARGET_UNAVAILABLE;
             case CELL_NO_MODEL -> Reason.MODEL_UNAVAILABLE;
             case LOOKUP_UNAVAILABLE -> Reason.STORAGE_UNAVAILABLE;
             case LOOKUP_INVALID -> Reason.ARTIFACT_INVALID;
@@ -176,6 +178,21 @@ public final class Lifecycle {
         return new Status(base.run(),base.trace(),base.phase(),base.stages(),base.remaining(),
             terminal,base.message(),base.reply(),base.motion(),Optional.of(origin),Optional.of(report));
     }
+    public static Status attach(Status base,cc.execution.deposit.Contract.TransferReport report){
+        var pickup=report.ticket().pickup();
+        var state=attach(base,pickup);
+        var terminal=report.outcome()==cc.execution.deposit.Contract.TransferOutcome.UNCERTAIN
+            ?base.terminal():state.terminal();
+        if(report.delivered()==1){
+            var row=terminal.orElseThrow();
+            var receipts=new ArrayList<>(row.effects().receipts());
+            receipts.add(report.ticket().operation());
+            terminal=Optional.of(new Terminal(row.shell(),row.last(),row.reason(),row.owner(),row.binding(),
+                new Effects(Certainty.PARTIAL,1,0,receipts)));
+        }
+        return new Status(state.run(),state.trace(),state.phase(),state.stages(),state.remaining(),
+            terminal,state.message(),state.reply(),state.motion(),state.harvest(),state.pickup(),Optional.of(report));
+    }
     /** PENDING at the storage boundary is an open execution intent. Without a
      * terminal, a restart cannot tell whether the effect or its cleanup ran. */
     public static Status interrupt(Status start,boolean neverDispatched){
@@ -184,6 +201,14 @@ public final class Lifecycle {
             terminal=new Terminal(Shell.INTERRUPTED,Optional.empty(),Reason.INTERRUPTED,
                 Optional.empty(),Binding.REAL,new Effects(Certainty.UNCERTAIN,0,0,List.of()));
         var row=transition(start.run(),start.trace(),Phase.CLOSED,start.stages(),0,terminal);
+        if(start.deposit().isPresent()){
+            var receipt=start.deposit().get();
+            var end=new Terminal(Shell.INTERRUPTED,Optional.empty(),Reason.INTERRUPTED,Optional.empty(),
+                Binding.REAL,new Effects(Certainty.UNCERTAIN,0,0,List.of()));
+            var stopped=transition(start.run(),start.trace(),Phase.CLOSED,List.of(),0,end);
+            return attach(stopped,new cc.execution.deposit.Contract.TransferReport(receipt.ticket(),
+                cc.execution.deposit.Contract.TransferOutcome.UNCERTAIN));
+        }
         if(start.pickup().isPresent()){
             var end=new Terminal(Shell.INTERRUPTED,Optional.empty(),Reason.INTERRUPTED,Optional.empty(),
                 Binding.REAL,new Effects(Certainty.UNCERTAIN,0,0,List.of()));

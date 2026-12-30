@@ -748,5 +748,21 @@
       "operation": "bind",
       "binding": "REAL"
     }
+  ],
+  "deposit_bindings": [
+    {
+      "id": "1.7.11",
+      "name": "Deposit",
+      "path": "core/src/main/java/cc/execution/deposit/Real.java",
+      "operation": "execute",
+      "binding": "REAL"
+    },
+    {
+      "id": "adapter.World",
+      "name": "World",
+      "path": "fabric/src/main/java/cc/FabricDeposit.java",
+      "operation": "perform",
+      "binding": "REAL"
+    }
   ]
 }

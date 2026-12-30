@@ -49,7 +49,8 @@
     "core/src/main/java/cc/execution/harvest/Contract.java",
     "core/src/main/java/cc/execution/pickup/Contract.java",
     "core/src/main/java/cc/execution/inventoryread/Contract.java",
-    "core/src/main/java/cc/execution/custodyledger/Contract.java"
+    "core/src/main/java/cc/execution/custodyledger/Contract.java",
+    "core/src/main/java/cc/execution/deposit/Contract.java"
   ],
   "implementation": [
     "core/src/main/java/cc/Root.java",
@@ -116,7 +117,10 @@
     "core/src/main/java/cc/execution/inventoryread/Real.java",
     "core/src/main/java/cc/execution/custodyledger/Real.java",
     "core/src/main/java/cc/adapter/InventoryCodec.java",
-    "fabric/src/main/java/cc/FabricInventoryRead.java"
+    "fabric/src/main/java/cc/FabricInventoryRead.java",
+    "core/src/main/java/cc/execution/deposit/Real.java",
+    "core/src/main/java/cc/adapter/DepositCodec.java",
+    "fabric/src/main/java/cc/FabricDeposit.java"
   ],
   "setup": [
     "AGENTS.md",

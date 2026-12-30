@@ -71,7 +71,13 @@ final class FabricInventoryRead {
 
         var at = grant.target();
         var pos = new BlockPos(at.x(), at.y(), at.z());
-        if (!FabricWorld.loaded(player, pos) || !player.mayInteract(level, pos))
+        if (!FabricWorld.loaded(player, pos) || !player.mayInteract(level, pos)) return Optional.empty();
+        return loadedChest(player, pos).map(chest -> new Loaded(actor, actor.getInventory(), chest));
+    }
+
+    static Optional<ChestBlockEntity> loadedChest(ServerPlayer player, BlockPos pos) {
+        var level = player.level();
+        if (!level.getServer().isSameThread() || !FabricWorld.loaded(player, pos))
             return Optional.empty();
         var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
         if (chunk == null) return Optional.empty();
@@ -84,7 +90,7 @@ final class FabricInventoryRead {
             chest.getLootTable() != null || ChestBlock.isChestBlockedAt(level, pos))
             return Optional.empty();
 
-        return Optional.of(new Loaded(actor, actor.getInventory(), chest));
+        return Optional.of(chest);
     }
 
     private static Optional<View> sample(Ticket ticket, Loaded loaded, ItemStack requested, long revision) {
@@ -94,7 +100,7 @@ final class FabricInventoryRead {
             .map(destination -> new View(ticket, revision, actor.get(), destination));
     }
 
-    private static Optional<Slots> slots(Container inventory, ItemStack requested, int size) {
+    static Optional<Slots> slots(Container inventory, ItemStack requested, int size) {
         var limit = inventory.getMaxStackSize(requested);
         if (inventory.getContainerSize() != size || limit < 0 || limit > 99)
             return Optional.empty();

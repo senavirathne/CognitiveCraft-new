@@ -91,7 +91,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             || Files.isRegularFile(log,LinkOption.NOFOLLOW_LINKS) && Files.isWritable(log);
     }
     private static final int MAX_BYTES=65536;
-    private static final int INVENTORY_RESULT_VERSION=12;
+    private static final int INVENTORY_RESULT_VERSION=12,DEPOSIT_VERSION=13;
     private static final int MAX_RUNS=8192,EXPIRY=MAX_RUNS/8;
     private static boolean runFile(Path path){return path.getFileName().toString().endsWith(".run");}
     private final Path telemetryDirectory;
@@ -128,7 +128,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             boolean observation=status.reply().flatMap(CommandReply::observation).isPresent();
             boolean inventory=status.reply().flatMap(CommandReply::inventory).isPresent();
             boolean collection=status.harvest().map(h->h.ticket().collecting()).orElse(false);
-            if(status.harvest().isPresent())out.writeInt(collection?11:10);
+            boolean deposit=status.deposit().isPresent();
+            if(status.harvest().isPresent())out.writeInt(deposit?DEPOSIT_VERSION:collection?11:10);
             if(status.motion().isPresent())out.writeInt(status.motion().get().workSamples()<0?8:9);
             out.writeInt(inventory?INVENTORY_RESULT_VERSION:observation?7:commandResult(status)?6:
                 Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
@@ -137,6 +138,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             uuid(out,status.run());uuid(out,status.trace());out.writeLong(status.remaining());
             if(status.harvest().isPresent())HarvestCodec.write(out,status.harvest().get());
             if(collection)PickupCodec.write(out,status);
+            if(deposit)DepositCodec.write(out,status.deposit().orElseThrow());
             if(status.motion().isPresent())MotionCodec.write(out,status.motion().get());
             out.writeInt(status.stages().size());
             for(var stage:status.stages()){
@@ -194,8 +196,9 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     }
     private static void validate(Snapshot row)throws IOException{
         MotionCodec.validate(row);
-        HarvestCodec.validate(row);
         var status=row.status();
+        if(status.deposit().isPresent())DepositCodec.validate(row);
+        else HarvestCodec.validate(row);
         if(status.stages().size()>7 || status.remaining()<0 || status.remaining()>400 ||
                 row.epoch()<0 || row.generation()<1)throw new IOException();
         var previous=status.trace();
@@ -216,6 +219,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     PickupCodec.pickup(reply.answer()))expected=5;
                 if(reply.answer()==Answer.CELL_REFUSED)expected=count==4?4:5;
                 if(reply.answer()==Answer.INVENTORY_REFUSED)expected=5;
+                if(DepositCodec.answers(reply.answer())){
+                    if(status.deposit().isEmpty())throw new IOException("missing deposit evidence");
+                    expected=5;
+                }
                 if(reply.inventory().isPresent()){
                     expected=5;
                     var inventory=reply.inventory().get();
@@ -239,7 +246,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 }
                 var base=Lifecycle.command(status.run(),status.trace(),status.stages(),status.remaining(),reply);
                 if(reply.total()>MAX_RUNS || count!=expected ||
-                        !status.equals(PickupCodec.bind(base,status)))
+                        !status.equals(DepositCodec.bind(base,status)))
                     throw new IOException("command answer");
             }else{
                 var end=status.terminal().get();
@@ -289,7 +296,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
             boolean inventory=version==INVENTORY_RESULT_VERSION;
-            boolean collection=version==11;
+            boolean deposit=version==DEPOSIT_VERSION;
+            boolean collection=version==11 || deposit;
             boolean harvest=version==10 || collection;
             boolean bounded=version==9;
             boolean motion=version==8 || bounded;
@@ -302,6 +310,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var crop=harvest?HarvestCodec.read(in,scope,id,trace):null;
             if(harvest && collection!=crop.ticket().collecting())throw new IOException("collection version");
             var pickup=collection?PickupCodec.read(in,crop):null;
+            var transfer=deposit?DepositCodec.read(in,pickup):null;
             var report=motion?MotionCodec.read(in,scope,id,trace,bounded):null;
             if(path!=null && !path.getFileName().toString().equals(id+".run"))throw new IOException();
             int count=in.readInt();
@@ -354,7 +363,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 if(!Lifecycle.refused(status) || revision!=2 && !(revision==3 && terminal!=null))
                     throw new IOException("invalid refusal");
             }else if(revision!=(terminal==null?1:2))throw new IOException();
-            if(pickup!=null)status=Lifecycle.attach(status,pickup);
+            if(transfer!=null)status=Lifecycle.attach(status,transfer);
+            else if(pickup!=null)status=Lifecycle.attach(status,pickup);
             else if(harvest)status=Lifecycle.attach(status,crop);
             if(motion)status=Lifecycle.attach(status,report);
             var row=new Snapshot(scope,epoch,generation,revision,status);
@@ -395,12 +405,13 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         publish(root.resolve("retained"),buf.array());
     }
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
-    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9, PICKUP=10;
+    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9, PICKUP=10, DEPOSIT=11;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,
             boolean refused,byte[] fingerprint,Status answer,cc.execution.movement.Contract.Ticket intent,
-            cc.execution.harvest.Contract.Ticket crop,cc.execution.pickup.Contract.Ticket pickup){}
+            cc.execution.harvest.Contract.Ticket crop,cc.execution.pickup.Contract.Ticket pickup,
+            cc.execution.deposit.Contract.TransferTicket deposit){}
     // A host lookup must never touch the filesystem or observe the worker's
     // tentative Book. Replace membership and corrected opening answers together.
     // Between replacements the same single writer updates only published rows.
@@ -587,18 +598,35 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         long size;
         byte[] chain=new byte[32];
 
-        static boolean pickupTransition(Head before,Snapshot row,boolean arming){
+        static boolean pickupTransition(Head before,Snapshot row,byte armKind){
             var status=row.status();
             var next=PickupCodec.ticket(status);
-            if(arming)return before!=null && before.phase()==Phase.PENDING && before.revision()==1 &&
+            if(armKind==PICKUP)return before!=null && before.phase()==Phase.PENDING && before.revision()==1 &&
                 before.pickup()==null && next!=null && status.phase()==Phase.PENDING &&
                 next.origin().ticket().equals(before.crop()) && before.scope().equals(row.scope()) &&
+                before.trace().equals(status.trace()) && before.epoch()==row.epoch() &&
+                before.generation()==row.generation();
+            if(armKind==DEPOSIT)return before!=null && before.phase()==Phase.PENDING &&
+                before.revision()==1 && next!=null && status.phase()==Phase.PENDING &&
+                next.equals(before.pickup()) && before.scope().equals(row.scope()) &&
                 before.trace().equals(status.trace()) && before.epoch()==row.epoch() &&
                 before.generation()==row.generation();
             if(next==null)return before==null || before.pickup()==null;
             return before!=null && status.phase()==Phase.CLOSED && next.equals(before.pickup());
         }
+        static boolean depositTransition(Head before,Snapshot row,byte armKind){
+            var next=DepositCodec.ticket(row.status());
+            var previous=before==null?null:before.deposit();
+            if(armKind==DEPOSIT)return previous==null && next!=null && row.status().phase()==Phase.PENDING;
+            if(next==null)return previous==null;
+            if(row.status().phase()!=Phase.CLOSED)return false;
+            return next.equals(previous) || previous==null && row.status().deposit().orElseThrow().outcome()==
+                cc.execution.deposit.Contract.TransferOutcome.DENIED;
+        }
         static List<Receipt> claims(Snapshot row){
+            var transfer=DepositCodec.ticket(row.status());
+            if(transfer!=null)return row.status().phase()==Phase.PENDING
+                ?List.of(new Receipt(row.scope().world(),row.scope().mode(),transfer.operation())):List.of();
             // The substep reserves the complete origin and its operation in the same commit.
             // Its exact terminal can acknowledge that reservation but cannot claim it again.
             var pickup=PickupCodec.ticket(row.status());
@@ -636,11 +664,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var row=event.row();
             var status=row.status();
             var before=heads.get(status.run());
-            if(!pickupTransition(before,row,event.kind()==PICKUP) ||
+            if(!pickupTransition(before,row,event.kind()) || !depositTransition(before,row,event.kind()) ||
                 event.kind()==LEGACY && status.harvest().filter(h->h.ticket().collecting()).isPresent())
                 throw new IOException("pickup lineage");
             boolean legal=switch(event.kind()){
-                case PICKUP -> true;
+                case PICKUP,DEPOSIT -> true;
                 case LEGACY -> before==null && row.revision()>0;
                 case PREPARE -> before==null && row.revision()==0 && Lifecycle.refused(status);
                 case ACCEPT -> before!=null && before.revision()==0 && before.refused()
@@ -663,7 +691,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 throw new IOException("unbound movement");
             if(event.kind()==SETTLE && !Objects.equals(before==null?null:before.crop(),HarvestCodec.ticket(status)) ||
                 status.harvest().isPresent() && event.kind()!=SETTLE && event.kind()!=ACCEPT &&
-                event.kind()!=PICKUP && event.kind()!=LEGACY)
+                event.kind()!=PICKUP && event.kind()!=DEPOSIT && event.kind()!=LEGACY)
                 throw new IOException("unbound harvest");
             if(!legal || before==null && heads.size()>=MAX_RUNS)throw new IOException("invalid transition");
             if(commandResult(status)){
@@ -694,7 +722,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             }
             heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
                 row.generation(),status.phase(),Lifecycle.refused(status),fingerprint,answer,MotionCodec.ticket(status),
-                HarvestCodec.ticket(status),PickupCodec.ticket(status)));
+                HarvestCodec.ticket(status),PickupCodec.ticket(status),DepositCodec.ticket(status)));
             advance(event,digest,fingerprint);
         }
         void advance(Change event,MessageDigest digest,byte[] fingerprint)throws IOException{
@@ -1229,8 +1257,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         });
     }
     private static Ack ack(Snapshot s,long expected,WriteState state){
+        return ack(s,expected,s.revision(),state);
+    }
+    private static Ack ack(Snapshot s,long expected,long sequence,WriteState state){
         return new Ack(s.status().run(),s.scope(),s.epoch(),s.generation(),s.revision(),
-            expected,s.revision(),state);
+            expected,sequence,state);
     }
     private void replace(Path target,byte[] data)throws Exception{
         publish(target,data);
@@ -1329,7 +1360,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         compact(removed);
         return removed.size();
     }
-    private record Write(Scope scope,Snapshot row,long expected,AtomicBoolean withdrawal,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision,boolean arming){
+    private record Write(Scope scope,Snapshot row,long expected,AtomicBoolean withdrawal,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision,byte armKind){
         boolean withdrawn(){return withdrawal!=null && withdrawal.get();}
         void deniedRead(){if(readDenied!=null)readDenied.set(true);}
     }
@@ -1419,7 +1450,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             boolean abort=expected==0 && phase==Phase.CLOSED && Lifecycle.refused(s.status());
             boolean refusing=expected==1 && phase==Phase.RECONCILING && Lifecycle.refused(s.status());
             boolean closing=abort || phase==Phase.CLOSED && (expected==1 || expected==2 && Lifecycle.refused(s.status()));
-            boolean arming=request.arming();
+            boolean arming=request.armKind()!=0;
             if(!scope.equals(s.scope()) || (arming?expected!=1 || s.revision()!=1:expected+1!=s.revision()) ||
                     !(opening || start || closing || refusing || arming) || deciding && !start ||
                     s.status().terminal().isPresent()!=closing)return conflict;
@@ -1427,7 +1458,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // file still describes the preceding publication. Check both in order.
             var head=book.heads.get(id);
             if(opening ? head!=null : head==null || head.revision()!=expected)return conflict;
-            if(!Book.pickupTransition(head,s,arming))return conflict;
+            if(!Book.pickupTransition(head,s,request.armKind()) || !Book.depositTransition(head,s,request.armKind()))return conflict;
             if(head!=null && head.refused() && !deciding && !Lifecycle.refused(s.status()))return conflict;
             if(deciding && (head.epoch()!=s.epoch() || head.generation()!=s.generation()
                     || !s.status().stages().isEmpty() || s.status().remaining()!=400))return conflict;
@@ -1486,11 +1517,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // A scoped continuation keeps its original ordered membership across
             // unrelated local publications. Same-scope and global views go stale.
             cursors.values().removeIf(c->c.scope().isEmpty() || c.scope().get().equals(scope));
-            byte kind=arming?PICKUP:preparing?PREPARE:deciding?ACCEPT:refusing?REFUSE:closing?SETTLE:phase==Phase.PENDING?ARM:START;
+            byte kind=arming?request.armKind():preparing?PREPARE:deciding?ACCEPT:refusing?REFUSE:closing?SETTLE:phase==Phase.PENDING?ARM:START;
             var event=new Change(kind,data,s);
             book.fold(event);
             changes.add(event);
-            return ack(s,expected,WriteState.COMMITTED);
+            // The deposit event is a second committed substep within request revision one.
+            return ack(s,expected,kind==DEPOSIT?2:s.revision(),WriteState.COMMITTED);
         }
     }
     private Batch pending;
@@ -1551,19 +1583,25 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     public CompletionStage<cc.execution.pickup.Contract.Confirmation> armPickup(cc.Composition.CommandSave save){
         var row=save.row();
         var ticket=row.status().pickup().orElseThrow().ticket();
-        return offer(row.scope(),row,1,null,null,null,true)
+        return offer(row.scope(),row,1,null,null,null,PICKUP)
             .thenApply(ack->new cc.execution.pickup.Contract.Confirmation(ticket,ack));
+    }
+    public CompletionStage<cc.execution.deposit.Contract.TransferConfirmation> armDeposit(cc.Composition.CommandSave save){
+        var row=save.row();
+        var transfer=row.status().deposit().orElseThrow().ticket();
+        return offer(row.scope(),row,1,null,null,null,DEPOSIT)
+            .thenApply(ack->new cc.execution.deposit.Contract.TransferConfirmation(transfer,ack));
     }
     private CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
             AtomicBoolean withdrawn,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision){
-        return offer(scope,s,expected,withdrawn,readDenied,decision,false);
+        return offer(scope,s,expected,withdrawn,readDenied,decision,(byte)0);
     }
     private synchronized CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
-            AtomicBoolean withdrawn,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision,boolean arming){
+            AtomicBoolean withdrawn,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision,byte armKind){
         // Share barriers only within one phase already in the queue. A private
         // close and an acceptance both use revision 0, but must never share a head.
         Group group=Group.SINGLE;
-        if(arming)group=Group.SINGLE;
+        if(armKind!=0)group=Group.SINGLE;
         else if(decision!=null)group=Group.DECISION;
         else if(expected==-1)group=Group.PREPARATION;
         else if(expected==1 || (expected==0 || expected==2) && s.status().phase()==Phase.CLOSED)
@@ -1571,7 +1609,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         var batch=pending!=null && pending.group==group?pending:new Batch(group);
         int index=batch.offers.size();
         var result=submit(()->batch.process(index));
-        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn,readDenied,decision,arming));
+        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn,readDenied,decision,armKind));
         pending=group!=Group.SINGLE && batch.offers.size()<64?batch:null;
         return result;
     }

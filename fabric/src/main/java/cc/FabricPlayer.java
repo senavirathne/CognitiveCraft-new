@@ -117,6 +117,24 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
         return Optional.empty();
     }
 
+    @Override
+    public Optional<cc.execution.deposit.Contract.Destination> bindDeposit(
+            cc.execution.deposit.Contract.TransferTicket ticket, PrincipalSource subject) {
+        var harvest = ticket.pickup().ticket().origin().ticket();
+        if (!subject.world().equals(world) || !subject.world().equals(harvest.scope().world()) ||
+            !subject.principal().equals(harvest.scope().principal()) || subject.epoch() != harvest.epoch())
+            return Optional.empty();
+        for (var entry : players.entrySet()) {
+            if (!entry.getValue().equals(subject)) continue;
+            var link = entry.getKey();
+            var current = link.getPlayer();
+            return FabricDeposit.bind(current, ticket, () ->
+                subject.equals(players.get(link)) && link.isAcceptingMessages() && link.getPlayer() == current &&
+                current.connection == link && current.getUUID().equals(subject.principal()));
+        }
+        return Optional.empty();
+    }
+
     public boolean canEnroll(PrincipalSource player,UUID villager){
         for(var entry:players.entrySet()){
             if(!entry.getValue().equals(player))continue;

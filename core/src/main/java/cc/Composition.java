@@ -90,6 +90,10 @@ public final class Composition {
             FileStore files,Snapshot intent){
         return files.armPickup(new CommandSave(intent));
     }
+    static java.util.concurrent.CompletionStage<cc.execution.deposit.Contract.TransferConfirmation> armDeposit(
+            FileStore files,Snapshot intent){
+        return files.armDeposit(new CommandSave(intent));
+    }
     static java.util.concurrent.CompletionStage<Ack> settlement(Storage storage,Snapshot row,long prior,
             java.util.concurrent.atomic.AtomicBoolean readDenied){
         if(row.status().reply().isPresent() && storage instanceof FileStore files)
