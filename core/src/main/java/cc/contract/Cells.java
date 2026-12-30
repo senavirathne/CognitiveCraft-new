@@ -28,12 +28,14 @@ public final class Cells {
                     body.ir()!=1 || body.runtime()!=1 || !digest(body).equals(expected))
                     throw new IllegalArgumentException("unbound body");
                 if(body.dependencies().isEmpty() && body.program().equals("READ target"))expected=null;
+                else if(bodies.size()==1 && body.dependencies().isEmpty() && body.program().equals("SELECT source"))expected=null;
                 else if(body.dependencies().size()==1 && body.program().equals("CALL target"))
                     expected=body.dependencies().getFirst();
                 else throw new IllegalArgumentException("unknown instruction");
             }
             if(expected!=null)throw new IllegalArgumentException("missing dependency");
         }
+        public boolean selectsSource(){return bodies.getLast().program().equals("SELECT source");}
         public String capability(){return bodies.getFirst().capability();}
     }
     public static void canonical(DataOutputStream out,Body body)throws IOException{
@@ -66,9 +68,19 @@ public final class Cells {
             return result.toString();
         }
     }
-    public record Sample(Tasks.Read read,long revision,String dimension,Tasks.Point point,State state){
+    public static boolean inside(Tasks.Grant grant,Tasks.Point point){
+        var corner=grant.first();
+        return point.y()==corner.y() && point.x()>=corner.x() && point.x()-corner.x()<grant.width()
+            && point.z()>=corner.z() && point.z()-corner.z()<grant.depth();
+    }
+    public record Sample(Tasks.Read read,long revision,String dimension,Tasks.Point point,State state,boolean source){
+        public Sample(Tasks.Read read,long revision,String dimension,Tasks.Point point,State state){
+            this(read,revision,dimension,point,state,false);
+        }
         public Sample {
-            if(revision<0 || !read.grant().dimension().equals(dimension) || !read.grant().target().equals(point))
+            if(revision<0 || !read.grant().dimension().equals(dimension) ||
+               (source ? !inside(read.grant(),point) || !read.grant().crop().equals(state.block())
+                       : !read.grant().target().equals(point)))
                 throw new IllegalArgumentException("wrong observation");
             Objects.requireNonNull(state);
         }

@@ -34,6 +34,9 @@ public final class Ports {
     public record Permit(UUID actor,UUID intent) {}
     /** A native provider supplies a single-turn observation only after scope validation. */
     public interface World {
+        default Optional<cc.execution.targetlookup.Contract.Scan> sources(Tasks.Read request,boolean witness){
+            return Optional.empty();
+        }
         default Optional<Cells.Sample> cell(Tasks.Read request){return Optional.empty();}
         default Optional<Cells.Sample> witness(Tasks.Read request){return Optional.empty();}
         default Tasks.Observation observe(Tasks.Read request){
