@@ -45,7 +45,8 @@ final class TaskDirectory implements Directory {
                 var v=lines.next().split(" ",-1);
                 boolean move=v[0].equals("v3");
                 boolean harvest=v[0].equals("v4");
-                boolean cell=move || harvest || v[0].equals("v2");
+                boolean pickup=v[0].equals("v5");
+                boolean cell=move || harvest || pickup || v[0].equals("v2");
                 if((cell?v.length<19 || v.length>23:v.length!=18 || !v[0].equals("v1")) ||
                    !v[1].equals(world.toString()))return EMPTY;
                 var grant=new Grant(world,UUID.fromString(v[2]),UUID.fromString(v[3]),v[4],v[5],v[6],v[7],v[8],
@@ -53,11 +54,13 @@ final class TaskDirectory implements Directory {
                 if(!v[2].equals(grant.principal().toString()) || !v[3].equals(grant.actor().toString()))return EMPTY;
                 if(!kinds.computeIfAbsent(grant.key(),id->v[0]).equals(v[0]))return EMPTY;
                 if((move || harvest) && (v.length!=20 || grant.width()!=1 || grant.depth()!=1))return EMPTY;
-                if(harvest && grant.first().equals(grant.target()))return EMPTY;
+                if(pickup && (v.length!=21 || grant.width()!=1 || grant.depth()!=1))return EMPTY;
+                if((harvest || pickup) && grant.first().equals(grant.target()))return EMPTY;
                 if(cell){
                     var proposal=v.length==19?Optional.<Cells.Program>empty():Optional.of(
                         new cc.research.irvalidation.Real().validate(grant.key(),v[18],Arrays.asList(v).subList(19,v.length)));
                     if(move!=proposal.map(Cells.Program::movesSource).orElse(false) ||
+                       pickup!=proposal.map(Cells.Program::collectsSource).orElse(false) ||
                        harvest!=proposal.map(Cells.Program::harvestsSource).orElse(false))return EMPTY;
                     rules.put(grant,new Cells.Policy(v[18],proposal));
                 }

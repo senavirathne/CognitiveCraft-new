@@ -280,6 +280,8 @@ final class Root implements App {
             .ifPresent(r->uncertainMotion.add(r.ticket().grant().actor()));
         row.status().harvest().filter(h->h.outcome()==cc.execution.harvest.Contract.Outcome.UNCERTAIN)
             .ifPresent(this::hold);
+        row.status().pickup().filter(p->p.outcome()==cc.execution.pickup.Contract.Outcome.UNCERTAIN)
+            .ifPresent(p->{hold(p.ticket().origin());uncertainDrops.add(p.ticket().operation());});
         remember(row.scope(),row.status());
         if(history.size()>HOT_LIMIT){broken=true;return;}
         var id=row.status().run();
@@ -709,7 +711,7 @@ final class Root implements App {
             if(lastExpiry==cutoff)return;
             lastExpiry=cutoff;
             Component owner=switch(activity){
-                case COMPONENT_WAIT,CLEANUP_WAIT -> moving!=null?Execution:waiting==null?null:waiting.owner();
+                case COMPONENT_WAIT,CLEANUP_WAIT -> moving!=null || collecting!=null?Execution:waiting==null?null:waiting.owner();
                 case DISPATCH -> stages.size()<route.size()?route.get(stages.size()):null;
                 default -> null;
             };
@@ -728,6 +730,12 @@ final class Root implements App {
         Cells.Claim claim;
         cc.execution.harvest.Contract.Ticket crop;
         cc.execution.harvest.Contract.Report harvested;
+        cc.execution.pickup.Contract.Carrier carrier;
+        cc.execution.pickup.Contract.Ticket collecting;
+        cc.execution.pickup.Contract.Report picked;
+        cc.execution.pickup.Contract pickup;
+        Snapshot pickupIntent;
+        CompletableFuture<cc.execution.pickup.Contract.Confirmation> pickupAck;
         Ticket ticket;
         Contract moving;
         Report report;
@@ -772,7 +780,7 @@ final class Root implements App {
             if(grant==null || !grant.matches(scope,grant.actor(),command) || uncertainMotion.contains(grant.actor()) ||
                 !files.citizens(scope).villagers().equals(List.of(grant.actor())))return null;
             var candidate=files.policy(grant).flatMap(Cells.Policy::proposal);
-            if(candidate.filter(Cells.Program::harvestsSource).isPresent() && files.eligible(scope,grant.actor())){
+            if(candidate.filter(p->p.harvestsSource() || p.collectsSource()).isPresent() && files.eligible(scope,grant.actor())){
                 crop=new cc.execution.harvest.Contract.Ticket(scope,id,trace,source.epoch(),generation,deadline,
                     grant,candidate.get().pin());
                 return null;
@@ -798,7 +806,15 @@ final class Root implements App {
             ack=writer.prepare(prepared,withdrawn).toCompletableFuture();
         }
         void write(Status status,long revision){
-            if(crop!=null && revision==1){
+            if(collecting!=null && revision==1){
+                if(picked==null)picked=new cc.execution.pickup.Contract.Report(collecting,
+                    cc.execution.pickup.Contract.Outcome.DENIED);
+                if(picked.outcome()==cc.execution.pickup.Contract.Outcome.UNCERTAIN){
+                    hold(harvested);
+                    status=Lifecycle.interrupt(pickupIntent.status(),false);
+                }
+                status=attach(status,picked);
+            }else if(crop!=null && revision==1){
                 if(harvested==null)harvested=new cc.execution.harvest.Contract.Report(crop,
                     cc.execution.harvest.Contract.Outcome.DENIED);
                 if(harvested.outcome()==cc.execution.harvest.Contract.Outcome.UNCERTAIN){
@@ -895,6 +911,11 @@ final class Root implements App {
             }
         }
         void shutdownMotion(){
+            if(collecting!=null && phase==Phase.ACTIVE){
+                // No dispatch is outstanding between carrier calls. Preserve the observed origin.
+                cancel(Reason.INTERRUPTED);
+                return;
+            }
             if(moving==null)return;
             stopNavigation();
             // Only an orderly shutdown can submit the known prefix. The durable intent
@@ -1003,7 +1024,10 @@ final class Root implements App {
                         new Effects(Certainty.UNCERTAIN,0,0,List.of()));
                     interrupted=transition(id,trace,Phase.CLOSED,stages,0,end);
                 }
-                if(crop!=null){
+                if(collecting!=null){
+                    interrupted=Lifecycle.interrupt(pickupIntent.status(),false);
+                    hold(harvested);
+                }else if(crop!=null){
                     interrupted=Lifecycle.interrupt(admission.status(),harvested==null);
                     if(harvested!=null){
                         harvested=new cc.execution.harvest.Contract.Report(crop,
@@ -1183,7 +1207,15 @@ final class Root implements App {
                     if(phase!=Phase.FENCED){fail(Fence.STORAGE);return true;}
                     // Reissue only the exact proposed close, and only over our own committed start.
                     // Never redispatch the route or grant a fresh execution budget.
-                    if(snap.equals(admission) && canRetry())
+                    if(pickupIntent!=null && snap.equals(admission) && canRetry()){
+                        // The worker never stored the dependent intent. Keep the known origin fenced.
+                        var lost=new cc.execution.harvest.Contract.Report(crop,
+                            cc.execution.harvest.Contract.Outcome.UNCERTAIN,harvested.change());
+                        hold(lost);
+                        var interrupted=attach(Lifecycle.interrupt(admission.status(),false),lost);
+                        expected=new Snapshot(scope,expected.epoch(),expected.generation(),2,interrupted);
+                        repair=settlement.save(expected,1).toCompletableFuture();
+                    }else if(snap.equals(pickupIntent==null?admission:pickupIntent) && canRetry())
                         repair=settlement.save(expected,admission.revision()).toCompletableFuture();
                     due=tick+READ_RETRY;
                     return false;
@@ -1339,6 +1371,47 @@ final class Root implements App {
                 && files.citizens(scope).villagers().equals(List.of(crop.grant().actor()))
                 && files.lookup(scope,command).filter(crop.grant()::equals).isPresent();
         }
+        private boolean collectionAuthorized(){
+            return harvestAuthorized() && claim.plan().trial() && claim.plan().decision().equals(id) &&
+                claim.plan().program().collectsSource() && claim.plan().program().pin().equals(crop.pin()) &&
+                graph.current(claim.plan(),(cc.adapter.FileStore)store);
+        }
+        private void armPickup(){
+            var item=harvested.change().orElseThrow().drops().stream()
+                .filter(d->d.item().equals(crop.grant().item())).findFirst().orElseThrow();
+            var operationId=UUID.randomUUID();
+            if(unavailable(operationId))throw new IllegalStateException("duplicate operation");
+            receipts.add(operationId);
+            var next=new cc.execution.pickup.Contract.Ticket(harvested,operationId,item);
+            var status=attach(transition(id,trace,Phase.PENDING,List.of(),400,null),
+                new cc.execution.pickup.Contract.Report(next,cc.execution.pickup.Contract.Outcome.ARMED));
+            pickupIntent=new Snapshot(scope,source.epoch(),generation,1,status);
+            collecting=next;
+            pickupAck=Composition.armPickup((cc.adapter.FileStore)store,pickupIntent).toCompletableFuture();
+        }
+        private void collect(){
+            if(!collectionAuthorized()){cancel(Reason.AUTHORITY_DENIED);return;}
+            if(pickup==null){
+                if(!pickupAck.isDone())return;
+                var confirmation=pickupAck.join();
+                if(!cc.execution.pickup.Real.authorized(collecting,confirmation)){
+                    picked=new cc.execution.pickup.Contract.Report(collecting,
+                        cc.execution.pickup.Contract.Outcome.UNCERTAIN);
+                    finish(Shell.FAILED,Reason.STORAGE_UNAVAILABLE);
+                    return;
+                }
+                lastProgress=tick;
+                pickup=new cc.execution.pickup.Real(collecting,confirmation,carrier,this::collectionAuthorized);
+                return;
+            }
+            var result=pickup.advance(tick);
+            if(result.isEmpty())return;
+            picked=result.get();
+            phase=Phase.CLOSING;
+            value=null;handoffs++;lastProgress=tick;
+            var answer=picked.held()==1?Answer.PICKED_UP:Answer.PICKUP_REFUSED;
+            write(Lifecycle.command(id,trace,stages,deadline-tick,new CommandReply(answer)),1);
+        }
         private boolean stillAuthorized(){
             return valid(source) && accepted && admission==offer && admission.status().motion()
                 .filter(r->r.ticket().equals(ticket) && r.outcome()==Contract.Outcome.ARMED).isPresent()
@@ -1447,19 +1520,25 @@ final class Root implements App {
                 reply=new CommandReply(Answer.CELL_REFUSED);
                 if(result.orElse(null) instanceof Cells.Proof proof && proof.claim()==claim && graph.leases.held(claim)
                         && context.tick()==tick && graph.current(claim.plan(),(cc.adapter.FileStore)store)){
-                    if(claim.plan().program().harvestsSource()){
+                    if(claim.plan().program().harvestsSource() || claim.plan().program().collectsSource()){
                         if(harvestAuthorized() && harvested==null){
                             harvested=new cc.execution.harvest.Contract.Report(crop,
                                 cc.execution.harvest.Contract.Outcome.UNCERTAIN);
                             harvested=graph.harvest(context,proof,crop,(cc.adapter.FileStore)store,(World)player,
-                                this::harvestAuthorized);
+                                this::harvestAuthorized,handle->{
+                                    if(carrier!=null)throw new IllegalStateException("duplicate native carrier");
+                                    carrier=Objects.requireNonNull(handle);
+                                });
                             if(harvested.outcome()==cc.execution.harvest.Contract.Outcome.HARVESTED){
                                 var ids=harvested.change().orElseThrow().drops().stream()
                                     .map(cc.execution.harvest.Contract.Drop::entity).toList();
                                 if(ids.stream().anyMatch(Root.this::unavailable))
                                     harvested=new cc.execution.harvest.Contract.Report(crop,
                                         cc.execution.harvest.Contract.Outcome.UNCERTAIN,harvested.change());
-                                else receipts.addAll(ids);
+                                else{
+                                    receipts.addAll(ids);
+                                    if(crop.collecting()){armPickup();return;}
+                                }
                             }
                             reply=new CommandReply(harvested.outcome()==cc.execution.harvest.Contract.Outcome.HARVESTED?
                                 Answer.HARVESTED:Answer.HARVEST_REFUSED);
@@ -1542,10 +1621,11 @@ final class Root implements App {
                 }
                 if(moving!=null){navigate();return;}
                 if(tick>=deadline-120){
-                    expired(TimeoutLimit.EXECUTION_WINDOW,waiting==null?TimeoutActivity.DISPATCH:
+                    expired(TimeoutLimit.EXECUTION_WINDOW,waiting==null && collecting==null?TimeoutActivity.DISPATCH:
                         TimeoutActivity.COMPONENT_WAIT,deadline-120);
                     cancel(Reason.BUDGET_EXHAUSTED);return;
                 }
+                if(collecting!=null){collect();return;}
                 if(tick<due)return;
                 int i=stages.size();
                 var owner=route.get(i);
@@ -1617,7 +1697,11 @@ final class Root implements App {
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);
             }catch(RuntimeException ex){
                 // An invalid or missing reply does not disprove the persisted intent.
-                if(phase==Phase.ACTIVE && crop!=null){
+                if(phase==Phase.ACTIVE && collecting!=null){
+                    picked=new cc.execution.pickup.Contract.Report(collecting,
+                        cc.execution.pickup.Contract.Outcome.UNCERTAIN);
+                    finish(Shell.FAILED,Reason.ACTION_FAILED);
+                }else if(phase==Phase.ACTIVE && crop!=null){
                     if(harvested!=null)harvested=new cc.execution.harvest.Contract.Report(crop,
                         cc.execution.harvest.Contract.Outcome.UNCERTAIN,harvested.change());
                     finish(Shell.FAILED,Reason.ACTION_FAILED);

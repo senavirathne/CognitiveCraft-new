@@ -54,12 +54,24 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
     }
     public Optional<cc.execution.harvest.Contract.Action> harvest(
             cc.execution.harvest.Contract.Ticket ticket,cc.contract.Cells.Sample sample){
+        if(ticket.collecting())return Optional.empty();
+        return bindHarvest(ticket,sample,null);
+    }
+    public Optional<cc.execution.harvest.Contract.Action> collectingHarvest(
+            cc.execution.harvest.Contract.Ticket ticket,cc.contract.Cells.Sample sample,
+            java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture){
+        if(!ticket.collecting() || capture==null)return Optional.empty();
+        return bindHarvest(ticket,sample,capture);
+    }
+    private Optional<cc.execution.harvest.Contract.Action> bindHarvest(
+            cc.execution.harvest.Contract.Ticket ticket,cc.contract.Cells.Sample sample,
+            java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture){
         var subject=sample.read().subject();
         if(subject.world().equals(world))for(var entry:players.entrySet()){
             if(!entry.getValue().equals(subject))continue;
             var link=entry.getKey();
             var current=link.getPlayer();
-            return FabricHarvest.bind(current,ticket,sample,()->subject.equals(players.get(link)) &&
+            return FabricHarvest.bind(current,ticket,sample,capture,()->subject.equals(players.get(link)) &&
                 link.isAcceptingMessages() && link.getPlayer()==current && current.connection==link &&
                 current.getUUID().equals(subject.principal()));
         }

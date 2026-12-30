@@ -64,6 +64,10 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         pin = HARVEST_HANDOFF
         if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
             raise ValueError('missing harvest ancestor')
+        frozen = pickup_contracts(git, frozen)
+        pin = PICKUP_HANDOFF
+        if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
+            raise ValueError('missing pickup ancestor')
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -263,6 +267,28 @@ def harvest_contracts(git, base):
         raise ValueError('unexpected harvest contract change')
     return base|set(HARVEST_CONTRACTS)
 
+PICKUP_PARENT = 'd1fe089a323ffc777fdd21ca37208d8b7cddd9da'
+PICKUP_HANDOFF = 'cd0e003aeef0441f61daa82fa6e5310f098263f0'
+PICKUP_CONTRACTS = ('core/src/main/java/cc/execution/pickup/Contract.java', 'core/src/main/java/cc/execution/inventoryread/Contract.java',
+    'core/src/main/java/cc/execution/custodyledger/Contract.java')
+PICKUP_SOURCES = ('core/src/main/java/cc/execution/pickup/Real.java', 'core/src/main/java/cc/adapter/PickupCodec.java', 'fabric/src/main/java/cc/FabricPickup.java',
+    'core/src/main/java/cc/execution/inventoryread/Real.java','core/src/main/java/cc/execution/custodyledger/Real.java')
+PICKUP_BINDINGS = (('1.7.9', 'Pickup', PICKUP_SOURCES[0], 'advance'),
+    ('1.7.10', 'InventoryRead', PICKUP_SOURCES[3], 'gained'), ('1.7.12', 'CustodyLedger', PICKUP_SOURCES[4], 'observe'),
+    ('adapter.World', 'World', PICKUP_SOURCES[2], 'perform'))
+
+def pickup_contracts(git, base):
+    if git('show','-s','--format=%P',PICKUP_HANDOFF).decode().strip()!=PICKUP_PARENT:
+        raise ValueError('wrong pickup contract parent')
+    git('merge-base','--is-ancestor',HARVEST_HANDOFF,PICKUP_PARENT)
+    if git('diff','--name-only',HARVEST_HANDOFF,PICKUP_PARENT,'--',*base):
+        raise ValueError('previous harvest contract changed')
+    changed={'core/src/main/java/cc/contract/'+name+'.java' for name in ('Cells','Ports','Types')}
+    changed.add('core/src/main/java/cc/execution/harvest/Contract.java')
+    if set(git('diff','--name-only',PICKUP_PARENT,PICKUP_HANDOFF).decode().splitlines())!=changed|set(PICKUP_CONTRACTS):
+        raise ValueError('unexpected pickup contract change')
+    return base|set(PICKUP_CONTRACTS)
+
 def task_registry(root):
     def prior(path):
         return json.loads(subprocess.check_output(['git','show',TASK_PARENT+':'+path],cwd=root))
@@ -289,6 +315,10 @@ def task_registry(root):
         raise ValueError('wrong harvest predecessor inventory')
     inventory['contracts'].extend(HARVEST_CONTRACTS)
     inventory['implementation'].extend(HARVEST_SOURCES)
+    if inventory!=json.loads(subprocess.check_output(['git','show',PICKUP_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong pickup predecessor inventory')
+    inventory['contracts'].extend(PICKUP_CONTRACTS)
+    inventory['implementation'].extend(PICKUP_SOURCES)
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')
@@ -316,9 +346,13 @@ def task_registry(root):
         raise ValueError('wrong harvest predecessor bindings')
     registry['harvest_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
         for id,name,path,operation in HARVEST_BINDINGS]
+    if registry!=json.loads(subprocess.check_output(['git','show',PICKUP_PARENT+':config/registry.json'],cwd=root)):
+        raise ValueError('wrong pickup predecessor bindings')
+    registry['pickup_bindings']=[dict(id=id,name=name,path=path,operation=operation,binding='REAL')
+        for id,name,path,operation in PICKUP_BINDINGS]
     if read('config/registry.json')!=registry:
         raise ValueError('task binding changed')
-    for entry in registry['task_bindings']+registry['lookup_bindings']+registry['observation_bindings']+registry['source_bindings']+registry['motion_bindings']+registry['harvest_bindings']:
+    for entry in registry['task_bindings']+registry['lookup_bindings']+registry['observation_bindings']+registry['source_bindings']+registry['motion_bindings']+registry['harvest_bindings']+registry['pickup_bindings']:
         path=root/entry['path']
         if path.is_symlink() or not path.is_file() or not re.search(r'\b'+entry['operation']+r'\s*\(',path.read_text()):
             raise ValueError('missing task operation')

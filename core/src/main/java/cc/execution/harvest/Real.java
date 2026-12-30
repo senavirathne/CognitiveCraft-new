@@ -15,8 +15,14 @@ public final class Real implements Contract {
     private final World world;
     private final BooleanSupplier current;
     private Report result;
+    private final java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture;
 
     public Real(Ticket ticket,Context now,Cells.Proof proof,World world,BooleanSupplier current){
+        this(ticket,now,proof,world,current,null);
+    }
+    public Real(Ticket ticket,Context now,Cells.Proof proof,World world,BooleanSupplier current,
+                java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture){
+        this.capture=capture;
         this.ticket=Objects.requireNonNull(ticket);this.now=now;this.proof=proof;
         this.world=world;this.current=current;
     }
@@ -27,7 +33,8 @@ public final class Real implements Contract {
         var sample=proof.observed();
         var query=sample.read();
         return ticket.matches(now) && plan.trial() && plan.decision().equals(ticket.run()) &&
-            plan.program().harvestsSource() && ticket.pin().equals(plan.program().pin()) &&
+            (ticket.collecting()?capture!=null && plan.program().collectsSource():plan.program().harvestsSource()) &&
+            ticket.pin().equals(plan.program().pin()) &&
             ticket.grant().equals(read.grant()) && ticket.trace().equals(read.context().predecessor()) &&
             Lookup.sameRun(now,claim.context(),5,now.predecessor()) &&
             Lookup.sameRun(query.context(),read.context(),1,ticket.trace()) && query.context().tick()==now.tick() &&
@@ -40,7 +47,8 @@ public final class Real implements Contract {
         if(result!=null)return result;
         result=new Report(ticket,Outcome.DENIED);
         if(!ready())return result;
-        var action=world.harvest(ticket,proof.observed());
+        var action=ticket.collecting()?world.collectingHarvest(ticket,proof.observed(),capture):
+            world.harvest(ticket,proof.observed());
         if(action.isEmpty() || !ready())return result;
         // Once submitted, loss of a reply never means an untouched source.
         result=new Report(ticket,Outcome.UNCERTAIN);

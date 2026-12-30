@@ -125,13 +125,15 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // v4 records refusal independently of interruption before the first step.
             // v5 is private from its first byte. Only a separate decision opens the run.
             boolean observation=status.reply().flatMap(CommandReply::observation).isPresent();
-            if(status.harvest().isPresent())out.writeInt(10);
+            boolean collection=status.harvest().map(h->h.ticket().collecting()).orElse(false);
+            if(status.harvest().isPresent())out.writeInt(collection?11:10);
             if(status.motion().isPresent())out.writeInt(status.motion().get().workSamples()<0?8:9);
             out.writeInt(observation?7:commandResult(status)?6:Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
             uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());out.writeUTF(scope.mode().name());
             out.writeLong(s.epoch());out.writeLong(s.generation());out.writeLong(s.revision());
             uuid(out,status.run());uuid(out,status.trace());out.writeLong(status.remaining());
             if(status.harvest().isPresent())HarvestCodec.write(out,status.harvest().get());
+            if(collection)PickupCodec.write(out,status);
             if(status.motion().isPresent())MotionCodec.write(out,status.motion().get());
             out.writeInt(status.stages().size());
             for(var stage:status.stages()){
@@ -206,7 +208,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 boolean resolution=reply.answer().name().startsWith("LOOKUP_");
                 int count=status.stages().size();
                 int expected=resolution || reply.answer()==Answer.CELL_NO_MODEL?3:metadata?2:1;
-                if(MotionCodec.movement(reply.answer()) || HarvestCodec.harvest(reply.answer()))expected=5;
+                if(MotionCodec.movement(reply.answer()) || HarvestCodec.harvest(reply.answer()) ||
+                    PickupCodec.pickup(reply.answer()))expected=5;
                 if(reply.answer()==Answer.CELL_REFUSED)expected=count==4?4:5;
                 if(reply.observation().isPresent()){
                     expected=5;
@@ -220,13 +223,13 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 }
                 var base=Lifecycle.command(status.run(),status.trace(),status.stages(),status.remaining(),reply);
                 if(reply.total()>MAX_RUNS || count!=expected ||
-                        !status.equals(status.harvest().map(r->Lifecycle.attach(base,r)).orElseGet(()->
-                            status.motion().map(r->Lifecycle.attach(base,r)).orElse(base))))
+                        !status.equals(PickupCodec.bind(base,status)))
                     throw new IOException("command answer");
             }else{
                 var end=status.terminal().get();
                 if(!Set.of(Shell.FAILED,Shell.INTERRUPTED,Shell.CANCELLED).contains(end.shell()) ||
-                        !end.effects().equals(Lifecycle.NONE) || end.last().isPresent())throw new IOException("command stop");
+                        status.pickup().isEmpty() && !end.effects().equals(Lifecycle.NONE) ||
+                        end.last().isPresent())throw new IOException("command stop");
             }
         }else if(status.terminal().filter(t->t.shell()==Shell.ANSWERED).isPresent())throw new IOException("missing reply");
         var binding=command?Binding.REAL:row.scope().mode()==Mode.SIMULATION?Binding.SIMULATED:Binding.UNAVAILABLE;
@@ -269,7 +272,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private static Snapshot decode(Path path,byte[] data)throws Exception{
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
-            boolean harvest=version==10;
+            boolean collection=version==11;
+            boolean harvest=version==10 || collection;
             boolean bounded=version==9;
             boolean motion=version==8 || bounded;
             if(motion || harvest)version=in.readInt();
@@ -278,6 +282,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             long epoch=in.readLong(), generation=in.readLong(),revision=in.readLong();
             var id=uuid(in);var trace=uuid(in);long left=in.readLong();
             var crop=harvest?HarvestCodec.read(in,scope,id,trace):null;
+            if(harvest && collection!=crop.ticket().collecting())throw new IOException("collection version");
+            var pickup=collection?PickupCodec.read(in,crop):null;
             var report=motion?MotionCodec.read(in,scope,id,trace,bounded):null;
             if(path!=null && !path.getFileName().toString().equals(id+".run"))throw new IOException();
             int count=in.readInt();
@@ -328,7 +334,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 if(!Lifecycle.refused(status) || revision!=2 && !(revision==3 && terminal!=null))
                     throw new IOException("invalid refusal");
             }else if(revision!=(terminal==null?1:2))throw new IOException();
-            if(harvest)status=Lifecycle.attach(status,crop);
+            if(pickup!=null)status=Lifecycle.attach(status,pickup);
+            else if(harvest)status=Lifecycle.attach(status,crop);
             if(motion)status=Lifecycle.attach(status,report);
             var row=new Snapshot(scope,epoch,generation,revision,status);
             validate(row);
@@ -367,12 +374,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         publish(root.resolve("retained"),buf.array());
     }
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
-    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9;
+    private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9, PICKUP=10;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,
             boolean refused,byte[] fingerprint,Status answer,cc.execution.movement.Contract.Ticket intent,
-            cc.execution.harvest.Contract.Ticket crop){}
+            cc.execution.harvest.Contract.Ticket crop,cc.execution.pickup.Contract.Ticket pickup){}
     // A host lookup must never touch the filesystem or observe the worker's
     // tentative Book. Replace membership and corrected opening answers together.
     // Between replacements the same single writer updates only published rows.
@@ -559,7 +566,29 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         long size;
         byte[] chain=new byte[32];
 
+        static boolean pickupTransition(Head before,Snapshot row,boolean arming){
+            var status=row.status();
+            var next=PickupCodec.ticket(status);
+            if(arming)return before!=null && before.phase()==Phase.PENDING && before.revision()==1 &&
+                before.pickup()==null && next!=null && status.phase()==Phase.PENDING &&
+                next.origin().ticket().equals(before.crop()) && before.scope().equals(row.scope()) &&
+                before.trace().equals(status.trace()) && before.epoch()==row.epoch() &&
+                before.generation()==row.generation();
+            if(next==null)return before==null || before.pickup()==null;
+            return before!=null && status.phase()==Phase.CLOSED && next.equals(before.pickup());
+        }
         static List<Receipt> claims(Snapshot row){
+            // The substep reserves the complete origin and its operation in the same commit.
+            // Its exact terminal can acknowledge that reservation but cannot claim it again.
+            var pickup=PickupCodec.ticket(row.status());
+            if(pickup!=null){
+                if(row.status().phase()!=Phase.PENDING)return List.of();
+                var keys=new ArrayList<Receipt>();
+                for(var d:pickup.origin().change().orElseThrow().drops())
+                    keys.add(new Receipt(row.scope().world(),row.scope().mode(),d.entity()));
+                keys.add(new Receipt(row.scope().world(),row.scope().mode(),pickup.operation()));
+                return keys;
+            }
             var end=row.status().terminal().orElse(null);
             if(end==null || end.owner().orElse(null)!=Component.Execution)return List.of();
             return end.effects().receipts().stream()
@@ -586,7 +615,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var row=event.row();
             var status=row.status();
             var before=heads.get(status.run());
+            if(!pickupTransition(before,row,event.kind()==PICKUP) ||
+                event.kind()==LEGACY && status.harvest().filter(h->h.ticket().collecting()).isPresent())
+                throw new IOException("pickup lineage");
             boolean legal=switch(event.kind()){
+                case PICKUP -> true;
                 case LEGACY -> before==null && row.revision()>0;
                 case PREPARE -> before==null && row.revision()==0 && Lifecycle.refused(status);
                 case ACCEPT -> before!=null && before.revision()==0 && before.refused()
@@ -608,7 +641,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 status.motion().isPresent() && event.kind()!=SETTLE && event.kind()!=ACCEPT && event.kind()!=LEGACY)
                 throw new IOException("unbound movement");
             if(event.kind()==SETTLE && !Objects.equals(before==null?null:before.crop(),HarvestCodec.ticket(status)) ||
-                status.harvest().isPresent() && event.kind()!=SETTLE && event.kind()!=ACCEPT && event.kind()!=LEGACY)
+                status.harvest().isPresent() && event.kind()!=SETTLE && event.kind()!=ACCEPT &&
+                event.kind()!=PICKUP && event.kind()!=LEGACY)
                 throw new IOException("unbound harvest");
             if(!legal || before==null && heads.size()>=MAX_RUNS)throw new IOException("invalid transition");
             if(commandResult(status)){
@@ -619,7 +653,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 var cell=status.reply().flatMap(CommandReply::observation);
                 if(cell.isPresent()){format=3;observe(cell.get());}
             }
-            for(var key:claims(row))if(!used.add(key))throw new IOException("duplicate execution receipt");
+            for(var key:claims(row))
+                if(uncertainDrops.contains(key) || !used.add(key))throw new IOException("duplicate execution receipt");
             // The same native identity may be observed again after an interrupted effect.
             // Reserve it against future claims without treating the observation as a second credit.
             status.harvest().filter(h->h.outcome()==cc.execution.harvest.Contract.Outcome.UNCERTAIN)
@@ -637,7 +672,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                         && watched.ids().contains(status.run()))answer=status;
             }
             heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
-                row.generation(),status.phase(),Lifecycle.refused(status),fingerprint,answer,MotionCodec.ticket(status),HarvestCodec.ticket(status)));
+                row.generation(),status.phase(),Lifecycle.refused(status),fingerprint,answer,MotionCodec.ticket(status),
+                HarvestCodec.ticket(status),PickupCodec.ticket(status)));
             advance(event,digest,fingerprint);
         }
         void advance(Change event,MessageDigest digest,byte[] fingerprint)throws IOException{
@@ -1272,7 +1308,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         compact(removed);
         return removed.size();
     }
-    private record Write(Scope scope,Snapshot row,long expected,AtomicBoolean withdrawal,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision){
+    private record Write(Scope scope,Snapshot row,long expected,AtomicBoolean withdrawal,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision,boolean arming){
         boolean withdrawn(){return withdrawal!=null && withdrawal.get();}
         void deniedRead(){if(readDenied!=null)readDenied.set(true);}
     }
@@ -1362,12 +1398,15 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             boolean abort=expected==0 && phase==Phase.CLOSED && Lifecycle.refused(s.status());
             boolean refusing=expected==1 && phase==Phase.RECONCILING && Lifecycle.refused(s.status());
             boolean closing=abort || phase==Phase.CLOSED && (expected==1 || expected==2 && Lifecycle.refused(s.status()));
-            if(!scope.equals(s.scope()) || expected+1!=s.revision() || !(opening || start || closing || refusing) || deciding && !start ||
+            boolean arming=request.arming();
+            if(!scope.equals(s.scope()) || (arming?expected!=1 || s.revision()!=1:expected+1!=s.revision()) ||
+                    !(opening || start || closing || refusing || arming) || deciding && !start ||
                     s.status().terminal().isPresent()!=closing)return conflict;
             // The book already reflects earlier winners in this batch, while the
             // file still describes the preceding publication. Check both in order.
             var head=book.heads.get(id);
             if(opening ? head!=null : head==null || head.revision()!=expected)return conflict;
+            if(!Book.pickupTransition(head,s,arming))return conflict;
             if(head!=null && head.refused() && !deciding && !Lifecycle.refused(s.status()))return conflict;
             if(deciding && (head.epoch()!=s.epoch() || head.generation()!=s.generation()
                     || !s.status().stages().isEmpty() || s.status().remaining()!=400))return conflict;
@@ -1380,7 +1419,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 if(closing && !Objects.equals(head.intent(),MotionCodec.ticket(s.status())) ||
                     s.status().motion().isPresent() && !closing && !deciding)return conflict;
                 if(closing && !Objects.equals(head.crop(),HarvestCodec.ticket(s.status())) ||
-                    s.status().harvest().isPresent() && !closing && !deciding)return conflict;
+                    s.status().harvest().isPresent() && !closing && !deciding && !arming)return conflict;
                 if(commandResult(s.status())){
                     if(head==null || head.phase()!=Phase.ACTIVE && head.intent()==null && head.crop()==null)return conflict;
                     var record=Registration.enrollment(s);
@@ -1426,7 +1465,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // A scoped continuation keeps its original ordered membership across
             // unrelated local publications. Same-scope and global views go stale.
             cursors.values().removeIf(c->c.scope().isEmpty() || c.scope().get().equals(scope));
-            byte kind=preparing?PREPARE:deciding?ACCEPT:refusing?REFUSE:closing?SETTLE:phase==Phase.PENDING?ARM:START;
+            byte kind=arming?PICKUP:preparing?PREPARE:deciding?ACCEPT:refusing?REFUSE:closing?SETTLE:phase==Phase.PENDING?ARM:START;
             var event=new Change(kind,data,s);
             book.fold(event);
             changes.add(event);
@@ -1488,19 +1527,30 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         var row=save.row();
         return offer(row.scope(),row,1,null,readDenied,null);
     }
-    private synchronized CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
+    public CompletionStage<cc.execution.pickup.Contract.Confirmation> armPickup(cc.Composition.CommandSave save){
+        var row=save.row();
+        var ticket=row.status().pickup().orElseThrow().ticket();
+        return offer(row.scope(),row,1,null,null,null,true)
+            .thenApply(ack->new cc.execution.pickup.Contract.Confirmation(ticket,ack));
+    }
+    private CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
             AtomicBoolean withdrawn,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision){
+        return offer(scope,s,expected,withdrawn,readDenied,decision,false);
+    }
+    private synchronized CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
+            AtomicBoolean withdrawn,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision,boolean arming){
         // Share barriers only within one phase already in the queue. A private
         // close and an acceptance both use revision 0, but must never share a head.
         Group group=Group.SINGLE;
-        if(decision!=null)group=Group.DECISION;
+        if(arming)group=Group.SINGLE;
+        else if(decision!=null)group=Group.DECISION;
         else if(expected==-1)group=Group.PREPARATION;
         else if(expected==1 || (expected==0 || expected==2) && s.status().phase()==Phase.CLOSED)
             group=Group.SETTLEMENT;
         var batch=pending!=null && pending.group==group?pending:new Batch(group);
         int index=batch.offers.size();
         var result=submit(()->batch.process(index));
-        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn,readDenied,decision));
+        if(!result.isCompletedExceptionally())batch.offers.add(new Write(scope,s,expected,withdrawn,readDenied,decision,arming));
         pending=group!=Group.SINGLE && batch.offers.size()<64?batch:null;
         return result;
     }

@@ -40,24 +40,29 @@ final class FabricHarvest implements Action {
     private final Cells.Sample sample;
     private final BlockPos pos;
     private final BooleanSupplier connected;
+    private final java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture;
     private final List<ItemEntity> seen=new ArrayList<>();
     private final List<Drop> drops=new ArrayList<>();
     private boolean ambiguous,used;
 
     private FabricHarvest(Ticket ticket,ServerPlayer player,Villager actor,Cells.Sample sample,
+                          java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture,
                           BooleanSupplier connected){
+        this.capture=capture;
         this.ticket=ticket;this.player=player;level=player.level();this.actor=actor;
         this.sample=sample;this.connected=connected;
         var p=sample.point();
         pos=new BlockPos(p.x(),p.y(),p.z());
     }
-    static Optional<Action> bind(ServerPlayer player,Ticket ticket,Cells.Sample sample,BooleanSupplier connected){
+    static Optional<Action> bind(ServerPlayer player,Ticket ticket,Cells.Sample sample,
+            java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture,BooleanSupplier connected){
+        if(ticket.collecting()!=(capture!=null))return Optional.empty();
         var g=ticket.grant();
         if(!ticket.matches(sample.read().context()) || !g.equals(sample.read().grant()) ||
             !ticket.trace().equals(sample.read().context().predecessor()) || !sample.source() ||
             !g.first().equals(sample.point()) || !player.level().getServer().isSameThread() ||
             !(player.level().getEntity(g.actor()) instanceof Villager actor))return Optional.empty();
-        var handle=new FabricHarvest(ticket,player,actor,sample,connected);
+        var handle=new FabricHarvest(ticket,player,actor,sample,capture,connected);
         return handle.permitted()?Optional.of(handle):Optional.empty();
     }
     private boolean permitted(){
@@ -73,6 +78,8 @@ final class FabricHarvest implements Action {
         var item=Identifier.tryParse(ticket.grant().item());
         if(item==null || BuiltInRegistries.ITEM.getOptional(item).filter(i->!i.getDefaultInstance().isEmpty()).isEmpty())
             return false;
+        if(ticket.collecting() && !FabricPickup.eligible(level,actor,
+            BuiltInRegistries.ITEM.getOptional(item).orElseThrow().getDefaultInstance()))return false;
         var block=level.getBlockState(pos);
         if(!(block.getBlock() instanceof CropBlock crop) || !crop.isMaxAge(block) || block.hasBlockEntity() ||
             !block.getFluidState().isEmpty() || !sample.state().equals(FabricWorld.state(block)))return false;
@@ -113,7 +120,7 @@ final class FabricHarvest implements Action {
             return false;
         }
     }
-    private static Drop describe(ItemEntity entity){
+    static Drop describe(ItemEntity entity){
         var stack=entity.getItem();
         if(stack.isEmpty() || !ItemStack.isSameItemSameComponents(stack,stack.getItem().getDefaultInstance()))
             throw new IllegalStateException("unexpected item");
@@ -148,6 +155,8 @@ final class FabricHarvest implements Action {
             if(item.isRemoved() || level.getEntity(item.getUUID())!=item ||
                 !drops.get(i).equals(describe(item)))proven=false;
         }
-        return new Report(ticket,proven?Outcome.HARVESTED:Outcome.UNCERTAIN,Optional.of(change));
+        var result=new Report(ticket,proven?Outcome.HARVESTED:Outcome.UNCERTAIN,Optional.of(change));
+        if(proven && capture!=null)capture.accept(new FabricPickup(player,actor,result,seen,connected));
+        return result;
     }
 }

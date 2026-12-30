@@ -61,7 +61,12 @@ final class HarvestCodec {
     }
     static void validate(Snapshot s)throws IOException{
         var status=s.status();
+        if(status.pickup().isPresent()){
+            PickupCodec.validate(s);
+            return;
+        }
         var answer=status.reply().map(CommandReply::answer).orElse(null);
+        if(PickupCodec.pickup(answer))throw new IOException("missing pickup");
         if(status.harvest().isEmpty()){
             if(harvest(answer))throw new IOException("missing harvest");
             return;
@@ -69,7 +74,8 @@ final class HarvestCodec {
         var r=status.harvest().get();
         var t=r.ticket();
         boolean armed=r.outcome()==Outcome.ARMED,unknown=r.outcome()==Outcome.UNCERTAIN;
-        if(!t.scope().equals(s.scope()) || !status.run().equals(t.run()) || !status.trace().equals(t.trace()) ||
+        if(t.collecting() && r.outcome()==Outcome.HARVESTED ||
+            !t.scope().equals(s.scope()) || !status.run().equals(t.run()) || !status.trace().equals(t.trace()) ||
             s.epoch()<t.epoch() || s.generation()<t.generation() || s.revision()!=(armed?1:2) ||
             status.phase()!=(armed?Phase.PENDING:Phase.CLOSED) || armed && status.remaining()!=400 ||
             (armed || answer!=null) && (s.generation()!=t.generation() || s.epoch()!=t.epoch()) ||

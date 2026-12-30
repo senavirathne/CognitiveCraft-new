@@ -4,7 +4,7 @@ import cc.contract.Cells;
 import cc.contract.Lookup.Body;
 import java.util.*;
 
-/** One bounded source operation or a chain of unary target reads. */
+/** Bounded source instructions or a chain of unary target reads. */
 public final class Real implements Contract {
     public Cells.Program validate(String key,String pin,List<String> instructions){
         if(instructions.isEmpty() || instructions.size()>4)throw new IllegalArgumentException("program depth");
@@ -12,6 +12,7 @@ public final class Real implements Contract {
         for(var token:instructions.reversed()){
             String opcode=switch(token){
                 case "HARVEST:source" -> "HARVEST source";
+                case "PICKUP:yield" -> "PICKUP yield";
                 case "MOVE:source" -> "MOVE source";
                 case "SELECT:source" -> "SELECT source";
                 case "READ:target" -> "READ target";

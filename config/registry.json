@@ -695,5 +695,35 @@
       "operation": "perform",
       "binding": "REAL"
     }
+  ],
+  "pickup_bindings": [
+    {
+      "id": "1.7.9",
+      "name": "Pickup",
+      "path": "core/src/main/java/cc/execution/pickup/Real.java",
+      "operation": "advance",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.7.10",
+      "name": "InventoryRead",
+      "path": "core/src/main/java/cc/execution/inventoryread/Real.java",
+      "operation": "gained",
+      "binding": "REAL"
+    },
+    {
+      "id": "1.7.12",
+      "name": "CustodyLedger",
+      "path": "core/src/main/java/cc/execution/custodyledger/Real.java",
+      "operation": "observe",
+      "binding": "REAL"
+    },
+    {
+      "id": "adapter.World",
+      "name": "World",
+      "path": "fabric/src/main/java/cc/FabricPickup.java",
+      "operation": "perform",
+      "binding": "REAL"
+    }
   ]
 }

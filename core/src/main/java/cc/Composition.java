@@ -86,6 +86,10 @@ public final class Composition {
         private CommandSave(Snapshot row){this.row=row;}
         public Snapshot row(){return row;}
     }
+    static java.util.concurrent.CompletionStage<cc.execution.pickup.Contract.Confirmation> armPickup(
+            FileStore files,Snapshot intent){
+        return files.armPickup(new CommandSave(intent));
+    }
     static java.util.concurrent.CompletionStage<Ack> settlement(Storage storage,Snapshot row,long prior,
             java.util.concurrent.atomic.AtomicBoolean readDenied){
         if(row.status().reply().isPresent() && storage instanceof FileStore files)
@@ -249,9 +253,10 @@ public final class Composition {
         }
         cc.execution.harvest.Contract.Report harvest(Context now,Cells.Proof proof,
                 cc.execution.harvest.Contract.Ticket ticket,FileStore files,World world,
-                java.util.function.BooleanSupplier approved){
+                java.util.function.BooleanSupplier approved,
+                java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture){
             return new cc.execution.harvest.Real(ticket,now,proof,world,
-                ()->leases.held(proof.claim()) && current(proof.claim().plan(),files) && approved.getAsBoolean()).execute();
+                ()->leases.held(proof.claim()) && current(proof.claim().plan(),files) && approved.getAsBoolean(),capture).execute();
         }
         boolean current(Cells.Plan plan,FileStore files){
             var catalog=files.catalog();

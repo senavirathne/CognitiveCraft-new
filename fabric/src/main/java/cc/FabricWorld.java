@@ -36,7 +36,7 @@ final class FabricWorld {
         return level.isInWorldBounds(pos) && level.getWorldBorder().isWithinBounds(pos)
             && level.getChunkSource().hasChunk(pos.getX()>>4,pos.getZ()>>4);
     }
-    private static int space(Container inventory,ItemStack item){
+    static int space(Container inventory,ItemStack item){
         int capacity=0;
         for(int i=0;i<inventory.getContainerSize();i++){
             if(!inventory.canPlaceItem(i,item))continue;
@@ -45,6 +45,22 @@ final class FabricWorld {
                 capacity+=Math.max(0,inventory.getMaxStackSize(item)-stack.getCount());
         }
         return capacity;
+    }
+    static cc.execution.inventoryread.Contract.Stock inventory(Villager actor){
+        var inventory=actor.getInventory();
+        if(inventory.getContainerSize()>64)throw new IllegalStateException("unbounded inventory");
+        var slots=new ArrayList<cc.execution.inventoryread.Contract.Slot>();
+        for(int i=0;i<inventory.getContainerSize();i++){
+            var item=inventory.getItem(i);
+            if(item.isEmpty())slots.add(new cc.execution.inventoryread.Contract.Slot("",0));
+            else{
+                if(!ItemStack.isSameItemSameComponents(item,item.getItem().getDefaultInstance()))
+                    throw new IllegalStateException("unsupported components");
+                slots.add(new cc.execution.inventoryread.Contract.Slot(
+                    BuiltInRegistries.ITEM.getKey(item.getItem()).toString(),item.getCount()));
+            }
+        }
+        return new cc.execution.inventoryread.Contract.Stock(actor.getUUID(),slots);
     }
     private static int distance(Villager actor,BlockPos at){
         return (int)Math.ceil(actor.distanceToSqr(at.getX()+.5,at.getY()+.5,at.getZ()+.5));
