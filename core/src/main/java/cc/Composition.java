@@ -59,8 +59,11 @@ public final class Composition {
     static boolean supportsReadAhead(Storage storage){return storage instanceof FileStore;}
     // The file worker detaches a group on this same submission monitor.
     // Submit one bounded page together, without waiting for any disk I/O.
-    static void submitRecoveryPage(Storage storage,Runnable enqueue){
+    static void submitRecoveryPage(Storage storage,int outstanding,Runnable enqueue){
         if(storage instanceof FileStore files){
+            // The worker completes individual callbacks after one durable publication.
+            // A partial set of replies must not split the next page into smaller writes.
+            if(outstanding!=0)return;
             synchronized(files){enqueue.run();}
         }else enqueue.run();
     }

@@ -382,7 +382,7 @@ final class Root implements App {
             }
             if(tick>=startup.until && !recovery.isEmpty() && closing.isEmpty()){rescan();return;}
             if(!recovery.isEmpty() && closing.size()<HOT_LIMIT && tick<startup.until){
-                Composition.submitRecoveryPage(store,this::enqueueClosures);
+                Composition.submitRecoveryPage(store,closing.size(),this::enqueueClosures);
                 if(broken)return;
             }
             if(recovery.isEmpty() && closing.isEmpty()){
