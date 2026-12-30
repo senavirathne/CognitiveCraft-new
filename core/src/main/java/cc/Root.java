@@ -778,7 +778,8 @@ final class Root implements App {
                 ?new Composition.Inspection(id,generation,scope,request.structured()):null;
         }
         Status current(){
-            return phase==Phase.FENCED?fenced(id,trace,stages,deadline-tick,fence):transition(id,trace,phase,stages,deadline-tick,null);
+            if(phase==Phase.FENCED)return fenced(id,trace,stages,deadline-tick,fence,deposited);
+            return transition(id,trace,phase,stages,deadline-tick,null);
         }
         private Ticket reserveMotion(){
             if(command==null || host!=Host.SERVER || mode!=Mode.PRODUCTION || !"teach".equals(operation)

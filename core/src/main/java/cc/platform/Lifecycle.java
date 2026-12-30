@@ -243,10 +243,20 @@ public final class Lifecycle {
     /** A durable interrupted snapshot can still have unresolved effects. */
     public static Status visible(Status saved){
         if(saved.terminal().orElseThrow().effects().certainty()!=Certainty.UNCERTAIN)return saved;
-        return fenced(saved.run(),saved.trace(),saved.stages(),0,Fence.UNCERTAIN);
+        return fenced(saved.run(),saved.trace(),saved.stages(),0,Fence.UNCERTAIN,saved.deposit().orElse(null));
     }
     public static Status fenced(UUID run,UUID trace,List<Stage> stages,long left,Fence cause){
         return status(cause.text,run,trace,Phase.FENCED,stages,left,null);
+    }
+    public static Status fenced(UUID run,UUID trace,List<Stage> stages,long left,Fence cause,
+                                cc.execution.deposit.Contract.TransferReport deposit){
+        if(deposit==null || deposit.change().isEmpty())return fenced(run,trace,stages,left,cause);
+        // A measured change can survive uncertainty about settlement, without confirming delivery.
+        var observed=new cc.execution.deposit.Contract.TransferReport(deposit.ticket(),
+            cc.execution.deposit.Contract.TransferOutcome.UNCERTAIN,deposit.change());
+        var view=status(cause.text+", inventory changes observed, delivery unconfirmed",
+            run,trace,Phase.FENCED,stages,left,null);
+        return attach(view,observed);
     }
     private static Status status(String text,UUID run,UUID trace,Phase phase,List<Stage> stages,long left,Terminal terminal){
         var message=new StringBuilder(text).append(" run ").append(run).append(" trace=").append(trace);
