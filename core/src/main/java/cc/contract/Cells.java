@@ -26,7 +26,12 @@ public final class Cells {
             boolean deposit=bodies.size()==3 && bodies.getFirst().program().equals("HARVEST source") &&
                 bodies.get(1).program().equals("PICKUP yield") &&
                 bodies.getLast().program().equals("DEPOSIT destination");
-            boolean physicalChain=collection || deposit;
+            boolean boundedDelivery=bodies.size()==4 &&
+                bodies.getFirst().program().equals("REPEAT quantity") &&
+                bodies.get(1).program().equals("HARVEST source") &&
+                bodies.get(2).program().equals("PICKUP yield") &&
+                bodies.getLast().program().equals("DEPOSIT destination");
+            boolean physicalChain=collection || deposit || boundedDelivery;
             String expected=pin;
             var seen=new HashSet<String>();
             for(var body:bodies){
@@ -52,6 +57,13 @@ public final class Cells {
             var deposit=new Body(key,1,1,"DEPOSIT destination",List.of());
             var pickup=new Body(key,1,1,"PICKUP yield",List.of(digest(deposit)));
             return digest(new Body(key,1,1,"HARVEST source",List.of(digest(pickup))));
+        }
+        public boolean repeatsDelivery(){return bodies.getFirst().program().equals("REPEAT quantity");}
+        public boolean acceptsQuantity(Tasks.Read request){
+            int quantity=request.quantity();
+            if(!repeatsDelivery())return quantity==1;
+            var grant=request.grant();
+            return quantity>=2 && quantity<=grant.width()*grant.depth() && !inside(grant,grant.target());
         }
         public boolean depositsAtTarget(){return bodies.getLast().program().equals("DEPOSIT destination");}
         public boolean collectsSource(){return bodies.getLast().program().equals("PICKUP yield") || depositsAtTarget();}
@@ -111,7 +123,8 @@ public final class Cells {
     public record Plan(Request request,Program program,long expected,UUID decision,boolean trial){
         public Plan {
             if(expected<0 || !request.key().capability().equals(program.capability()) ||
-               request.authorized().quantity()!=1 || trial!=request.authorized().context().run().equals(decision) ||
+               !program.acceptsQuantity(request.authorized()) || program.repeatsDelivery() && !trial ||
+               trial!=request.authorized().context().run().equals(decision) ||
                trial && !"teach".equals(request.authorized().intent().operation()))
                 throw new IllegalArgumentException("observation plan");
             Objects.requireNonNull(decision);
