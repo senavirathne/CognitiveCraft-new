@@ -125,7 +125,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // v4 records refusal independently of interruption before the first step.
             // v5 is private from its first byte. Only a separate decision opens the run.
             boolean observation=status.reply().flatMap(CommandReply::observation).isPresent();
-            if(status.motion().isPresent())out.writeInt(8);
+            if(status.motion().isPresent())out.writeInt(status.motion().get().workSamples()<0?8:9);
             out.writeInt(observation?7:commandResult(status)?6:Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
             uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());out.writeUTF(scope.mode().name());
             out.writeLong(s.epoch());out.writeLong(s.generation());out.writeLong(s.revision());
@@ -265,13 +265,14 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private static Snapshot decode(Path path,byte[] data)throws Exception{
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
-            boolean motion=version==8;
+            boolean bounded=version==9;
+            boolean motion=version==8 || bounded;
             if(motion)version=in.readInt();
             if(version<1 || version>7)throw new UnsupportedOperationException();
             var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
             long epoch=in.readLong(), generation=in.readLong(),revision=in.readLong();
             var id=uuid(in);var trace=uuid(in);long left=in.readLong();
-            var report=motion?MotionCodec.read(in,scope,id,trace):null;
+            var report=motion?MotionCodec.read(in,scope,id,trace,bounded):null;
             if(path!=null && !path.getFileName().toString().equals(id+".run"))throw new IOException();
             int count=in.readInt();
             if(count<0 || count>7)throw new IOException();
@@ -1355,6 +1356,9 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             byte[] data;
             try{
                 validate(s);
+                // Historical sampled paths remain readable. Never accept a new path without its stop boundary.
+                if(s.status().motion().filter(r->r.workSamples()<0 && !r.samples().isEmpty()).isPresent())
+                    return conflict;
                 if(closing && !Objects.equals(head.intent(),MotionCodec.ticket(s.status())) ||
                     s.status().motion().isPresent() && !closing && !deciding)return conflict;
                 if(commandResult(s.status())){

@@ -37,12 +37,12 @@ final class FabricMovement implements Navigator {
         return new Position(tick,actor.getX(),actor.getY(),actor.getZ());
     }
     public boolean permitted(){
-        if(stopped || !connected.getAsBoolean() || actor.isPassenger() || actor.isSleeping() ||
+        if(!connected.getAsBoolean() || actor.isPassenger() || actor.isSleeping() ||
             player.level().getEntity(actor.getUUID())!=actor || actor.isLeashed() ||
             actor.distanceToSqr(target.getX()+.5,target.getY(),target.getZ()+.5)>64)return false;
         var current=FabricWorld.sources(player,sample.read(),true);
         if(current.isEmpty() || !Optional.of(sample.state()).equals(current.get().cells().get(sample.point())))return false;
-        return owned==null || actor.getNavigation().getPath()==owned && allowed(owned);
+        return stopped?isolated():owned==null || actor.getNavigation().getPath()==owned && allowed(owned);
     }
     private boolean allowed(Path path){
         if(!path.canReach() || !target.equals(path.getTarget()) || path.getNodeCount()<1 ||
@@ -65,14 +65,20 @@ final class FabricMovement implements Navigator {
         if(path==null || !allowed(path) || !permitted())return false;
         owned=path;
         if(navigation.moveTo(path,.65) && navigation.getPath()==owned && allowed(owned))return true;
-        if(!stop())throw new IllegalStateException("unconfirmed navigation");
-        return false;
+        // Once submitted, even a failed acknowledgement needs a single owned stop and a fence.
+        throw new IllegalStateException("unconfirmed navigation");
     }
     public boolean following(){return owned!=null && !stopped && !actor.getNavigation().isDone();}
     public boolean stop(){
         var navigation=actor.getNavigation();
         if(!stopped && owned!=null && navigation.getPath()==owned)navigation.stop();
         stopped=true;
-        return owned==null || navigation.getPath()!=owned;
+        return owned!=null && navigation.getPath()==null;
+    }
+    public boolean isolated(){
+        return stopped && owned!=null && actor.level()==player.level() && !actor.isRemoved() &&
+            actor.isAlive() && actor.level().getEntity(actor.getUUID())==actor &&
+            !actor.isLeashed() && !actor.isPassenger() && !actor.isSleeping() &&
+            actor.getNavigation().getPath()==null;
     }
 }

@@ -56,6 +56,10 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         pin = MOTION_HANDOFF
         if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
             raise ValueError('missing movement ancestor')
+        stop_contracts(git, frozen)
+        pin = STOP_HANDOFF
+        if subprocess.run(['git','merge-base','--is-ancestor',pin,head],cwd=root).returncode:
+            raise ValueError('missing stop confirmation ancestor')
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -225,6 +229,18 @@ def motion_contracts(git, base):
     if set(git('diff','--name-only',MOTION_PARENT,MOTION_HANDOFF).decode().splitlines())!=changed|set(MOTION_CONTRACTS):
         raise ValueError('unexpected movement contract change')
     return base|set(MOTION_CONTRACTS)
+
+STOP_PARENT = '38fcd787a0fec4b39c9d0900dff8c310f8f567b3'
+STOP_HANDOFF = '782a17c1f30f6fab9608888a01619dccd3e998d7'
+
+def stop_contracts(git, frozen):
+    if git('show','-s','--format=%P',STOP_HANDOFF).decode().strip()!=STOP_PARENT:
+        raise ValueError('wrong stop confirmation parent')
+    git('merge-base','--is-ancestor',MOTION_HANDOFF,STOP_PARENT)
+    if git('diff','--name-only',MOTION_HANDOFF,STOP_PARENT,'--',*frozen):
+        raise ValueError('previous motion contract changed')
+    if git('diff','--name-only',STOP_PARENT,STOP_HANDOFF).decode().splitlines()!=list(MOTION_CONTRACTS):
+        raise ValueError('unexpected stop confirmation contract change')
 
 def task_registry(root):
     def prior(path):

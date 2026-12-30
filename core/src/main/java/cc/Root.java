@@ -522,7 +522,7 @@ final class Root implements App {
             return;
         }
         stopped=true;
-        scheduler.slice(Run::stopNavigation);
+        scheduler.slice(Run::shutdownMotion);
         sessions.clear();
         try{store.close();}
         catch(RuntimeException|Error failure){closeFailure=failure;throw failure;}
@@ -866,8 +866,24 @@ final class Root implements App {
                 moving=null;
             }
         }
-        void cancel(Reason why){
+        void shutdownMotion(){
+            if(moving==null)return;
             stopNavigation();
+            // Only an orderly shutdown can submit the known prefix. The durable intent
+            // still fences this actor if the worker cannot publish it before process loss.
+            phase=Phase.CLOSING;
+            report=report.uncertain();
+            write(Lifecycle.interrupt(admission.status(),false),1);
+        }
+        void cancel(Reason why){
+            if(moving!=null){
+                if(events!=null)events.cancelled(why);
+                stopReason=why;
+                var outcome=moving.requestStop(tick);
+                generation++;
+                motionResult(outcome);
+                return;
+            }
             if(events!=null)events.cancelled(why);
             generation++;
             value=null;
@@ -964,7 +980,7 @@ final class Root implements App {
                     interrupted=Lifecycle.interrupt(admission.status(),report==null);
                     if(report!=null){
                         uncertainMotion.add(ticket.grant().actor());
-                        interrupted=attach(interrupted,new Report(ticket,Contract.Outcome.UNCERTAIN,report.samples()));
+                        interrupted=attach(interrupted,report.uncertain());
                     }
                 }
                 expected=new Snapshot(scope,source.epoch()+1,++generation,2,interrupted);
@@ -1284,13 +1300,32 @@ final class Root implements App {
                 && graph.current(claim.plan(),(cc.adapter.FileStore)store);
         }
         private void navigate(){
-            var outcome=moving.advance(tick,stillAuthorized());
-            if(outcome.isEmpty())return;
+            if(claim==null || !graph.leases.held(claim)){
+                motionResult(Optional.of(moving.cancel(tick)));
+                return;
+            }
+            motionResult(moving.advance(tick,stillAuthorized()));
+        }
+        private void motionResult(Optional<Report> outcome){
+            if(outcome.isEmpty()){
+                var stopped=moving.stopping();
+                if(stopped.isPresent() && phase!=Phase.CLEANUP){
+                    if(stopped.get()==Contract.Outcome.TIMEOUT)
+                        expired(tick==deadline-120?TimeoutLimit.EXECUTION_WINDOW:TimeoutLimit.OPERATION_WAIT,
+                            TimeoutActivity.COMPONENT_WAIT,tick);
+                    phase=Phase.CLEANUP;
+                    cleanup=new CleanupToken(id,generation,Math.min(tick+20,deadline-100));
+                }
+                return;
+            }
             report=outcome.get();
-            if(report.outcome()==Contract.Outcome.TIMEOUT)
-                expired(tick==deadline-120?TimeoutLimit.EXECUTION_WINDOW:TimeoutLimit.OPERATION_WAIT,
-                    TimeoutActivity.COMPONENT_WAIT,tick);
+            if(phase==Phase.CLEANUP && report.outcome()==Contract.Outcome.UNCERTAIN && tick>=cleanup.deadline())
+                expired(TimeoutLimit.CLEANUP,TimeoutActivity.CLEANUP_WAIT,cleanup.deadline());
             moving=null;
+            if(report.outcome()==Contract.Outcome.CANCELLED){
+                finish(stopReason==Reason.CANCELLED?Shell.CANCELLED:Shell.FAILED,stopReason);
+                return;
+            }
             value=null;
             phase=Phase.CLOSING;
             handoffs++;lastProgress=tick;
@@ -1397,7 +1432,7 @@ final class Root implements App {
         void advance(){
             boolean executionAttempted=false;
             try{
-                if(phase==Phase.CLEANUP){clean();return;}
+                if(phase==Phase.CLEANUP){if(moving!=null)navigate();else clean();return;}
                 if(phase==Phase.RECONCILING){
                     if(!readBack()&&tick>=deadline){
                         expired(TimeoutLimit.HARD_DEADLINE,TimeoutActivity.CLOSE_READBACK,deadline);
@@ -1518,9 +1553,9 @@ final class Root implements App {
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);
             }catch(RuntimeException ex){
                 // An invalid or missing reply does not disprove the persisted intent.
-                if(phase==Phase.ACTIVE && ticket!=null){
+                if((phase==Phase.ACTIVE || phase==Phase.CLEANUP) && ticket!=null){
                     stopNavigation();
-                    if(report!=null)report=new Report(ticket,Contract.Outcome.UNCERTAIN,report.samples());
+                    if(report!=null)report=report.uncertain();
                     finish(Shell.FAILED,Reason.ACTION_FAILED);
                 }else if(phase==Phase.CLEANUP || phase==Phase.ACTIVE && executionAttempted)lostOutcome();
                 else if(phase==Phase.ACTIVE)finish(Shell.FAILED,Reason.ACTION_FAILED);

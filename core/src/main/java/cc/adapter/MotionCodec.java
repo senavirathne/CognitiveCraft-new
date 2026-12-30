@@ -7,7 +7,7 @@ import cc.contract.Tasks.*;
 import cc.execution.movement.Contract.*;
 import cc.platform.Lifecycle;
 
-/** Version 8 prefixes a canonical, bounded receipt to an existing event. */
+/** Read version 8 as written. Version 9 also records the boundary between work and cleanup. */
 final class MotionCodec {
     private MotionCodec(){}
     static Ticket ticket(Status status){return status.motion().map(Report::ticket).orElse(null);}
@@ -23,23 +23,29 @@ final class MotionCodec {
         out.writeUTF(t.pin());out.writeUTF(g.actor().toString());out.writeUTF(g.dimension());out.writeUTF(g.key());
         out.writeUTF(g.crop());out.writeUTF(g.item());out.writeUTF(g.source());point(out,g.first());
         out.writeUTF(g.destination());point(out,g.target());
+        if(report.workSamples()>=0){
+            out.writeInt(report.workSamples());out.writeBoolean(report.stopped());
+        }
         out.writeUTF(report.outcome().name());out.writeInt(report.samples().size());
         for(var p:report.samples()){
             out.writeLong(p.tick());out.writeDouble(p.x());out.writeDouble(p.y());out.writeDouble(p.z());
         }
     }
-    static Report read(DataInputStream in,Scope scope,UUID run,UUID trace)throws IOException{
+    static Report read(DataInputStream in,Scope scope,UUID run,UUID trace,boolean bounded)throws IOException{
         long epoch=in.readLong(),generation=in.readLong(),deadline=in.readLong();
         var pin=in.readUTF();
         var grant=new Grant(scope.world(),scope.principal(),UUID.fromString(in.readUTF()),in.readUTF(),
             in.readUTF(),in.readUTF(),in.readUTF(),in.readUTF(),point(in),1,1,in.readUTF(),point(in));
         var t=new Ticket(scope,run,trace,epoch,generation,deadline,grant,pin);
+        int work=bounded?in.readInt():-1;
+        if(bounded && (work<1 || work>41))throw new IOException("work sample count");
+        boolean stopped=bounded && in.readBoolean();
         var outcome=Outcome.valueOf(in.readUTF());
         int size=in.readInt();
-        if(size<0 || size>41)throw new IOException("path length");
+        if(size<0 || size>(bounded?61:41))throw new IOException("path length");
         var samples=new ArrayList<Position>(size);
         for(int i=0;i<size;i++)samples.add(new Position(in.readLong(),in.readDouble(),in.readDouble(),in.readDouble()));
-        return new Report(t,outcome,samples);
+        return new Report(t,outcome,samples,work,stopped);
     }
     static boolean movement(Answer a){return a==Answer.MOVE_ARRIVED || a==Answer.MOVE_STOPPED;}
     static void validate(Snapshot s)throws IOException{
