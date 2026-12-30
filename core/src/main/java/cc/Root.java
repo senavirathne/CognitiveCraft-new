@@ -1320,10 +1320,9 @@ final class Root implements App {
             if(store instanceof cc.adapter.FileStore files){
                 var policy=files.policy(grant);
                 if(policy.isPresent()){
-                    var repeat=policy.get().proposal().filter(Cells.Program::repeatsDelivery);
-                    if(repeat.isPresent())
-                        return new CommandReply(repeat.get().acceptsQuantity(query)?Answer.LOOKUP_UNSUPPORTED:Answer.TASK_INVALID);
-                    if(query.quantity()!=1)return new CommandReply(Answer.TASK_INVALID);
+                    var configured=policy.get().proposal();
+                    boolean admissible=configured.map(program->program.acceptsQuantity(query)).orElse(query.quantity()==1);
+                    if(!admissible)return new CommandReply(Answer.TASK_INVALID);
                     return new Lookup.Request(query,stages.getFirst());
                 }
             }
@@ -1365,8 +1364,13 @@ final class Root implements App {
                 first.sequence(),first.predecessor(),tick,false);
             var query=new Tasks.Read(fresh,source,command,original.grant());
             var policy=((cc.adapter.FileStore)store).policy(query.grant());
-            if(policy.isPresent())return new Lookup.Input(view,stages.getLast(),catalog.revision(),true,
-                Lookup.Support.DIRECT,Optional.of(new Tasks.Clearance(query,policy.get())));
+            if(policy.isPresent()){
+                var configured=policy.get();
+                var support=configured.proposal().filter(Cells.Program::repeatsDelivery).isPresent()
+                    ?Lookup.Support.ABSENT:Lookup.Support.DIRECT;
+                return new Lookup.Input(view,stages.getLast(),catalog.revision(),true,support,
+                    Optional.of(new Tasks.Clearance(query,configured)));
+            }
             var observation=((World)player).observe(query);
             if(observation.request()!=query || !valid(source) || context.tick()!=tick ||
                 !catalog.authorized(request))throw new IllegalStateException("stale renewed observation");
