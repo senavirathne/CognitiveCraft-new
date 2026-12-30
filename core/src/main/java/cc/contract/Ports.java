@@ -56,6 +56,11 @@ public final class Ports {
                 cc.execution.inventoryread.Contract.Ticket ticket) {
             return Optional.empty();
         }
+        /** Observes and retains a live destination without mutating it. */
+        default Optional<cc.execution.deposit.Contract.Destination> bindDeposit(
+                cc.execution.deposit.Contract.TransferTicket ticket,PrincipalSource subject){
+            return Optional.empty();
+        }
         default Tasks.Observation observe(Tasks.Read request){
             return new Tasks.Blocked(request,Tasks.Blocker.TARGET);
         }

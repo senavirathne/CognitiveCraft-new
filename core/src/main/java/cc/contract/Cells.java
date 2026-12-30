@@ -23,15 +23,19 @@ public final class Cells {
             if(bodies.isEmpty() || bodies.size()>4)throw new IllegalArgumentException("closure depth");
             boolean collection=bodies.size()==2 && bodies.getFirst().program().equals("HARVEST source") &&
                 bodies.getLast().program().equals("PICKUP yield");
+            boolean deposit=bodies.size()==3 && bodies.getFirst().program().equals("HARVEST source") &&
+                bodies.get(1).program().equals("PICKUP yield") &&
+                bodies.getLast().program().equals("DEPOSIT destination");
+            boolean physicalChain=collection || deposit;
             String expected=pin;
             var seen=new HashSet<String>();
             for(var body:bodies){
                 if(!seen.add(expected) || !body.capability().equals(bodies.getFirst().capability()) ||
                     body.ir()!=1 || body.runtime()!=1 || !digest(body).equals(expected))
                     throw new IllegalArgumentException("unbound body");
-                if(collection && body==bodies.getFirst() && body.dependencies().size()==1)
+                if(physicalChain && body!=bodies.getLast() && body.dependencies().size()==1)
                     expected=body.dependencies().getFirst();
-                else if(collection && body==bodies.getLast() && body.dependencies().isEmpty())expected=null;
+                else if(physicalChain && body==bodies.getLast() && body.dependencies().isEmpty())expected=null;
                 else if(body.dependencies().isEmpty() && body.program().equals("READ target"))expected=null;
                 else if(bodies.size()==1 && body.dependencies().isEmpty() && Set.of("SELECT source","MOVE source","HARVEST source","READ inventory").contains(body.program()))expected=null;
                 else if(body.dependencies().size()==1 && body.program().equals("CALL target"))
@@ -44,7 +48,13 @@ public final class Cells {
             var pickup=new Body(key,1,1,"PICKUP yield",List.of());
             return digest(new Body(key,1,1,"HARVEST source",List.of(digest(pickup))));
         }
-        public boolean collectsSource(){return bodies.getLast().program().equals("PICKUP yield");}
+        public static String depositPin(String key){
+            var deposit=new Body(key,1,1,"DEPOSIT destination",List.of());
+            var pickup=new Body(key,1,1,"PICKUP yield",List.of(digest(deposit)));
+            return digest(new Body(key,1,1,"HARVEST source",List.of(digest(pickup))));
+        }
+        public boolean depositsAtTarget(){return bodies.getLast().program().equals("DEPOSIT destination");}
+        public boolean collectsSource(){return bodies.getLast().program().equals("PICKUP yield") || depositsAtTarget();}
         public boolean harvestsSource(){return bodies.getLast().program().equals("HARVEST source");}
         public boolean movesSource(){return bodies.getLast().program().equals("MOVE source");}
         public boolean selectsSource(){return bodies.getLast().program().equals("SELECT source");}
