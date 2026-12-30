@@ -52,6 +52,10 @@ public final class Ports {
         }
         default Optional<Cells.Sample> cell(Tasks.Read request){return Optional.empty();}
         default Optional<Cells.Sample> witness(Tasks.Read request){return Optional.empty();}
+        default Optional<cc.execution.inventoryread.Contract.Reference> inventory(
+                cc.execution.inventoryread.Contract.Ticket ticket) {
+            return Optional.empty();
+        }
         default Tasks.Observation observe(Tasks.Read request){
             return new Tasks.Blocked(request,Tasks.Blocker.TARGET);
         }

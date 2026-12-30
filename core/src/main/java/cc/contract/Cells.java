@@ -33,7 +33,7 @@ public final class Cells {
                     expected=body.dependencies().getFirst();
                 else if(collection && body==bodies.getLast() && body.dependencies().isEmpty())expected=null;
                 else if(body.dependencies().isEmpty() && body.program().equals("READ target"))expected=null;
-                else if(bodies.size()==1 && body.dependencies().isEmpty() && Set.of("SELECT source","MOVE source","HARVEST source").contains(body.program()))expected=null;
+                else if(bodies.size()==1 && body.dependencies().isEmpty() && Set.of("SELECT source","MOVE source","HARVEST source","READ inventory").contains(body.program()))expected=null;
                 else if(body.dependencies().size()==1 && body.program().equals("CALL target"))
                     expected=body.dependencies().getFirst();
                 else throw new IllegalArgumentException("unknown instruction");
@@ -48,6 +48,7 @@ public final class Cells {
         public boolean harvestsSource(){return bodies.getLast().program().equals("HARVEST source");}
         public boolean movesSource(){return bodies.getLast().program().equals("MOVE source");}
         public boolean selectsSource(){return bodies.getLast().program().equals("SELECT source");}
+        public boolean readsInventory(){return bodies.getLast().program().equals("READ inventory");}
         public String capability(){return bodies.getFirst().capability();}
     }
     public static void canonical(DataOutputStream out,Body body)throws IOException{
@@ -113,7 +114,7 @@ public final class Cells {
                          long tick,long deadline,String dimension,Tasks.Point point,long revision,State observed,State witness){
         public Result {
             Objects.requireNonNull(decision);Objects.requireNonNull(run);Objects.requireNonNull(point);
-            if(program.movesSource() || program.harvestsSource() || program.collectsSource() || !program.capability().equals(key.capability()) || key.scope().mode()!=Mode.PRODUCTION ||
+            if(program.movesSource() || program.harvestsSource() || program.collectsSource() || program.readsInventory() || !program.capability().equals(key.capability()) || key.scope().mode()!=Mode.PRODUCTION ||
                 !dimension.matches("[a-z0-9_.:/-]{1,96}") || expected<0 || epoch<0 || generation<1 ||
                 tick<0 || deadline<=tick || deadline-tick<=120 || deadline-tick>400 ||
                 revision<0 || !observed.equals(witness))throw new IllegalArgumentException("invalid evidence");

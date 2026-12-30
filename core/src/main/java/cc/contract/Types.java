@@ -72,8 +72,15 @@ public final class Types {
         LOOKUP_UNAVAILABLE,LOOKUP_STALE,LOOKUP_DENIED,LOOKUP_UNSUPPORTED,LOOKUP_BLOCKED,
         LOOKUP_MISSING,LOOKUP_KNOWN,LOOKUP_INCOMPATIBLE,LOOKUP_PLANNING,
         LOOKUP_ACTOR,LOOKUP_TARGET,LOOKUP_REACH,LOOKUP_SUPPLY,LOOKUP_SPACE,LOOKUP_CARRY,
-        LOOKUP_QUARANTINED,LOOKUP_INVALID,CELL_TRIAL,CELL_READ,CELL_REFUSED,CELL_NO_MODEL,MOVE_ARRIVED,MOVE_STOPPED,HARVESTED,HARVEST_REFUSED,PICKED_UP,PICKUP_REFUSED }
-    public record CommandReply(Answer answer,List<UUID> villagers,int total,Optional<Cells.Result> observation) {
+        LOOKUP_QUARANTINED,LOOKUP_INVALID,CELL_TRIAL,CELL_READ,CELL_REFUSED,CELL_NO_MODEL,MOVE_ARRIVED,MOVE_STOPPED,HARVESTED,HARVEST_REFUSED,PICKED_UP,PICKUP_REFUSED,INVENTORY_READ,INVENTORY_REFUSED }
+    public record CommandReply(Answer answer,List<UUID> villagers,int total,Optional<Cells.Result> observation,
+                               Optional<cc.execution.inventoryread.Contract.Result> inventory) {
+        public CommandReply(Answer answer,List<UUID> villagers,int total,Optional<Cells.Result> observation){
+            this(answer,villagers,total,observation,Optional.empty());
+        }
+        public CommandReply(cc.execution.inventoryread.Contract.Result result){
+            this(Answer.INVENTORY_READ,List.of(),0,Optional.empty(),Optional.of(result));
+        }
         public CommandReply(Answer answer,List<UUID> villagers,int total){this(answer,villagers,total,Optional.empty());}
         public CommandReply(Cells.Result result){
             this(result.trial()?Answer.CELL_TRIAL:Answer.CELL_READ,List.of(),0,Optional.of(result));
@@ -83,6 +90,8 @@ public final class Types {
             if((answer==Answer.CELL_TRIAL || answer==Answer.CELL_READ)!=observation.isPresent() ||
                observation.isPresent() && observation.get().trial()!=(answer==Answer.CELL_TRIAL))
                 throw new IllegalArgumentException("observation answer");
+            if((answer==Answer.INVENTORY_READ)!=inventory.isPresent())
+                throw new IllegalArgumentException("inventory answer");
             villagers=List.copyOf(villagers);
             if(total<0 || villagers.size()!=Math.min(16,total) ||
                     new HashSet<>(villagers).size()!=villagers.size() ||
