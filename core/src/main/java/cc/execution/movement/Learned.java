@@ -1,0 +1,156 @@
+package cc.execution.movement;
+
+import cc.contract.Cells;
+import cc.contract.Learning;
+import cc.contract.Tasks;
+import cc.contract.Tasks.Point;
+import cc.contract.Types.Ack;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+
+import static cc.execution.movement.Contract.*;
+
+/** Navigation in a confirmed learning delivery phase uses explicitly bound source and chest approaches. */
+public final class Learned {
+    public enum Purpose { SOURCE, DESTINATION }
+
+    public record Target(Purpose purpose, Point approach, long revision, Optional<Cells.State> crop) {
+        public Target {
+            Objects.requireNonNull(purpose);
+            Objects.requireNonNull(approach);
+            Objects.requireNonNull(crop);
+            if (revision < 0 || crop.isPresent() != (purpose == Purpose.SOURCE)) {
+                throw new IllegalArgumentException("movement target evidence");
+            }
+        }
+
+        boolean belongsTo(Tasks.Grant grant) {
+            return purpose == Purpose.SOURCE
+                ? Cells.inside(grant, approach) && crop.orElseThrow().block().equals(grant.crop())
+                : approach.y() == grant.target().y()
+                    && Math.abs((long) approach.x() - grant.target().x())
+                    + Math.abs((long) approach.z() - grant.target().z()) == 1;
+        }
+    }
+
+    public record Intent(Learning.Activation window, Tasks.Read read, Target target, UUID operation,
+                         int ordinal, int precedingAttempts, double previousTravel) {
+        public Intent {
+            Objects.requireNonNull(operation);
+            var context = read.context();
+            var attempt = window.preparation().attempt();
+            if (window.preparation().stage() != Learning.Stage.DELIVER
+                || !read.grant().equals(attempt.grant()) || read.quantity() != attempt.quantity()
+                || !context.scope().equals(attempt.scope()) || !context.run().equals(attempt.run())
+                || context.epoch() != attempt.epoch() || context.generation() != attempt.generation()
+                || context.budget().start() != window.entry() || context.deadline() != window.cutoff()
+                || context.budget().reserve() != Learning.SETTLEMENT_RESERVE
+                || !target.belongsTo(attempt.grant()) || ordinal < 1 || ordinal > 256
+                || precedingAttempts < 0 || precedingAttempts >= 32
+                || !(previousTravel >= 0 && previousTravel <= 32)
+                || operation.equals(attempt.run()) || operation.equals(attempt.trace())
+                || operation.equals(window.preparation().proof())) {
+                throw new IllegalArgumentException("learned movement intent");
+            }
+        }
+
+        public long sequence() { return 10L + 2L * ordinal; }
+        public long workEnd() { return window.cutoff() - Learning.SETTLEMENT_RESERVE; }
+
+        private boolean permits(Ack acknowledgement, long tick) {
+            return window.preparation().attempt().matches(acknowledgement, sequence())
+                && tick >= read.context().tick() && tick < workEnd();
+        }
+    }
+
+    /** The authoritative writer returns the exact intent with its matched publication result. */
+    public record Confirmation(Intent intent, Ack acknowledgement) {
+        public Confirmation {
+            Objects.requireNonNull(intent);
+            Objects.requireNonNull(acknowledgement);
+        }
+
+        public boolean permits(Intent expected, long tick) {
+            return intent.equals(expected) && intent.permits(acknowledgement, tick);
+        }
+    }
+
+    public interface NativeWorld extends Learning.NativeWorld {
+        Optional<Target> destinationApproach(Tasks.Read read);
+        Optional<Navigator> learnedNavigation(Confirmation confirmed, long tick, BooleanSupplier current);
+    }
+
+    public record Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped) {
+        public Report {
+            Objects.requireNonNull(outcome);
+            samples = List.copyOf(samples);
+            if (samples.isEmpty()) {
+                if (workSamples != -1 || stopped || outcome == Outcome.ARRIVED || outcome == Outcome.ARMED) {
+                    throw new IllegalArgumentException("missing learned movement observations");
+                }
+            } else {
+                validateSamples(intent, outcome, samples, workSamples, stopped);
+            }
+        }
+
+        public double travel() { return Contract.Report.travel(samples); }
+
+        private static void validateSamples(Intent intent, Outcome outcome, List<Position> path,
+                                            int work, boolean stopped) {
+            int cleanup = path.size() - work;
+            long first = path.getFirst().tick();
+            if (work < 1 || work > 41 || cleanup < 0 || cleanup > 20 || !stopped && cleanup != 0
+                || first < intent.read().context().tick() || first >= intent.workEnd()
+                || outcome == Outcome.DENIED || outcome == Outcome.ARMED) {
+                throw new IllegalArgumentException("invalid learned movement samples");
+            }
+            for (int index = 0; index < path.size(); index++) {
+                var sample = path.get(index);
+                if (sample.tick() != first + index || sample.tick() > intent.workEnd() + (index < work ? 0 : 20)) {
+                    throw new IllegalArgumentException("nonconsecutive learned movement");
+                }
+                if (outcome != Outcome.UNCERTAIN && index > 0 && sample.distance(path.get(index - 1)) > 1) {
+                    throw new IllegalArgumentException("unverified learned displacement");
+                }
+            }
+            if (outcome == Outcome.UNCERTAIN) return;
+            if (Contract.Report.travel(path) > 32 - intent.previousTravel()
+                || !stopped && (work != 1 || outcome != Outcome.BLOCKED)
+                || stopped && (cleanup < 2 || path.getLast().distance(path.get(path.size() - 3)) != 0
+                    || path.getLast().distance(path.get(path.size() - 2)) != 0)) {
+                throw new IllegalArgumentException("unverified learned movement stop");
+            }
+            var lastWork = path.get(work - 1);
+            var target = intent.target().approach();
+            if (outcome == Outcome.ARRIVED && (work < 2 || path.getFirst().reached(target)
+                || !lastWork.reached(target) || !path.getLast().reached(target))
+                || outcome == Outcome.TIMEOUT && lastWork.tick() != Math.min(first + 40, intent.workEnd())) {
+                throw new IllegalArgumentException("unverified learned movement outcome");
+            }
+        }
+    }
+
+    private final Motion<Report> motion;
+
+    public Learned(Intent intent, Confirmation confirmed, long tick, Navigator navigator) {
+        if (!confirmed.permits(intent, tick)) throw new IllegalArgumentException("unconfirmed learned movement");
+        motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
+            navigator, intent.precedingAttempts(), intent.previousTravel(),
+            (outcome, samples, work, stopped) -> new Report(intent, outcome, samples, work, stopped));
+    }
+
+    public Optional<Report> advance(long tick, boolean authorized) {
+        return motion.advance(tick, authorized);
+    }
+
+    public Optional<Report> requestStop(long tick) {
+        return motion.requestStop(tick);
+    }
+
+    public Report cancel(long tick) {
+        return motion.cancel(tick);
+    }
+}

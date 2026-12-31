@@ -1,9 +1,10 @@
 package cc;
 
-import cc.contract.Learning;
+import cc.execution.movement.Learned;
 import cc.contract.Ports.Player;
 import cc.contract.Tasks;
 import cc.contract.Types.*;
+import java.util.function.BooleanSupplier;
 import java.util.*;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
@@ -12,7 +13,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
-public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess,cc.contract.Ports.World, Learning.NativeWorld {
+public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess,cc.contract.Ports.World, Learned.NativeWorld {
     private final UUID world;
     // Keyed by connection, because respawn replaces the ServerPlayer and hands it the same connection.
     private final Map<ServerGamePacketListenerImpl,PrincipalSource> players=new IdentityHashMap<>();
@@ -95,6 +96,35 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
         }
         return Optional.empty();
     }
+    @Override public Optional<Learned.Target> destinationApproach(Tasks.Read read) {
+        var subject = read.subject();
+        if (!subject.world().equals(world)) return Optional.empty();
+        for (var entry : players.entrySet()) {
+            if (!entry.getValue().equals(subject)) continue;
+            var link = entry.getKey();
+            var current = link.getPlayer();
+            return FabricMovement.destinationApproach(current, read, () ->
+                subject.equals(players.get(link)) && link.isAcceptingMessages() && link.getPlayer() == current
+                    && current.connection == link && current.getUUID().equals(subject.principal()));
+        }
+        return Optional.empty();
+    }
+
+    @Override public Optional<cc.execution.movement.Contract.Navigator> learnedNavigation(
+            Learned.Confirmation confirmed, long tick, BooleanSupplier currentClaim) {
+        var subject = confirmed.intent().read().subject();
+        if (!subject.world().equals(world)) return Optional.empty();
+        for (var entry : players.entrySet()) {
+            if (!entry.getValue().equals(subject)) continue;
+            var link = entry.getKey();
+            var current = link.getPlayer();
+            return FabricMovement.bindLearned(current, confirmed, tick, () ->
+                currentClaim.getAsBoolean() && subject.equals(players.get(link)) && link.isAcceptingMessages() && link.getPlayer() == current
+                    && current.connection == link && current.getUUID().equals(subject.principal()));
+        }
+        return Optional.empty();
+    }
+
     @Override public boolean supportsDelivery(Tasks.Grant grant) {
         return world.equals(grant.world()) && BuiltInRegistries.BLOCK.getKey(Blocks.WHEAT).toString().equals(grant.crop())
             && BuiltInRegistries.ITEM.getKey(Items.WHEAT).toString().equals(grant.item());

@@ -3,8 +3,11 @@ package cc;
 import java.util.*;
 import java.util.function.BooleanSupplier;
 import cc.contract.Cells;
+import cc.contract.Tasks;
 import cc.execution.movement.Contract.*;
+import cc.execution.movement.Learned;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.level.pathfinder.Path;
@@ -14,24 +17,110 @@ final class FabricMovement implements Navigator {
     private final ServerPlayer player;
     private final Villager actor;
     private final BooleanSupplier connected;
-    private final Cells.Sample sample;
+    private final BooleanSupplier targetCurrent;
     private final BlockPos target;
     private Path owned;
     private boolean stopped;
 
-    private FabricMovement(ServerPlayer player,Villager actor,Cells.Sample sample,BooleanSupplier connected){
-        this.player=player;this.actor=actor;this.sample=sample;this.connected=connected;
-        var p=sample.point();
-        target=new BlockPos(p.x(),p.y(),p.z());
+    private FabricMovement(ServerPlayer player, Villager actor, BlockPos target,
+                           BooleanSupplier connected, BooleanSupplier targetCurrent) {
+        this.player = player;
+        this.actor = actor;
+        this.target = target;
+        this.connected = connected;
+        this.targetCurrent = targetCurrent;
     }
+
     static Optional<Navigator> bind(ServerPlayer player,Ticket ticket,Cells.Sample sample,BooleanSupplier connected){
         var g=ticket.grant();
         if(!ticket.matches(sample.read().context()) || !g.equals(sample.read().grant()) || !sample.source() ||
             !sample.point().equals(g.first()) || sample.revision()!=player.level().getLevelData().getGameTime() ||
             !(player.level().getEntity(g.actor()) instanceof Villager actor))return Optional.empty();
-        var result=new FabricMovement(player,actor,sample,connected);
+        var result = new FabricMovement(player, actor, block(sample.point()), connected, () ->
+            sourceCurrent(player, sample.read(), sample.point(), sample.state()));
         return result.permitted()?Optional.of(result):Optional.empty();
     }
+
+    static Optional<Learned.Target> destinationApproach(ServerPlayer player, Tasks.Read read,
+                                                        BooleanSupplier connected) {
+        var level = player.level();
+        var grant = read.grant();
+        var chest = block(grant.target());
+        if (nativeActor(player, read, connected).isEmpty()
+            || !player.mayInteract(level, chest) || FabricInventoryRead.loadedChest(player, chest).isEmpty()) {
+            return Optional.empty();
+        }
+        for (var direction : Direction.Plane.HORIZONTAL) {
+            var standing = chest.relative(direction);
+            if (walkableApproach(player, standing)) {
+                return Optional.of(new Learned.Target(Learned.Purpose.DESTINATION,
+                    new Tasks.Point(standing.getX(), standing.getY(), standing.getZ()),
+                    level.getLevelData().getGameTime(), Optional.empty()));
+            }
+        }
+        return Optional.empty();
+    }
+
+    static Optional<Navigator> bindLearned(ServerPlayer player, Learned.Confirmation confirmed,
+                                           long tick, BooleanSupplier connected) {
+        var intent = confirmed.intent();
+        var read = intent.read();
+        var level = player.level();
+        var target = intent.target();
+        var at = block(target.approach());
+        if (!confirmed.permits(intent, tick) || target.revision() > level.getLevelData().getGameTime()) {
+            return Optional.empty();
+        }
+        var actor = nativeActor(player, read, connected).orElse(null);
+        if (actor == null) return Optional.empty();
+        BooleanSupplier current;
+        if (target.purpose() == Learned.Purpose.SOURCE) {
+            current = () -> sourceCurrent(player, read, target.approach(), target.crop().orElseThrow());
+        } else {
+            var chest = block(read.grant().target());
+            var destination = FabricInventoryRead.loadedChest(player, chest).orElse(null);
+            if (destination == null) return Optional.empty();
+            current = () -> walkableApproach(player, at) && player.mayInteract(level, chest)
+                && FabricInventoryRead.loadedChest(player, chest).orElse(null) == destination;
+        }
+        var result = new FabricMovement(player, actor, at, connected, current);
+        return result.permitted() ? Optional.of(result) : Optional.empty();
+    }
+
+    private static BlockPos block(Tasks.Point position) {
+        return new BlockPos(position.x(), position.y(), position.z());
+    }
+
+    private static boolean sourceCurrent(ServerPlayer player, Tasks.Read read, Tasks.Point point, Cells.State expected) {
+        return FabricWorld.sources(player, read, true)
+            .filter(scan -> Optional.of(expected).equals(scan.cells().get(point))).isPresent();
+    }
+
+    private static Optional<Villager> nativeActor(ServerPlayer player, Tasks.Read read, BooleanSupplier connected) {
+        var level = player.level();
+        var grant = read.grant();
+        if (!level.getServer().isSameThread() || !connected.getAsBoolean() || !player.isAlive()
+            || player.isRemoved() || player.isSpectator() || !grant.principal().equals(player.getUUID())
+            || !grant.dimension().equals(level.dimension().identifier().toString())
+            || !(level.getEntity(grant.actor()) instanceof Villager actor) || actor.level() != level
+            || !actor.isAlive() || actor.isRemoved() || actor.isBaby() || actor.isNoAi()
+            || !FabricWorld.loaded(player, actor.blockPosition()) || !player.mayInteract(level, actor.blockPosition())) {
+            return Optional.empty();
+        }
+        return Optional.of(actor);
+    }
+
+    private static boolean walkableApproach(ServerPlayer player, BlockPos position) {
+        var level = player.level();
+        var head = position.above();
+        var footing = position.below();
+        return FabricWorld.loaded(player, position) && player.mayInteract(level, position)
+            && FabricWorld.loaded(player, head) && player.mayInteract(level, head)
+            && FabricWorld.loaded(player, footing) && player.mayInteract(level, footing)
+            && level.getBlockState(position).isAir() && level.getBlockState(head).isAir()
+            && level.getBlockState(footing).isFaceSturdy(level, footing, Direction.UP);
+    }
+
     public Position position(long tick){
         if(actor.level()!=player.level() || actor.isRemoved() || !actor.isAlive())throw new IllegalStateException();
         return new Position(tick,actor.getX(),actor.getY(),actor.getZ());
@@ -40,8 +129,7 @@ final class FabricMovement implements Navigator {
         if(!connected.getAsBoolean() || actor.isPassenger() || actor.isSleeping() ||
             player.level().getEntity(actor.getUUID())!=actor || actor.isLeashed() ||
             actor.distanceToSqr(target.getX()+.5,target.getY(),target.getZ()+.5)>64)return false;
-        var current=FabricWorld.sources(player,sample.read(),true);
-        if(current.isEmpty() || !Optional.of(sample.state()).equals(current.get().cells().get(sample.point())))return false;
+        if (!targetCurrent.getAsBoolean()) return false;
         return stopped?isolated():owned==null || actor.getNavigation().getPath()==owned && allowed(owned);
     }
     private boolean allowed(Path path){
