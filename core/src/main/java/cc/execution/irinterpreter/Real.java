@@ -18,10 +18,32 @@ public final class Real extends cc.Composition.Immediate implements Contract {
     }
 
     private static Tasks.Read query(Context now, Claim claim) {
+        return query(now,claim,claim.plan().request().authorized().grant());
+    }
+    private static Tasks.Read query(Context now,Claim claim,Tasks.Grant grant){
         var original = claim.plan().request().authorized();
         var context = new Context(now.scope(), now.epoch(), now.run(), now.generation(), now.deadline(),
             now.budget(), 1, original.context().predecessor(), now.tick(), false);
-        return new Tasks.Read(context, original.subject(), original.intent(), original.grant());
+        return new Tasks.Read(context, original.subject(), original.intent(), grant);
+    }
+
+    public Optional<Proof> boundedSource(Context now,Claim claim,World world,Tasks.Grant cell){
+        if(!claim.plan().program().repeatsDelivery() || !authorized(now,claim))return Optional.empty();
+        return source(claim,world,query(now,claim,cell));
+    }
+    private Optional<Proof> source(Claim claim,World world,Tasks.Read query){
+        var lookup=new cc.execution.targetlookup.Real();
+        var firstScan=world.sources(query,false);
+        if(firstScan.isEmpty() || firstScan.get().request()!=query || !current.test(claim))
+            return Optional.empty();
+        var secondScan=world.sources(query,true);
+        if(secondScan.isEmpty() || secondScan.get().request()!=query ||
+            firstScan.get()==secondScan.get() || !firstScan.equals(secondScan) || !current.test(claim))
+            return Optional.empty();
+        var selected=lookup.select(query,firstScan.get());
+        var checked=lookup.select(query,secondScan.get());
+        if(selected.isEmpty() || !selected.equals(checked))return Optional.empty();
+        return Optional.of(new Proof(claim,selected.get(),checked.get()));
     }
 
     @Override
@@ -41,18 +63,7 @@ public final class Real extends cc.Composition.Immediate implements Contract {
         var plan=claim.plan();
         var query=query(now,claim);
         if(plan.program().selectsSource() || plan.program().movesSource() || plan.program().harvestsSource() || plan.program().collectsSource()){
-            var lookup=new cc.execution.targetlookup.Real();
-            var firstScan=world.sources(query,false);
-            if(firstScan.isEmpty() || firstScan.get().request()!=query || !current.test(claim))
-                return answer(now,Optional.empty());
-            var secondScan=world.sources(query,true);
-            if(secondScan.isEmpty() || secondScan.get().request()!=query ||
-                firstScan.get()==secondScan.get() || !firstScan.equals(secondScan) || !current.test(claim))
-                return answer(now,Optional.empty());
-            var selected=lookup.select(query,firstScan.get());
-            var checked=lookup.select(query,secondScan.get());
-            if(selected.isEmpty() || !selected.equals(checked))return answer(now,Optional.empty());
-            return answer(now,Optional.of(new Proof(claim,selected.get(),checked.get())));
+            return answer(now,source(claim,world,query));
         }
         // Program construction verified the pin, every edge and the unique terminal.
         for(var body:plan.program().bodies()){

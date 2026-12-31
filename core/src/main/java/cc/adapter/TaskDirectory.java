@@ -14,12 +14,15 @@ final class TaskDirectory implements Directory {
     private record Address(UUID principal,String key,String source,String destination){}
     private final Map<Address,Grant> grants;
     private final Set<String> keys;
-    static final TaskDirectory EMPTY=new TaskDirectory(Map.of(),Map.of());
+    static final TaskDirectory EMPTY=new TaskDirectory(Map.of(),Map.of(),Set.of());
     private final Map<Grant,Cells.Policy> policies;
+    private final Set<Grant> nativeDeliveries;
     Optional<Cells.Policy> policy(Grant grant){return Optional.ofNullable(policies.get(grant));}
+    boolean supportsTwoCellDelivery(Grant grant){return nativeDeliveries.contains(grant);}
 
-    private TaskDirectory(Map<Address,Grant> rows,Map<Grant,Cells.Policy> rules){
+    private TaskDirectory(Map<Address,Grant> rows,Map<Grant,Cells.Policy> rules,Set<Grant> deliveries){
         policies=Map.copyOf(rules);
+        nativeDeliveries=Set.copyOf(deliveries);
         grants=Map.copyOf(rows);
         var names=new HashSet<String>();
         for(var row:rows.values())names.add(row.key());
@@ -40,6 +43,7 @@ final class TaskDirectory implements Directory {
             var entries=new HashMap<Address,Grant>();
             var rules=new HashMap<Grant,Cells.Policy>();
             var kinds=new HashMap<String,String>();
+            var deliveries=new HashSet<Grant>();
             var lines=new String(data,StandardCharsets.US_ASCII).lines().iterator();
             while(lines.hasNext()){
                 var v=lines.next().split(" ",-1);
@@ -48,7 +52,8 @@ final class TaskDirectory implements Directory {
                 boolean pickup=v[0].equals("v5");
                 boolean inventory=v[0].equals("v6");
                 boolean deposit=v[0].equals("v7");
-                boolean boundedDelivery=v[0].equals("v8");
+                boolean nativeDelivery=v[0].equals("v9");
+                boolean boundedDelivery=nativeDelivery || v[0].equals("v8");
                 boolean transfers=deposit || boundedDelivery;
                 boolean cell=move || harvest || pickup || inventory || transfers || v[0].equals("v2");
                 if((cell?v.length<19 || v.length>23:v.length!=18 || !v[0].equals("v1")) ||
@@ -63,6 +68,7 @@ final class TaskDirectory implements Directory {
                 if(deposit && (v.length!=22 || grant.width()!=1 || grant.depth()!=1))return EMPTY;
                 if(boundedDelivery && (v.length!=23 || grant.width()*grant.depth()<2 || Cells.inside(grant,grant.target())))
                     return EMPTY;
+                if(nativeDelivery && grant.width()*grant.depth()!=2)return EMPTY;
                 if((harvest || pickup || deposit) && grant.first().equals(grant.target()))return EMPTY;
                 if(cell){
                     var proposal=v.length==19?Optional.<Cells.Program>empty():Optional.of(
@@ -77,8 +83,9 @@ final class TaskDirectory implements Directory {
                 }
                 var key=new Address(grant.principal(),grant.key(),grant.source(),grant.destination());
                 if(entries.putIfAbsent(key,grant)!=null)return EMPTY;
+                if(nativeDelivery)deliveries.add(grant);
             }
-            return new TaskDirectory(entries,rules);
+            return new TaskDirectory(entries,rules,deliveries);
         }catch(IOException|IllegalArgumentException invalid){return EMPTY;}
     }
     private static Point point(String[] v,int i){

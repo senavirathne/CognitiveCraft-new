@@ -1,5 +1,6 @@
 package cc.execution.pickup;
 
+import cc.contract.DeliveryProgress.Continuation;
 import java.util.*;
 import java.util.function.BooleanSupplier;
 
@@ -9,23 +10,35 @@ public final class Real implements Contract {
     private final Confirmation confirmed;
     private final Carrier carrier;
     private final BooleanSupplier current;
+    private final int sequence;
     private long previous=-1;
     private Report result;
 
     public Real(Ticket ticket,Confirmation confirmed,Carrier carrier,BooleanSupplier current){
-        this.ticket=Objects.requireNonNull(ticket);
-        this.confirmed=confirmed;this.carrier=carrier;this.current=current;
+        this(ticket,confirmed,carrier,current,1);
     }
-    /** The file worker numbers confirmations by revision. A different positive number is stale. */
+    private Real(Ticket ticket,Confirmation confirmed,Carrier carrier,BooleanSupplier current,int sequence){
+        this.ticket=Objects.requireNonNull(ticket);
+        this.confirmed=confirmed;this.carrier=carrier;this.current=current;this.sequence=sequence;
+    }
+    public static Optional<Real> following(Continuation reservation,Ticket ticket,Confirmation confirmation,
+                                            Carrier carrier,BooleanSupplier current){
+        if(!reservation.ticket().equals(ticket.origin().ticket()) || !authorized(ticket,confirmation,4))
+            return Optional.empty();
+        return Optional.of(new Real(ticket,confirmation,carrier,current,4));
+    }
+    /** The first pickup retains its revision-one confirmation. */
     public static boolean authorized(Ticket ticket,Confirmation confirmation){
-        return confirmation!=null && confirmation.confirms(ticket) &&
-            confirmation.ack().sequence()==confirmation.ack().revision();
+        return authorized(ticket,confirmation,1);
+    }
+    private static boolean authorized(Ticket ticket,Confirmation confirmation,int sequence){
+        return confirmation!=null && confirmation.confirms(ticket) && confirmation.ack().sequence()==sequence;
     }
     public Optional<Report> advance(long tick){
         if(result!=null)return Optional.of(result);
         result=new Report(ticket,Outcome.DENIED);
         try{
-            if(!ticket.live(tick) || tick<=previous || !authorized(ticket,confirmed) ||
+            if(!ticket.live(tick) || tick<=previous || !authorized(ticket,confirmed,sequence) ||
                 carrier==null || !current.getAsBoolean())return Optional.of(result);
             previous=tick;
             var state=carrier.inspect(ticket);

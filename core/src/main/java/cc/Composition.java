@@ -262,6 +262,22 @@ public final class Composition {
             return new cc.execution.harvest.Real(ticket,now,proof,world,
                 ()->leases.held(proof.claim()) && current(proof.claim().plan(),files) && approved.getAsBoolean(),capture).execute();
         }
+        cc.execution.harvest.Contract.Report boundedHarvest(Context now,Cells.Claim claim,
+                cc.contract.DeliveryProgress.Demand demand,cc.contract.DeliveryProgress.Continuation following,
+                FileStore files,World world,java.util.function.BooleanSupplier approved,
+                java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture){
+            var ticket=following==null?demand.firstTicket():following.ticket();
+            var plan=claim.plan();
+            var denied=new cc.execution.harvest.Contract.Report(ticket,cc.execution.harvest.Contract.Outcome.DENIED);
+            if(!plan.trial() || !demand.grant().equals(plan.request().authorized().grant()) ||
+                !demand.pin().equals(plan.program().pin()) || !files.supportsTwoCellDelivery(demand.grant()) ||
+                !ticket.matches(now))return denied;
+            java.util.function.Predicate<Cells.Claim> active=owned->
+                leases.held(owned) && current(owned.plan(),files) && approved.getAsBoolean();
+            return new cc.execution.irinterpreter.Real(active).boundedSource(now,claim,world,ticket.grant())
+                .map(proof->cc.execution.harvest.Real.bounded(demand,following,now,proof,world,
+                    ()->active.test(claim),capture).execute()).orElse(denied);
+        }
         boolean current(Cells.Plan plan,FileStore files){
             var catalog=files.catalog();
             var request=plan.request();

@@ -1,6 +1,7 @@
 package cc.execution.harvest;
 
 import cc.contract.Cells;
+import cc.contract.DeliveryProgress;
 import cc.contract.Lookup;
 import cc.contract.Types.Context;
 import cc.contract.Ports.World;
@@ -14,6 +15,7 @@ public final class Real implements Contract {
     private final Cells.Proof proof;
     private final World world;
     private final BooleanSupplier current;
+    private final DeliveryProgress.Demand bounded;
     private Report result;
     private final java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture;
 
@@ -22,9 +24,29 @@ public final class Real implements Contract {
     }
     public Real(Ticket ticket,Context now,Cells.Proof proof,World world,BooleanSupplier current,
                 java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture){
+        this(ticket,now,proof,world,current,capture,null);
+    }
+    private Real(Ticket ticket,Context now,Cells.Proof proof,World world,BooleanSupplier current,
+                 java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture,
+                 DeliveryProgress.Demand bounded){
         this.capture=capture;
         this.ticket=Objects.requireNonNull(ticket);this.now=now;this.proof=proof;
-        this.world=world;this.current=current;
+        this.world=world;this.current=current;this.bounded=bounded;
+    }
+    public static Real bounded(DeliveryProgress.Demand demand,DeliveryProgress.Continuation following,
+                               Context now,Cells.Proof proof,World world,BooleanSupplier current,
+                               java.util.function.Consumer<cc.execution.pickup.Contract.Carrier> capture){
+        if(following!=null && !demand.equals(following.demand()))
+            throw new IllegalArgumentException("harvest reservation from another demand");
+        var ticket=following==null?demand.firstTicket():following.ticket();
+        return new Real(ticket,now,proof,world,current,capture,demand);
+    }
+    private boolean programMatches(Cells.Plan plan){
+        var read=plan.request().authorized();
+        if(bounded==null)
+            return ticket.pin().equals(plan.program().pin()) && ticket.grant().equals(read.grant());
+        return bounded.pin().equals(plan.program().pin()) && bounded.grant().equals(read.grant()) &&
+            bounded.quantity()==2 && read.quantity()==2 && plan.program().repeatsDelivery();
     }
     private boolean ready(){
         var claim=proof.claim();
@@ -34,11 +56,10 @@ public final class Real implements Contract {
         var query=sample.read();
         return ticket.matches(now) && plan.trial() && plan.decision().equals(ticket.run()) &&
             (ticket.collecting()?capture!=null && plan.program().collectsSource():plan.program().harvestsSource()) &&
-            ticket.pin().equals(plan.program().pin()) &&
-            ticket.grant().equals(read.grant()) && ticket.trace().equals(read.context().predecessor()) &&
+            programMatches(plan) && ticket.trace().equals(read.context().predecessor()) &&
             Lookup.sameRun(now,claim.context(),5,now.predecessor()) &&
             Lookup.sameRun(query.context(),read.context(),1,ticket.trace()) && query.context().tick()==now.tick() &&
-            query.intent().equals(read.intent()) && query.grant().equals(read.grant()) &&
+            query.intent().equals(read.intent()) && query.grant().equals(ticket.grant()) &&
             query.subject().equals(read.subject()) && sample.source() && sample.point().equals(ticket.grant().first()) &&
             proof.witness()!=sample && proof.witness().read()==query && sample.equals(proof.witness()) &&
             current.getAsBoolean();

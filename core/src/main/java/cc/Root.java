@@ -11,6 +11,12 @@ import cc.execution.movement.Contract.Report;
 import cc.contract.Tasks;
 import cc.contract.Lookup;
 import cc.contract.Cells;
+import cc.contract.DeliveryProgress;
+import cc.adapter.FileStore;
+import cc.execution.deposit.Contract.TransferConfirmation;
+import cc.execution.deposit.Contract.TransferOutcome;
+import cc.execution.deposit.Contract.TransferReport;
+import cc.execution.deposit.Contract.TransferTicket;
 import cc.contract.Outcomes.*;
 import cc.contract.Ports.*;
 import cc.platform.Lifecycle;
@@ -27,6 +33,9 @@ import static cc.platform.Lifecycle.*;
 final class Root implements App {
     private record Request(List<Component> route,Object input,String operation,Intent structured){}
     private record Entry(Scope scope,Status status){}
+    private enum DeliveryStep {
+        DECLARED, HARVEST, PICKUP_ARMED, PICKUP, DEPOSIT_ARMED, DEPOSIT, RECEIPT, SOURCE_RESERVED
+    }
     private final UUID world;
     private final Host host;
     private final Mode mode;
@@ -740,6 +749,7 @@ final class Root implements App {
         final String operation;
         final Intent command;
         Cells.Claim claim;
+        BoundedDelivery bounded;
         cc.execution.harvest.Contract.Ticket crop;
         cc.execution.harvest.Contract.Report harvested;
         cc.execution.pickup.Contract.Carrier carrier;
@@ -793,12 +803,23 @@ final class Root implements App {
         }
         private Ticket reserveMotion(){
             if(command==null || host!=Host.SERVER || mode!=Mode.PRODUCTION || !"teach".equals(operation)
-                || !Tasks.parameters(command) || !"1".equals(command.arguments().get("quantity"))
-                || !(store instanceof cc.adapter.FileStore files) || !(player instanceof World))return null;
+                || !Tasks.parameters(command) || !(store instanceof FileStore files) || !(player instanceof World))
+                return null;
             var grant=files.lookup(scope,command).orElse(null);
             if(grant==null || !grant.matches(scope,grant.actor(),command) || uncertainMotion.contains(grant.actor()) ||
                 !files.citizens(scope).villagers().equals(List.of(grant.actor())))return null;
-            var candidate=files.policy(grant).flatMap(Cells.Policy::proposal).filter(p->!p.repeatsDelivery());
+            var quantity=command.arguments().get("quantity");
+            var candidate=files.policy(grant).flatMap(Cells.Policy::proposal);
+            if("2".equals(quantity) && files.supportsTwoCellDelivery(grant) && files.eligible(scope,grant.actor())){
+                var program=candidate.filter(Cells.Program::repeatsDelivery).orElseThrow();
+                var demand=new DeliveryProgress.Demand(scope,id,trace,source.epoch(),generation,deadline,grant,
+                    program.pin(),2);
+                bounded=new BoundedDelivery(files,demand);
+                crop=demand.firstTicket();
+                return null;
+            }
+            if(!"1".equals(quantity))return null;
+            candidate=candidate.filter(p->!p.repeatsDelivery());
             if(candidate.filter(p->p.harvestsSource() || p.collectsSource()).isPresent() && files.eligible(scope,grant.actor())){
                 crop=new cc.execution.harvest.Contract.Ticket(scope,id,trace,source.epoch(),generation,deadline,
                     grant,candidate.get().pin());
@@ -939,6 +960,10 @@ final class Root implements App {
             }
         }
         void shutdownMotion(){
+            if(bounded!=null && bounded.started() && phase==Phase.ACTIVE){
+                bounded.stop(Reason.INTERRUPTED);
+                return;
+            }
             if(collecting!=null && phase==Phase.ACTIVE){
                 // No dispatch is outstanding between carrier calls. Preserve the observed origin.
                 cancel(Reason.INTERRUPTED);
@@ -953,6 +978,11 @@ final class Root implements App {
             write(Lifecycle.interrupt(admission.status(),false),1);
         }
         void cancel(Reason why){
+            if(bounded!=null && bounded.started() && phase==Phase.ACTIVE){
+                if(events!=null)events.cancelled(why);
+                bounded.stop(why);
+                return;
+            }
             if(moving!=null){
                 if(events!=null)events.cancelled(why);
                 stopReason=why;
@@ -1043,6 +1073,12 @@ final class Root implements App {
             reply(source,result.message());
         }
         void clockFault(){
+            if(bounded!=null && bounded.started() && phase==Phase.ACTIVE){
+                bounded.holdActor();
+                expected=bounded.repairOffer(admission);
+                fail(Fence.CLOCK);
+                return;
+            }
             if(accepted && (phase==Phase.ACTIVE || phase==Phase.CLEANUP)){
                 // No closing offer exists yet. A live handle may still have acted.
                 var interrupted=Lifecycle.interrupt(current(),true);
@@ -1235,8 +1271,18 @@ final class Root implements App {
                         });
                         return false;
                     }
-                    if(snap.equals(expected)){publish(snap.status());return true;}
+                    if(snap.equals(expected) && snap.status().terminal().isPresent()){
+                        publish(snap.status());return true;
+                    }
                     if(phase!=Phase.FENCED){fail(Fence.STORAGE);return true;}
+                    if(bounded!=null && bounded.started()){
+                        if(bounded.sameOpening(snap) && canRetry()){
+                            expected=bounded.repairOffer(snap);
+                            repair=settlement.save(expected,1).toCompletableFuture();
+                        }
+                        due=tick+READ_RETRY;
+                        return false;
+                    }
                     // Reissue only the exact proposed close, and only over our own committed start.
                     // Never redispatch the route or grant a fresh execution budget.
                     if(depositIntent!=null && snap.equals(pickupIntent) && canRetry()){
@@ -1376,8 +1422,10 @@ final class Root implements App {
             var policy=((cc.adapter.FileStore)store).policy(query.grant());
             if(policy.isPresent()){
                 var configured=policy.get();
-                var support=configured.proposal().filter(Cells.Program::repeatsDelivery).isPresent()
-                    ?Lookup.Support.ABSENT:Lookup.Support.DIRECT;
+                var support=Lookup.Support.DIRECT;
+                if(configured.proposal().filter(Cells.Program::repeatsDelivery).isPresent())
+                    support=bounded!=null && bounded.demand.grant().equals(query.grant()) && query.quantity()==2 &&
+                        bounded.files.supportsTwoCellDelivery(query.grant())?Lookup.Support.BROAD:Lookup.Support.ABSENT;
                 return new Lookup.Input(view,stages.getLast(),catalog.revision(),true,support,
                     Optional.of(new Tasks.Clearance(query,configured)));
             }
@@ -1409,6 +1457,264 @@ final class Root implements App {
                     default -> Answer.LOOKUP_BLOCKED;
                 };
             });
+        }
+        private final class BoundedDelivery {
+            final FileStore files;
+            final DeliveryProgress.Demand demand;
+            private DeliveryStep step;
+            private CompletableFuture<Ack> pending;
+            private DeliveryProgress.Continuation following;
+            private cc.execution.pickup.Contract.Carrier carrier;
+            private cc.execution.pickup.Contract.Ticket collection;
+            private cc.execution.pickup.Real pickup;
+            private TransferTicket transfer;
+            private cc.execution.deposit.Contract.Destination destination;
+            private cc.execution.deposit.Real deposit;
+            private boolean touched;
+            private Reason stop;
+            private long waitForProof;
+
+            BoundedDelivery(FileStore files,DeliveryProgress.Demand demand){
+                this.files=files;this.demand=demand;
+            }
+
+            boolean started(){return step!=null;}
+
+            private boolean authorized(){
+                return valid(source) && accepted && admission==offer && phase==Phase.ACTIVE &&
+                    generation==demand.generation() && tick<deadline-120 && stop==null &&
+                    !uncertainMotion.contains(demand.grant().actor()) && claim!=null && graph.leases.held(claim) &&
+                    claim.plan().trial() && claim.plan().decision().equals(id) && graph.current(claim.plan(),files) &&
+                    files.eligible(scope,demand.grant().actor()) && files.supportsTwoCellDelivery(demand.grant()) &&
+                    files.citizens(scope).villagers().equals(List.of(demand.grant().actor())) &&
+                    files.lookup(scope,command).filter(demand.grant()::equals).isPresent();
+            }
+
+            boolean begin(Context execution){
+                if(!authorized())return false;
+                var read=new Tasks.Read(new Context(scope,demand.epoch(),id,demand.generation(),deadline,
+                    execution.budget(),1,trace,tick,false),source,command,demand.grant());
+                var observed=((World)player).observe(read);
+                if(!(observed instanceof Tasks.Facts facts) || facts.request()!=read ||
+                    facts.mature()!=demand.quantity() || facts.space()<demand.quantity() ||
+                    facts.carrying()<1 || !authorized())return false;
+                await(DeliveryStep.DECLARED,files.declareDelivery(demand,stages));
+                return true;
+            }
+
+            private void await(DeliveryStep boundary,CompletionStage<Ack> write){
+                step=boundary;
+                pending=write.toCompletableFuture();
+            }
+
+            void advance(){
+                if(stop!=null){finishAfterStop();return;}
+                if(tick>=deadline-120){
+                    expired(TimeoutLimit.EXECUTION_WINDOW,pending==null?TimeoutActivity.DISPATCH:
+                        TimeoutActivity.COMPONENT_WAIT,deadline-120);
+                    stop(Reason.BUDGET_EXHAUSTED);
+                    return;
+                }
+                if(!authorized()){stop(Reason.AUTHORITY_DENIED);return;}
+                if(pending!=null){
+                    if(!pending.isDone())return;
+                    var confirmed=pending.join();
+                    pending=null;
+                    accept(confirmed);
+                    return;
+                }
+                switch(step){
+                    case HARVEST -> harvest();
+                    case PICKUP -> pickup.advance(tick).ifPresent(this::picked);
+                    case DEPOSIT -> deposited(deposit.execute(tick));
+                    default -> stop(Reason.STORAGE_UNAVAILABLE);
+                }
+            }
+
+            private int sequence(){
+                return switch(step){
+                    case DECLARED -> 1;
+                    case PICKUP_ARMED -> following==null?1:4;
+                    case DEPOSIT_ARMED -> following==null?2:5;
+                    case RECEIPT -> following==null?2:6;
+                    case SOURCE_RESERVED -> 3;
+                    default -> throw new IllegalStateException("native step has no writer acknowledgement");
+                };
+            }
+
+            private void accept(Ack answer){
+                if(answer==null || !answer.committed() || answer.sequence()!=sequence() ||
+                    !answer.run().equals(id) || !answer.scope().equals(scope) || answer.epoch()!=demand.epoch() ||
+                    answer.generation()!=demand.generation() || answer.revision()!=1 || answer.expectedRevision()!=1){
+                    stop(Reason.STORAGE_UNAVAILABLE);
+                    return;
+                }
+                lastProgress=tick;
+                switch(step){
+                    case DECLARED,SOURCE_RESERVED -> step=DeliveryStep.HARVEST;
+                    case PICKUP_ARMED -> {
+                        var proof=new cc.execution.pickup.Contract.Confirmation(collection,answer);
+                        if(following==null){
+                            if(cc.execution.pickup.Real.authorized(collection,proof))
+                                pickup=new cc.execution.pickup.Real(collection,proof,carrier,this::authorized);
+                        }else pickup=cc.execution.pickup.Real.following(following,collection,proof,carrier,
+                            this::authorized).orElse(null);
+                        if(pickup==null)stop(Reason.STORAGE_UNAVAILABLE);
+                        else step=DeliveryStep.PICKUP;
+                    }
+                    case DEPOSIT_ARMED -> {
+                        var proof=new TransferConfirmation(transfer,answer);
+                        if(!proof.confirms(transfer)){stop(Reason.STORAGE_UNAVAILABLE);return;}
+                        deposit=new cc.execution.deposit.Real(transfer,proof,destination,this::authorized);
+                        step=DeliveryStep.DEPOSIT;
+                    }
+                    case RECEIPT -> {
+                        if(following==null)reserveOtherCell();
+                        else stop(Reason.NONE);
+                    }
+                    default -> throw new IllegalStateException("unexpected delivery acknowledgement");
+                }
+            }
+
+            private UUID operation(){
+                var identity=UUID.randomUUID();
+                if(unavailable(identity))throw new IllegalStateException("reused native operation identity");
+                receipts.add(identity);
+                return identity;
+            }
+
+            private Snapshot armed(Status status){
+                return new Snapshot(scope,demand.epoch(),demand.generation(),1,status);
+            }
+
+            private Status pendingStatus(){
+                return transition(id,trace,Phase.PENDING,List.of(),400,null);
+            }
+
+            private void harvest(){
+                var context=new Context(scope,demand.epoch(),id,demand.generation(),deadline,
+                    new Budget(start,deadline,120),5,stages.get(3).output(),tick,false);
+                var earlier=touched;
+                touched=true;
+                carrier=null;
+                pickup=null;
+                var report=graph.boundedHarvest(context,claim,demand,following,files,(World)player,this::authorized,handle->{
+                    if(carrier!=null)throw new IllegalStateException("duplicate native carrier");
+                    carrier=Objects.requireNonNull(handle);
+                });
+                var outcome=report.outcome();
+                if(outcome==cc.execution.harvest.Contract.Outcome.DENIED)touched=earlier;
+                if(outcome!=cc.execution.harvest.Contract.Outcome.HARVESTED){
+                    if(outcome==cc.execution.harvest.Contract.Outcome.UNCERTAIN)hold(report);
+                    stop(Reason.TARGET_UNAVAILABLE);
+                    return;
+                }
+                var drops=report.change().orElseThrow().drops();
+                if(carrier==null || drops.stream().map(cc.execution.harvest.Contract.Drop::entity)
+                        .anyMatch(Root.this::unavailable)){
+                    hold(report);stop(Reason.INTERRUPTED);return;
+                }
+                for(var drop:drops)receipts.add(drop.entity());
+                var item=drops.stream().filter(drop->drop.item().equals(demand.grant().item())).findFirst().orElseThrow();
+                collection=new cc.execution.pickup.Contract.Ticket(report,operation(),item);
+                if(following==null){
+                    var intent=attach(pendingStatus(),new cc.execution.pickup.Contract.Report(collection,
+                        cc.execution.pickup.Contract.Outcome.ARMED));
+                    await(DeliveryStep.PICKUP_ARMED,Composition.armPickup(files,armed(intent))
+                        .thenApply(cc.execution.pickup.Contract.Confirmation::ack));
+                }else await(DeliveryStep.PICKUP_ARMED,files.armFollowingPickup(following,collection));
+            }
+
+            private void picked(cc.execution.pickup.Contract.Report result){
+                if(result.held()!=1){stop(Reason.INTERRUPTED);return;}
+                transfer=new TransferTicket(result,operation(),following==null?1:4);
+                destination=((World)player).bindDeposit(transfer,source).orElse(null);
+                if(destination==null){stop(Reason.TARGET_UNAVAILABLE);return;}
+                if(following==null){
+                    var intent=attach(pendingStatus(),new TransferReport(transfer,TransferOutcome.ARMED));
+                    await(DeliveryStep.DEPOSIT_ARMED,Composition.armDeposit(files,armed(intent))
+                        .thenApply(TransferConfirmation::ack));
+                }else await(DeliveryStep.DEPOSIT_ARMED,files.armFollowingDeposit(following,transfer));
+            }
+
+            private void deposited(TransferReport result){
+                if(result.delivered()!=1){stop(Reason.INTERRUPTED);return;}
+                await(DeliveryStep.RECEIPT,following==null?files.recordDelivery(demand,result):
+                    files.recordFollowingDeposit(following,result));
+            }
+
+            private void reserveOtherCell(){
+                var grant=demand.grant();
+                var first=grant.first();
+                var other=new Tasks.Point(first.x()+(grant.width()==2?1:0),first.y(),
+                    first.z()+(grant.depth()==2?1:0));
+                following=new DeliveryProgress.Continuation(demand,other,operation());
+                await(DeliveryStep.SOURCE_RESERVED,files.reserveDelivery(following));
+            }
+
+            void holdActor(){
+                if(touched)uncertainMotion.add(demand.grant().actor());
+            }
+
+            boolean sameOpening(Snapshot row){
+                return row.revision()==1 && row.status().phase()==Phase.PENDING &&
+                    row.scope().equals(scope) && row.status().run().equals(id) && row.status().trace().equals(trace) &&
+                    row.epoch()==demand.epoch() && row.generation()==demand.generation();
+            }
+
+            Snapshot repairOffer(Snapshot opening){
+                if(expected!=null){
+                    var state=expected.status();
+                    var clock=state.delivery().flatMap(DeliveryProgress.Recovered::live);
+                    if(clock.isPresent()){
+                        var boundary=clock.orElseThrow();
+                        var reason=state.terminal().orElseThrow().reason();
+                        if(files.liveDelivery(admission,boundary.observedTick(),boundary.settledTick(),reason)
+                            .filter(expected::equals).isPresent())return expected;
+                    }
+                }
+                return files.recoveredDelivery(admission).orElseGet(()->new Snapshot(scope,
+                    demand.epoch()+1,demand.generation()+1,2,Lifecycle.interrupt(opening.status(),!touched)));
+            }
+
+            void stop(Reason reason){
+                if(stop==null){
+                    stop=reason;
+                    waitForProof=Math.min(tick+20,deadline-100);
+                }
+                finishAfterStop();
+            }
+
+            private void finishAfterStop(){
+                if(pending!=null && !pending.isDone() && tick<waitForProof)return;
+                if(tick>deadline){
+                    holdActor();
+                    expected=repairOffer(admission);
+                    fail(Fence.STORAGE);
+                    return;
+                }
+                var closed=files.liveDelivery(admission,tick,Reason.NONE);
+                if(closed.isEmpty()){
+                    holdActor();
+                    var reason=stop==Reason.NONE?Reason.INTERRUPTED:stop;
+                    closed=files.liveDelivery(admission,tick,reason);
+                    if(closed.isEmpty() && touched)closed=files.recoveredDelivery(admission);
+                }
+                phase=Phase.CLOSING;
+                value=null;
+                handoffs++;
+                if(closed.isEmpty()){
+                    if(touched){
+                        expected=repairOffer(admission);
+                        fail(Fence.STORAGE);
+                    }else write(Lifecycle.command(id,trace,stages,deadline-tick,
+                        new CommandReply(Answer.CELL_REFUSED)),1);
+                    return;
+                }
+                expected=closed.orElseThrow();
+                publication=Math.min(tick+100,deadline);
+                ack=files.compareAndSet(scope,expected,1).toCompletableFuture();
+            }
         }
         private boolean harvestAuthorized(){
             if(crop==null || !valid(source) || !accepted || admission!=offer || generation!=crop.generation()
@@ -1626,7 +1932,9 @@ final class Root implements App {
                 }else if(!inventoryRead && result.orElse(null) instanceof Cells.Proof proof &&
                         proof.claim()==claim && graph.leases.held(claim) &&
                         context.tick()==tick && graph.current(claim.plan(),(cc.adapter.FileStore)store)){
-                    if(claim.plan().program().harvestsSource() || claim.plan().program().collectsSource()){
+                    if(bounded!=null && claim.plan().program().repeatsDelivery()){
+                        if(bounded.begin(context))return;
+                    }else if(claim.plan().program().harvestsSource() || claim.plan().program().collectsSource()){
                         if(harvestAuthorized() && harvested==null){
                             harvested=new cc.execution.harvest.Contract.Report(crop,
                                 cc.execution.harvest.Contract.Outcome.UNCERTAIN);
@@ -1726,6 +2034,7 @@ final class Root implements App {
                     return;
                 }
                 if(moving!=null){navigate();return;}
+                if(bounded!=null && bounded.started()){bounded.advance();return;}
                 if(tick>=deadline-120){
                     expired(TimeoutLimit.EXECUTION_WINDOW,waiting==null && collecting==null?TimeoutActivity.DISPATCH:
                         TimeoutActivity.COMPONENT_WAIT,deadline-120);
@@ -1804,7 +2113,9 @@ final class Root implements App {
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);
             }catch(RuntimeException ex){
                 // An invalid or missing reply does not disprove the persisted intent.
-                if(phase==Phase.ACTIVE && depositIntent!=null){
+                if(phase==Phase.ACTIVE && bounded!=null && bounded.started()){
+                    bounded.stop(Reason.ACTION_FAILED);
+                }else if(phase==Phase.ACTIVE && depositIntent!=null){
                     finish(Shell.FAILED,Reason.ACTION_FAILED);
                 }else if(phase==Phase.ACTIVE && collecting!=null){
                     picked=new cc.execution.pickup.Contract.Report(collecting,

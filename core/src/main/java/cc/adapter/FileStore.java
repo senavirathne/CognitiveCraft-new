@@ -34,6 +34,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     public cc.knowledge.artifactstore.Contract catalog(){return Objects.requireNonNull(catalog);}
     private volatile TaskDirectory tasks=TaskDirectory.EMPTY;
     public Optional<Cells.Policy> policy(Tasks.Grant grant){return tasks.policy(grant);}
+    public boolean supportsTwoCellDelivery(Tasks.Grant grant){return tasks.supportsTwoCellDelivery(grant);}
     private Cells.Index methods(){
         var view=published;
         return view==null?new Cells.Index(0,Map.of()):view.methods();
@@ -596,6 +597,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     public Optional<Snapshot> liveDelivery(Snapshot original,long observedTick,long settledTick,Reason reason){
         return deliveryOpening(original).flatMap(open->
             Book.liveRow(open.head(),open.progress(),observedTick,settledTick,reason));
+    }
+    public Optional<Snapshot> liveDelivery(Snapshot original,long settledTick,Reason reason){
+        return deliveryOpening(original).flatMap(open->Book.liveRow(open.head(),open.progress(),
+            Book.latestObservation(open.head(),open.progress()),settledTick,reason));
     }
     private record Change(byte kind,byte[] payload,Snapshot row){}
     private static final class Book {
