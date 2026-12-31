@@ -8,6 +8,13 @@ import cc.contract.Outcomes.Reason;
 import cc.contract.Tasks;
 import cc.contract.Types.*;
 import cc.execution.movement.Learned;
+import cc.execution.movement.BatchRoute;
+import cc.execution.deposit.BatchDeposit;
+import cc.execution.deposit.Contract.TransferChange;
+import cc.execution.deposit.Contract.TransferOutcome;
+import cc.execution.inventoryread.Contract.Slot;
+import cc.execution.inventoryread.Contract.SlotInfo;
+import cc.execution.inventoryread.Contract.Slots;
 import cc.execution.movement.Contract.Outcome;
 import cc.execution.movement.Contract.Position;
 import cc.research.generationrequest.Contract.Fact;
@@ -29,8 +36,12 @@ final class LearnedTrialJournal {
 
     private LearnedTrialJournal() {}
 
-    sealed interface Step permits Arm, Report, Condition {
+    sealed interface Step permits BindPair, Arm, Report, Condition {
         long position();
+    }
+
+    record BindPair(BatchRoute.PairedTrip value) implements Step {
+        @Override public long position() { return value.position(); }
     }
 
     record Arm(LearnedTrial.Action value) implements Step {
@@ -63,11 +74,16 @@ final class LearnedTrialJournal {
             uuid(out, execution.request().run());
             uuid(out, execution.lease());
             switch (step) {
+                case BindPair pair -> {
+                    out.writeByte(7);
+                    writePair(out, pair.value());
+                }
                 case Arm arm -> {
                     var move = arm.value().motion().orElse(null);
                     int part = 1;
                     if (move != null && move.effectReach()) {
-                        if (move.sourceBraking()) part = 6;
+                        if (move.target().adjacentCrop().isPresent()) part = 8;
+                        else if (move.sourceBraking()) part = 6;
                         else part = move.target().purpose() == Learned.Purpose.SOURCE ? 5 : 4;
                     }
                     out.writeByte(part);
@@ -81,7 +97,7 @@ final class LearnedTrialJournal {
                     writeEvidence(out, result.evidence());
                 }
                 case Condition condition -> {
-                    out.writeByte(3);
+                    out.writeByte(sharedFact(condition.value().fact()) ? 9 : 3);
                     writeCondition(out, condition.value());
                 }
             }
@@ -97,14 +113,15 @@ final class LearnedTrialJournal {
             }
             int part = in.readUnsignedByte();
             var result = switch (part) {
-                case 1, 4, 5, 6 -> new Arm(readAction(in, execution, part));
+                case 1, 4, 5, 6, 8 -> new Arm(readAction(in, execution, part));
                 case 2 -> {
                     var pending = state.pending().orElseThrow(() -> new IOException("unarmed learned report"));
                     if (!uuid(in).equals(pending.identity())) throw new IOException("unrelated learned report");
                     long observed = in.readLong();
                     yield new Report(new LearnedTrial.Result(pending, observed, readEvidence(in, state, pending)));
                 }
-                case 3 -> new Condition(readCondition(in, execution));
+                case 3, 9 -> new Condition(readCondition(in, execution, part == 9));
+                case 7 -> new BindPair(readPair(in, execution));
                 default -> throw new IOException("unknown learned operation");
             };
             if (in.read() != -1) throw new IOException("trailing learned operation");
@@ -120,13 +137,8 @@ final class LearnedTrialJournal {
         out.writeBoolean(action.motion().isPresent());
         if (action.motion().isEmpty()) return;
         var move = action.motion().orElseThrow();
-        var target = move.target();
-        if (target.adjacentCrop().isPresent()) throw new IOException("paired source requires a versioned batch arm");
         writeRead(out, move.read());
-        out.writeUTF(target.purpose().name());
-        point(out, target.approach());
-        out.writeLong(target.revision());
-        if (target.crop().isPresent()) state(out, target.crop().orElseThrow());
+        writeTarget(out, move.target());
         out.writeInt(move.precedingAttempts());
         out.writeDouble(move.previousTravel());
     }
@@ -141,18 +153,58 @@ final class LearnedTrialJournal {
         boolean effectReach = part != 1;
         if (in.readBoolean()) {
             var read = readRead(in, execution, observed);
-            var purpose = Learned.Purpose.valueOf(in.readUTF());
-            if (effectReach && purpose != (part == 4 ? Learned.Purpose.DESTINATION : Learned.Purpose.SOURCE)) {
+            var target = readTarget(in, part == 8);
+            if (effectReach && target.purpose() != (part == 4 ? Learned.Purpose.DESTINATION : Learned.Purpose.SOURCE)) {
                 throw new IOException("mismatched learned reach target");
             }
-            var approach = point(in);
-            long revision = in.readLong();
-            var crop = purpose == Learned.Purpose.SOURCE ? Optional.of(state(in)) : Optional.<Cells.State>empty();
-            var target = new Learned.Target(purpose, approach, revision, crop);
             move = Optional.of(new Learned.Intent(execution.executionWindow(), read, target, identity, ordinal,
-                in.readInt(), in.readDouble(), effectReach, part == 6));
+                in.readInt(), in.readDouble(), effectReach, part == 6 || part == 8));
         } else if (effectReach) throw new IOException("missing effect reach intent");
         return new LearnedTrial.Action(ordinal, operation, identity, observed, move);
+    }
+
+    private static void writeTarget(DataOutputStream out, Learned.Target target) throws IOException {
+        out.writeUTF(target.purpose().name());
+        point(out, target.approach());
+        out.writeLong(target.revision());
+        if (target.crop().isPresent()) state(out, target.crop().orElseThrow());
+        if (target.adjacentCrop().isPresent()) {
+            var adjacent = target.adjacentCrop().orElseThrow();
+            point(out, adjacent.point());
+            state(out, adjacent.state());
+        }
+    }
+
+    private static Learned.Target readTarget(DataInputStream in, boolean paired) throws IOException {
+        var purpose = Learned.Purpose.valueOf(in.readUTF());
+        var approach = point(in);
+        long revision = in.readLong();
+        var crop = purpose == Learned.Purpose.SOURCE ? Optional.of(state(in)) : Optional.<Cells.State>empty();
+        var adjacent = paired ? Optional.of(new Learned.AdjacentCrop(point(in), state(in)))
+            : Optional.<Learned.AdjacentCrop>empty();
+        return new Learned.Target(purpose, approach, revision, crop, adjacent);
+    }
+
+    private static void writePair(DataOutputStream out, BatchRoute.PairedTrip pair) throws IOException {
+        var origin = pair.origin();
+        out.writeLong(origin.tick());
+        writeRead(out, pair.request());
+        out.writeDouble(origin.x());
+        out.writeDouble(origin.y());
+        out.writeDouble(origin.z());
+        writeTarget(out, pair.source());
+        writeTarget(out, pair.destination());
+        out.writeInt(pair.actorRoom());
+        out.writeInt(pair.destinationRoom());
+        out.writeInt(pair.instructions());
+    }
+
+    private static BatchRoute.PairedTrip readPair(DataInputStream in, LearnedExecution execution) throws IOException {
+        long tick = in.readLong();
+        var read = readRead(in, execution, tick);
+        var origin = new Position(tick, in.readDouble(), in.readDouble(), in.readDouble());
+        return new BatchRoute.PairedTrip(read, origin, readTarget(in, true), readTarget(in, false),
+            in.readInt(), in.readInt(), in.readInt());
     }
 
     private static void writeEvidence(DataOutputStream out, LearnedTrial.Evidence evidence) throws IOException {
@@ -163,6 +215,11 @@ final class LearnedTrialJournal {
                 point(out, source.point());
                 state(out, source.state());
                 out.writeLong(source.revision());
+            }
+            case LearnedTrial.MissingCrop missing -> {
+                out.writeByte(13);
+                point(out, missing.point());
+                out.writeLong(missing.revision());
             }
             case LearnedTrial.Motion motion -> {
                 var report = motion.report();
@@ -206,6 +263,10 @@ final class LearnedTrialJournal {
                 out.writeByte(10);
                 DepositCodec.write(out, transfer.report());
             }
+            case LearnedTrial.BatchTransfer transfer -> {
+                out.writeByte(14);
+                writeBatchDebit(out, transfer.report());
+            }
             case LearnedTrial.Stopped stopped -> {
                 out.writeByte(7);
                 out.writeUTF(stopped.reason().name());
@@ -220,6 +281,9 @@ final class LearnedTrialJournal {
         int kind = in.readUnsignedByte();
         return switch (kind) {
             case 1 -> new LearnedTrial.Crop(new LearnedTrial.Source(point(in), state(in), in.readLong()));
+            case 13 -> new LearnedTrial.MissingCrop(point(in), in.readLong());
+            case 14 -> new LearnedTrial.BatchTransfer(readBatchDebit(in,
+                state.batchDebit().orElseThrow(() -> new IOException("missing committed batch debit"))));
             case 2, 8, 11, 12 -> {
                 long nativeWaitSince = kind == 12 ? in.readLong() : -1;
                 if (kind == 12 && nativeWaitSince < 0) throw new IOException("missing native owner wait");
@@ -252,6 +316,60 @@ final class LearnedTrialJournal {
         };
     }
 
+    private static void writeBatchDebit(DataOutputStream out, BatchDeposit.Report report) throws IOException {
+        var ticket = report.ticket();
+        out.writeLong(ticket.sequence());
+        out.writeLong(ticket.transfer().pickupSequence());
+        out.writeUTF(report.outcome().name());
+        out.writeBoolean(report.change().isPresent());
+        if (report.change().isEmpty()) return;
+        var change = report.change().orElseThrow();
+        out.writeLong(change.tick());
+        out.writeLong(change.revision());
+        PickupCodec.stock(out, change.actorBefore());
+        PickupCodec.stock(out, change.actorAfter());
+        writeSlots(out, change.chestBefore());
+        writeSlots(out, change.chestAfter());
+    }
+
+    private static BatchDeposit.Report readBatchDebit(DataInputStream in, BatchDeposit.Ticket ticket) throws IOException {
+        if (in.readLong() != ticket.sequence() || in.readLong() != ticket.transfer().pickupSequence()) {
+            throw new IOException("unrelated batch debit sequence");
+        }
+        var outcome = TransferOutcome.valueOf(in.readUTF());
+        var change = in.readBoolean() ? Optional.of(new TransferChange(ticket.transfer(),
+            in.readLong(), in.readLong(), PickupCodec.stock(in), PickupCodec.stock(in), readSlots(in), readSlots(in)))
+            : Optional.<TransferChange>empty();
+        return new BatchDeposit.Report(ticket, outcome, change);
+    }
+
+    private static void writeSlots(DataOutputStream out, Slots slots) throws IOException {
+        out.writeInt(slots.ordered().size());
+        for (var slot : slots.ordered()) {
+            out.writeUTF(slot.stack().item());
+            out.writeInt(slot.stack().count());
+            out.writeBoolean(slot.acceptsItem());
+            out.writeInt(slot.stackLimit());
+        }
+    }
+
+    private static Slots readSlots(DataInputStream in) throws IOException {
+        int count = in.readInt();
+        if (count < 1 || count > cc.execution.inventoryread.Contract.DESTINATION_SLOTS) {
+            throw new IOException("batch destination slot count");
+        }
+        var slots = new ArrayList<SlotInfo>(count);
+        for (int i = 0; i < count; i++) {
+            slots.add(new SlotInfo(new Slot(in.readUTF(), in.readInt()), in.readBoolean(), in.readInt()));
+        }
+        return new Slots(slots);
+    }
+
+    private static boolean sharedFact(Fact fact) {
+        return fact == Fact.SOURCE_APPROACH_REQUIRED || fact == Fact.PICKUP_APPROACH_REQUIRED
+            || fact == Fact.CREDITED_STOCK_ON_TRIP;
+    }
+
     private static <T> T required(T value) throws IOException {
         if (value == null) throw new IOException("missing learned evidence");
         return value;
@@ -261,6 +379,7 @@ final class LearnedTrialJournal {
         out.writeInt(condition.ordinal());
         out.writeUTF(condition.fact().name());
         out.writeLong(condition.observed());
+        if (condition.contactedDrop().isPresent()) uuid(out, condition.contactedDrop().orElseThrow());
         if (condition.space().isEmpty()) return;
         var space = condition.space().orElseThrow();
         writeRead(out, space.request());
@@ -272,13 +391,16 @@ final class LearnedTrialJournal {
         out.writeInt(space.destinationSquared());
     }
 
-    private static LearnedTrial.Condition readCondition(DataInputStream in, LearnedExecution execution) throws IOException {
+    private static LearnedTrial.Condition readCondition(DataInputStream in, LearnedExecution execution, boolean shared)
+            throws IOException {
         int ordinal = in.readInt();
         var fact = Fact.valueOf(in.readUTF());
+        if (shared != sharedFact(fact)) throw new IOException("mismatched condition format");
         long observed = in.readLong();
+        var contactedDrop = fact == Fact.PICKUP_APPROACH_REQUIRED ? Optional.of(uuid(in)) : Optional.<UUID>empty();
         var space = fact == Fact.SPACE ? Optional.of(new Tasks.Facts(readRead(in, execution, observed), in.readLong(),
             observed, in.readInt(), in.readInt(), in.readInt(), in.readInt(), in.readInt())) : Optional.<Tasks.Facts>empty();
-        return new LearnedTrial.Condition(ordinal, fact, observed, space);
+        return new LearnedTrial.Condition(ordinal, fact, observed, space, contactedDrop);
     }
 
     private static void writeRead(DataOutputStream out, Tasks.Read read) throws IOException {

@@ -3,6 +3,7 @@ package cc.adapter;
 import cc.contract.Tasks.*;
 import cc.contract.Cells;
 import cc.contract.Types.*;
+import cc.research.generationrequest.Contract.Format;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -17,7 +18,8 @@ final class TaskDirectory implements Directory {
     static final TaskDirectory EMPTY = new TaskDirectory(Map.of(), Map.of(), Set.of(), Map.of());
     private final Map<Grant,Cells.Policy> policies;
     private final Set<Grant> nativeDeliveries;
-    private final Map<Grant,Integer> learningTrials;
+    private record LearningTrial(int quantity, Format format) {}
+    private final Map<Grant,LearningTrial> learningTrials;
     Optional<Cells.Policy> policy(Grant grant){return Optional.ofNullable(policies.get(grant));}
     boolean supportsTwoCellDelivery(Grant grant){return nativeDeliveries.contains(grant);}
 
@@ -26,11 +28,16 @@ final class TaskDirectory implements Directory {
     }
 
     boolean permitsLearningTrial(Grant grant, int quantity) {
-        return Objects.equals(learningTrials.get(grant), quantity);
+        var trial = learningTrials.get(grant);
+        return trial != null && trial.quantity() == quantity;
+    }
+
+    Optional<Format> learningFormat(Grant grant) {
+        return Optional.ofNullable(learningTrials.get(grant)).map(LearningTrial::format);
     }
 
     private TaskDirectory(Map<Address,Grant> rows, Map<Grant,Cells.Policy> rules, Set<Grant> deliveries,
-                          Map<Grant,Integer> learningTrials) {
+                          Map<Grant,LearningTrial> learningTrials) {
         this.learningTrials = Map.copyOf(learningTrials);
         policies=Map.copyOf(rules);
         nativeDeliveries=Set.copyOf(deliveries);
@@ -55,7 +62,7 @@ final class TaskDirectory implements Directory {
             var rules=new HashMap<Grant,Cells.Policy>();
             var kinds=new HashMap<String,String>();
             var deliveries=new HashSet<Grant>();
-            var learningTrials = new HashMap<Grant,Integer>();
+            var learningTrials = new HashMap<Grant,LearningTrial>();
             var lines=new String(data,StandardCharsets.US_ASCII).lines().iterator();
             while(lines.hasNext()){
                 var v=lines.next().split(" ",-1);
@@ -65,7 +72,8 @@ final class TaskDirectory implements Directory {
                 boolean inventory=v[0].equals("v6");
                 boolean deposit=v[0].equals("v7");
                 boolean nativeDelivery=v[0].equals("v9");
-                boolean quantityTrial = v[0].equals("v11");
+                boolean sharedTrial = v[0].equals("v12");
+                boolean quantityTrial = v[0].equals("v11") || sharedTrial;
                 boolean learning = quantityTrial || v[0].equals("v10");
                 boolean boundedDelivery=nativeDelivery || v[0].equals("v8");
                 boolean transfers=deposit || boundedDelivery;
@@ -73,7 +81,8 @@ final class TaskDirectory implements Directory {
                 boolean validShape = v[0].equals("v1") && v.length == 18
                     || cell && v.length >= 19 && v.length <= 23
                     || learning && (quantityTrial ? v.length == 20 && v[19].matches("[1-8]") : v.length == 19)
-                        && v[18].equals("wheat-delivery-v1");
+                        && v[18].equals(sharedTrial ? "wheat-delivery-v2" : "wheat-delivery-v1")
+                        && (!sharedTrial || v[19].equals("2"));
                 if (!validShape || !v[1].equals(world.toString())) return EMPTY;
                 var grant=new Grant(world,UUID.fromString(v[2]),UUID.fromString(v[3]),v[4],v[5],v[6],v[7],v[8],
                     point(v,9),Integer.parseInt(v[12]),Integer.parseInt(v[13]),v[14],point(v,15));
@@ -106,7 +115,8 @@ final class TaskDirectory implements Directory {
                         || Cells.inside(grant, grant.target())) return EMPTY;
                     int trialQuantity = quantityTrial ? Integer.parseInt(v[19]) : 2;
                     if (quantityTrial && trialQuantity > grant.width() * grant.depth()) return EMPTY;
-                    learningTrials.put(grant, trialQuantity);
+                    var format = sharedTrial ? Format.SHARED_TRIP : Format.SEQUENTIAL;
+                    learningTrials.put(grant, new LearningTrial(trialQuantity, format));
                 }
             }
             return new TaskDirectory(entries, rules, deliveries, learningTrials);

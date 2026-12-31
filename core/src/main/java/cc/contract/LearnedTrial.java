@@ -8,10 +8,13 @@ import cc.execution.deposit.Contract.TransferReport;
 import cc.execution.deposit.Contract.TransferTicket;
 import cc.execution.deposit.Contract.TransferOutcome;
 import cc.execution.deposit.LearnedDeposit;
+import cc.execution.deposit.BatchDeposit;
 import cc.execution.inventoryread.Contract.Stock;
 import cc.execution.movement.Learned;
+import cc.execution.movement.BatchRoute;
 import cc.research.generationrequest.Contract.Candidate;
 import cc.research.generationrequest.Contract.Fact;
+import cc.research.generationrequest.Contract.Format;
 import cc.research.generationrequest.Contract.Operation;
 import cc.research.generationrequest.OrderedCursor;
 import java.util.ArrayList;
@@ -56,8 +59,15 @@ public final class LearnedTrial {
         public long position() { return 10L + 2L * ordinal; }
     }
 
-    public sealed interface Evidence permits Crop, Motion, Harvest, Pickup, Inventory, Transfer, LearnedTransfer, Stopped {}
+    public sealed interface Evidence permits Crop, MissingCrop, Motion, Harvest, Pickup, Inventory, Transfer,
+        LearnedTransfer, BatchTransfer, Stopped {}
     public record Crop(Source source) implements Evidence {}
+    public record MissingCrop(Point point, long revision) implements Evidence {
+        public MissingCrop {
+            Objects.requireNonNull(point);
+            if (revision < 0) throw new IllegalArgumentException("missing crop revision");
+        }
+    }
     public record Motion(Learned.Report report) implements Evidence {}
     public record Harvest(cc.execution.harvest.Contract.Report report) implements Evidence {}
     public record Pickup(cc.execution.pickup.Contract.Report report) implements Evidence {}
@@ -71,6 +81,7 @@ public final class LearnedTrial {
     }
     public record Transfer(TransferReport report) implements Evidence {}
     public record LearnedTransfer(LearnedDeposit.Report report) implements Evidence {}
+    public record BatchTransfer(BatchDeposit.Report report) implements Evidence {}
     public record Stopped(Reason reason, boolean uncertain) implements Evidence {
         public Stopped {
             if (reason == null || reason == Reason.NONE) throw new IllegalArgumentException("missing stop reason");
@@ -86,11 +97,18 @@ public final class LearnedTrial {
         public long position() { return action.position() + 1; }
     }
 
-    public record Condition(int ordinal, Fact fact, long observed, Optional<Tasks.Facts> space) {
+    public record Condition(int ordinal, Fact fact, long observed, Optional<Tasks.Facts> space,
+                            Optional<UUID> contactedDrop) {
+        public Condition(int ordinal, Fact fact, long observed, Optional<Tasks.Facts> space) {
+            this(ordinal, fact, observed, space, Optional.empty());
+        }
+
         public Condition {
             Objects.requireNonNull(fact);
             Objects.requireNonNull(space);
-            if (ordinal < 1 || ordinal > 256 || observed < 0 || space.isPresent() != (fact == Fact.SPACE)) {
+            Objects.requireNonNull(contactedDrop);
+            if (ordinal < 1 || ordinal > 256 || observed < 0 || space.isPresent() != (fact == Fact.SPACE)
+                || contactedDrop.isPresent() != (fact == Fact.PICKUP_APPROACH_REQUIRED)) {
                 throw new IllegalArgumentException("ordered condition");
             }
         }
@@ -100,6 +118,12 @@ public final class LearnedTrial {
 
     private final LearnedExecution execution;
     private final OrderedCursor cursor;
+    private final BatchDeposit batch;
+    private final int sharedInstructionBound;
+    private BatchRoute.PairedTrip route;
+    private int examined;
+    private UUID readyDrop;
+    private Inventory batchInventory;
     private final Set<UUID> identities = new HashSet<>();
     private final Set<Point> harvestedCells = new HashSet<>();
     private final List<TransferReport> transfers = new ArrayList<>();
@@ -128,7 +152,18 @@ public final class LearnedTrial {
         }
         this.execution = execution;
         var request = execution.request();
-        cursor = new OrderedCursor(verified.program(), request.quantity());
+        if (verified.format() == Format.SHARED_TRIP) {
+            if (!(execution instanceof Learning.Trial) || request.quantity() != 2) {
+                throw new IllegalArgumentException("shared trip requires the authorized two-place trial");
+            }
+            batch = new BatchDeposit(execution);
+            sharedInstructionBound = cc.research.irvalidation.Real.sharedInstructionBound(verified.program(), request.quantity());
+            cursor = new OrderedCursor(verified.program(), request.quantity(), batch::held);
+        } else {
+            batch = null;
+            sharedInstructionBound = 0;
+            cursor = new OrderedCursor(verified.program(), request.quantity());
+        }
         latest = activeObservation = execution.observed();
         identities.addAll(List.of(request.run(), request.trace(), execution.lease(), execution.proof()));
     }
@@ -149,6 +184,28 @@ public final class LearnedTrial {
     public double travel() { return travel; }
     public long latest() { return latest; }
     public boolean delivered() { return creditedTransfers.size() == execution.request().quantity(); }
+    public boolean sharedTrip() { return batch != null; }
+    public int sharedInstructionBound() { return sharedInstructionBound; }
+    public Optional<BatchRoute.PairedTrip> route() { return Optional.ofNullable(route); }
+    public Optional<BatchDeposit.Ticket> batchDebit() { return batch == null ? Optional.empty() : batch.pending(); }
+
+    public Optional<Point> nextPairedSource() {
+        if (route == null || examined >= 2) return Optional.empty();
+        var source = route.source();
+        return Optional.of(examined == 0 ? source.approach() : source.adjacentCrop().orElseThrow().point());
+    }
+
+    public boolean permits(BatchRoute.PairedTrip trip) {
+        long observed = trip.request().context().tick();
+        return batch != null && route == null && ready(observed) && trip.instructions() == sharedInstructionBound
+            && matches(trip.request(), observed) && execution.lease().equals(trip.request().context().predecessor());
+    }
+
+    public void bind(BatchRoute.PairedTrip trip) {
+        if (!permits(trip)) throw new IllegalArgumentException("unrelated paired trip");
+        route = trip;
+        latest = activeObservation = trip.request().context().tick();
+    }
 
     public DeliveryProgress.Recovered projection(long settled, Reason reason) {
         if (settled < latest || settled > execution.executionWindow().cutoff() || delivered() != (reason == Reason.NONE)
@@ -173,16 +230,19 @@ public final class LearnedTrial {
     }
 
     public boolean permits(Action action) {
-        if (!ready(action.observed()) || !(next() instanceof OrderedCursor.Command node)
+        if (!ready(action.observed()) || batch != null && route == null
+            || !(next() instanceof OrderedCursor.Command node)
             || node.ordinal() != action.ordinal() || node.operation() != action.operation()
             || identities.contains(action.identity()) || effect(action.operation()) && attempts >= MAX_ACTIONS) {
             return false;
         }
+        if (batch != null) return permitsShared(action);
         return switch (action.operation()) {
             case OBSERVE -> harvested == null && collected == null;
             case WALK_SOURCE -> permitsMotion(action) && harvested == null && collected == null
                 && (selected == null || selected.point().equals(action.motion().orElseThrow().target().approach()));
             case WALK_DESTINATION -> permitsMotion(action) && collected != null;
+            case WALK_PICKUP -> false;
             case HARVEST -> observedRipe && selected != null && selected.point().equals(reachedSource)
                 && harvested == null && collected == null && !harvestedCells.contains(selected.point());
             case PICKUP -> harvested != null && collected == null;
@@ -191,12 +251,30 @@ public final class LearnedTrial {
         };
     }
 
+    private boolean permitsShared(Action action) {
+        return switch (action.operation()) {
+            case OBSERVE -> harvested == null && selected == null && nextPairedSource().isPresent();
+            case WALK_SOURCE -> selected != null && reachedSource == null && !reachedDestination && harvested == null
+                && permitsMotion(action) && route.source().equals(action.motion().orElseThrow().target());
+            case WALK_DESTINATION -> batch.held() > 0 && !reachedDestination && permitsMotion(action)
+                && route.destination().equals(action.motion().orElseThrow().target());
+            case HARVEST -> observedRipe && selected != null && reachedSource != null && !reachedDestination
+                && harvested == null && !harvestedCells.contains(selected.point());
+            case PICKUP -> harvested != null && readyDrop != null && reachedSource != null && !reachedDestination;
+            case INVENTORY -> reachedDestination && batch.held() > 0;
+            case TRANSFER -> reachedDestination && inventoried && batchInventory != null
+                && batch.corroborates(batchInventory.actor(), batchInventory.revision(), action.observed());
+            case WALK_PICKUP -> false;
+        };
+    }
+
     private boolean permitsMotion(Action action) {
         var intent = action.motion().orElseThrow();
-        return intent.target().adjacentCrop().isEmpty()
+        return (batch != null || intent.target().adjacentCrop().isEmpty())
             && intent.executionWindow().equals(execution.executionWindow()) && intent.precedingAttempts() == attempts
             && Double.compare(intent.previousTravel(), travel) == 0
-            && (execution instanceof Learning.Trial || boundWork(intent.read()));
+            && (batch != null ? execution.lease().equals(intent.read().context().predecessor())
+                : execution instanceof Learning.Trial || boundWork(intent.read()));
     }
 
     private static boolean effect(Operation operation) {
@@ -205,6 +283,10 @@ public final class LearnedTrial {
 
     public void arm(Action action) {
         if (!permits(action)) throw new IllegalArgumentException("ordered action refused");
+        if (batch != null && action.operation() == Operation.TRANSFER) {
+            batch.arm(batchInventory.actor(), batchInventory.revision(), action.observed(), action.position(),
+                action.identity()).orElseThrow(() -> new IllegalArgumentException("unbound shared debit"));
+        }
         identities.add(action.identity());
         if (effect(action.operation())) attempts++;
         latest = activeObservation = action.observed();
@@ -219,24 +301,49 @@ public final class LearnedTrial {
         var evidence = result.evidence();
         if (evidence instanceof Stopped) return true;
         return switch (pending.operation()) {
-            case OBSERVE -> evidence instanceof Crop crop && valid(crop.source());
+            case OBSERVE -> evidence instanceof Crop crop && valid(crop.source())
+                || evidence instanceof MissingCrop missing && validMissing(missing);
             case WALK_SOURCE, WALK_DESTINATION -> evidence instanceof Motion motion
                 && motion.report().intent().equals(pending.motion().orElseThrow())
                 && motion.report().observedBy(result.observed());
+            case WALK_PICKUP -> false;
             case HARVEST -> evidence instanceof Harvest harvest && valid(harvest, result.observed());
             case PICKUP -> evidence instanceof Pickup pickup && valid(pickup, result.observed());
             case INVENTORY -> evidence instanceof Inventory read && valid(read, result.observed());
-            case TRANSFER -> stockWitness == null
-                ? evidence instanceof Transfer transfer && valid(transfer, result.observed())
-                : evidence instanceof LearnedTransfer learned && valid(learned, result.observed());
+            case TRANSFER -> validTransfer(evidence, result.observed());
         };
     }
 
+    private boolean validMissing(MissingCrop missing) {
+        return nextPairedSource().filter(missing.point()::equals).isPresent()
+            && missing.revision() >= route.source().revision();
+    }
+
+    private boolean validTransfer(Evidence evidence, long observed) {
+        if (batch != null) {
+            return evidence instanceof BatchTransfer transfer
+                && batch.pending().filter(transfer.report().ticket()::equals).isPresent()
+                && transfer.report().change().map(change -> change.tick() >= pending.observed() && change.tick() <= observed)
+                    .orElse(true);
+        }
+        return stockWitness == null ? evidence instanceof Transfer transfer && valid(transfer, observed)
+            : evidence instanceof LearnedTransfer learned && valid(learned, observed);
+    }
+
     private boolean valid(Source source) {
+        if (batch != null) {
+            return source != null && nextPairedSource().filter(source.point()::equals).isPresent()
+                && source.revision() >= route.source().revision() && plannedState(source.point()).equals(source.state());
+        }
         var grant = execution.request().grant();
         return source != null && Cells.inside(grant, source.point()) && source.state().block().equals(grant.crop())
             && !harvestedCells.contains(source.point()) && (reachedSource == null || reachedSource.equals(source.point()))
             && (selected == null || selected.point().equals(source.point()));
+    }
+
+    private Cells.State plannedState(Point point) {
+        var source = route.source();
+        return source.approach().equals(point) ? source.crop().orElseThrow() : source.adjacentCrop().orElseThrow().state();
     }
 
     private boolean valid(Harvest measurement, long observed) {
@@ -262,10 +369,13 @@ public final class LearnedTrial {
     private boolean valid(Pickup measurement, long observed) {
         var report = measurement.report();
         return report.ticket().origin().equals(harvested) && report.ticket().operation().equals(pending.identity())
-            && report.change().map(change -> change.tick() >= pending.observed() && change.tick() <= observed).orElse(true);
+            && report.change().map(change -> change.tick() >= pending.observed() && change.tick() <= observed).orElse(true)
+            && (batch == null || report.ticket().source().entity().equals(readyDrop)
+                && (report.held() == 0 || batch.permitsPickup(report, pending.position())));
     }
 
     private boolean valid(Inventory read, long observed) {
+        if (batch != null) return read.scoped() && batch.corroborates(read.actor(), read.revision(), observed);
         if (read.revision() < collected.ticket().origin().change().orElseThrow().revision()) return false;
         return read.scoped()
             ? collected.ticket().live(observed) && LearnedDeposit.preservesCredit(collected, read.actor())
@@ -287,8 +397,14 @@ public final class LearnedTrial {
     }
 
     public boolean permits(Condition condition) {
-        if (!ready(condition.observed()) || !(next() instanceof OrderedCursor.Condition next)
+        if (!ready(condition.observed()) || batch != null && route == null
+            || !(next() instanceof OrderedCursor.Condition next)
             || next.ordinal() != condition.ordinal() || next.guard().condition() != condition.fact()) return false;
+        if (condition.fact() == Fact.PICKUP_APPROACH_REQUIRED) {
+            return batch != null && harvested != null && harvested.change().orElseThrow().drops().stream()
+                .filter(drop -> drop.item().equals(execution.request().grant().item())).findFirst()
+                .filter(drop -> condition.contactedDrop().filter(drop.entity()::equals).isPresent()).isPresent();
+        }
         return condition.space().map(proof -> matches(proof.request(), condition.observed())).orElse(true);
     }
 
@@ -311,8 +427,14 @@ public final class LearnedTrial {
         if (!permits(condition)) throw new IllegalArgumentException("ordered condition refused");
         boolean holds = switch (condition.fact()) {
             case MATURE -> observedRipe;
-            case HOLDING -> inventoried && collected != null;
+            case HOLDING -> inventoried && (batch == null ? collected != null : batch.held() > 0);
             case SPACE -> condition.space().orElseThrow().space() > 0;
+            case SOURCE_APPROACH_REQUIRED -> reachedSource == null;
+            case PICKUP_APPROACH_REQUIRED -> {
+                readyDrop = condition.contactedDrop().orElseThrow();
+                yield false;
+            }
+            case CREDITED_STOCK_ON_TRIP -> batch.held() > 0;
         };
         latest = activeObservation = condition.observed();
         cursor.observe((OrderedCursor.Condition) next(), holds);
@@ -327,16 +449,27 @@ public final class LearnedTrial {
             case Crop crop -> {
                 selected = crop.source();
                 observedRipe = true;
+                if (batch != null) examined++;
+            }
+            case MissingCrop missing -> {
+                examined++;
+                selected = null;
+                observedRipe = false;
             }
             case Motion motion -> moved(motion.report());
             case Harvest harvest -> harvested(harvest.report());
             case Pickup pickup -> {
-                collected(pickup.report());
-                pickupPosition = result.action().position();
+                if (batch == null) {
+                    collected(pickup.report());
+                    pickupPosition = result.action().position();
+                } else {
+                    pickedForBatch(pickup.report(), result.action().position());
+                }
             }
             case Inventory observation -> {
                 inventoried = true;
-                stockWitness = observation.scoped()
+                if (batch != null) batchInventory = observation;
+                else stockWitness = observation.scoped()
                     ? new LearnedDeposit.Witness(collected, observation.actor(), observation.revision(), latest) : null;
             }
             case Transfer transfer -> {
@@ -345,6 +478,11 @@ public final class LearnedTrial {
                 transferred(report.ticket(), report.outcome());
             }
             case LearnedTransfer transfer -> transferred(transfer.report().ticket().transfer(), transfer.report().outcome());
+            case BatchTransfer transfer -> {
+                batch.resolved(transfer.report());
+                transferred(transfer.report().ticket().transfer(), transfer.report().outcome());
+                batchInventory = null;
+            }
             case Stopped stop -> stopped = stop;
         }
         if (stopped == null) cursor.complete((OrderedCursor.Command) next());
@@ -372,6 +510,19 @@ public final class LearnedTrial {
         }
         harvested = report;
         observedRipe = false;
+    }
+
+    private void pickedForBatch(cc.execution.pickup.Contract.Report report, long position) {
+        if (report.held() != 1) {
+            fail(report.outcome() == cc.execution.pickup.Contract.Outcome.UNCERTAIN);
+            return;
+        }
+        batch.picked(report, position);
+        readyDrop = null;
+        harvested = null;
+        selected = null;
+        inventoried = false;
+        batchInventory = null;
     }
 
     private void collected(cc.execution.pickup.Contract.Report report) {

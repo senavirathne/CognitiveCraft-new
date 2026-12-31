@@ -65,6 +65,8 @@ public record LearnedArtifact(Lookup.Key key, UUID firstTrial, UUID checkedProof
                     dependencies.add("quantity repeat");
                     collect(repeat.body(), dependencies);
                 }
+                case cc.research.generationrequest.Contract.TripRepeat repeat ->
+                    throw new IllegalArgumentException("shared-trip trial cannot be admitted");
                 case Guard guard -> {
                     dependencies.add("guard " + guard.condition().name());
                     collect(guard.body(), dependencies);

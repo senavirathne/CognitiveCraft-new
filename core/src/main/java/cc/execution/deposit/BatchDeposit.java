@@ -44,25 +44,28 @@ public final class BatchDeposit {
     public int held() { return held.size(); }
     public int delivered() { return delivered; }
 
-    public void picked(cc.execution.pickup.Contract.Report pickup, long at) {
+    public boolean permitsPickup(cc.execution.pickup.Contract.Report pickup, long at) {
         if (stopped || pending != null || at <= sequence || at == Long.MAX_VALUE || pickup.held() != 1
-            || held.size() + delivered >= execution.request().quantity()) {
-            throw new IllegalArgumentException("unexpected batch pickup");
-        }
+            || held.size() + delivered >= execution.request().quantity()) return false;
         var ticket = pickup.ticket();
         var harvest = ticket.origin();
         var origin = harvest.ticket();
         var sampled = harvest.change().orElseThrow();
         var change = pickup.change().orElseThrow();
         var cell = origin.grant().first();
-        if (!sameSource(origin) || sources.contains(cell) || identities.contains(ticket.operation())
-            || sampled.drops().stream().anyMatch(drop -> identities.contains(drop.entity()))
-            || sampled.tick() < observed || change.tick() >= execution.workEnd()
-            || sampled.revision() < revision
-            || stock != null && !LearnedDeposit.sameItemStock(stock, change.before(), origin.grant().item())) {
-            throw new IllegalArgumentException("unverified batch pickup");
-        }
-        sources.add(cell);
+        return sameSource(origin) && !sources.contains(cell) && !identities.contains(ticket.operation())
+            && sampled.drops().stream().noneMatch(drop -> identities.contains(drop.entity()))
+            && sampled.tick() >= observed && change.tick() < execution.workEnd() && sampled.revision() >= revision
+            && (stock == null || LearnedDeposit.sameItemStock(stock, change.before(), origin.grant().item()));
+    }
+
+    public void picked(cc.execution.pickup.Contract.Report pickup, long at) {
+        if (!permitsPickup(pickup, at)) throw new IllegalArgumentException("unverified batch pickup");
+        var ticket = pickup.ticket();
+        var harvest = ticket.origin();
+        var sampled = harvest.change().orElseThrow();
+        var change = pickup.change().orElseThrow();
+        sources.add(harvest.ticket().grant().first());
         sampled.drops().forEach(drop -> identities.add(drop.entity()));
         identities.add(ticket.operation());
         held.put(ticket.operation(), new Credit(pickup, at));
@@ -85,12 +88,16 @@ public final class BatchDeposit {
             && origin.deadline() == execution.executionWindow().cutoff();
     }
 
+    public boolean corroborates(Stock current, long nativeRevision, long tick) {
+        return !stopped && pending == null && !held.isEmpty() && tick >= observed && tick < execution.workEnd()
+            && nativeRevision >= revision && LearnedDeposit.sameItemStock(stock, current, execution.request().grant().item());
+    }
+
+    public Optional<Ticket> pending() { return Optional.ofNullable(pending); }
+
     public Optional<Ticket> arm(Stock current, long nativeRevision, long tick, long at, UUID operation) {
-        if (stopped || pending != null || held.isEmpty() || identities.contains(operation) || at <= sequence
-            || at == Long.MAX_VALUE || tick < observed || tick >= execution.workEnd() || nativeRevision < revision
-            || !LearnedDeposit.sameItemStock(stock, current, execution.request().grant().item())) {
-            return Optional.empty();
-        }
+        if (identities.contains(operation) || at <= sequence || at == Long.MAX_VALUE
+            || !corroborates(current, nativeRevision, tick)) return Optional.empty();
         var oldest = held.firstEntry().getValue();
         var transfer = new TransferTicket(oldest.pickup(), operation, oldest.sequence());
         pending = new Ticket(transfer, current, nativeRevision, tick, at);

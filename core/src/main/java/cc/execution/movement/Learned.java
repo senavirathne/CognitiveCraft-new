@@ -349,6 +349,13 @@ public final class Learned {
         return managed == null || managed.arrivalHeld();
     }
 
+    public Optional<Position> retainedPosition(long tick) {
+        if (managed == null || !managed.arrivalHeld()) return Optional.empty();
+        var position = managed.position(tick);
+        return position != null && position.tick() == tick && intent.settled(position)
+            ? Optional.of(position) : Optional.empty();
+    }
+
     public void releaseReservation() {
         if (managed != null) managed.release();
     }

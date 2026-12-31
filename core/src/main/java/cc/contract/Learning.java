@@ -1,5 +1,7 @@
 package cc.contract;
 
+import cc.research.generationrequest.Contract.Format;
+
 import cc.contract.Types.Ack;
 import cc.contract.Types.Mode;
 import cc.contract.Types.Scope;
@@ -192,10 +194,16 @@ public final class Learning {
     }
 
     public record Call(Activation window, UUID id, int number, long observed, int inputBytes,
-                       String inputDigest, Optional<Rejection> rejected) {
+                       String inputDigest, Optional<Rejection> rejected, Format format) {
+        public Call(Activation window, UUID id, int number, long observed, int inputBytes,
+                    String inputDigest, Optional<Rejection> rejected) {
+            this(window, id, number, observed, inputBytes, inputDigest, rejected, Format.SEQUENTIAL);
+        }
+
         public Call {
             Objects.requireNonNull(id);
             Objects.requireNonNull(rejected);
+            Objects.requireNonNull(format);
             if (window.preparation().stage() != Stage.LEARN || (number != 1 && number != 2)
                 || observed < window.entry() || observed > window.cutoff() || inputBytes < 1 || inputBytes > 8_192
                 || !inputDigest.matches("[0-9a-f]{64}") || rejected.isPresent() != (number == 2)

@@ -1,5 +1,7 @@
 package cc.adapter;
 
+import cc.research.generationrequest.Contract.Format;
+
 import cc.platform.Lifecycle.AdmissionStore;
 import cc.platform.Recorder;
 import cc.contract.Types.*;
@@ -14,6 +16,7 @@ import cc.contract.DeliveryProgress.Continuation;
 import cc.contract.DeliveryProgress.Demand;
 import cc.execution.deposit.Contract.TransferReport;
 import cc.execution.deposit.Contract.TransferTicket;
+import cc.execution.movement.BatchRoute;
 import cc.contract.Tasks;
 import cc.contract.Outcomes.*;
 import cc.platform.Lifecycle;
@@ -45,8 +48,18 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return tasks.permitsLearning(grant);
     }
 
+    public Optional<Format> learningFormat(Tasks.Grant grant) {
+        return tasks.learningFormat(grant);
+    }
+
     public boolean permitsLearningTrial(LearnedExecution.Request request) {
         return tasks.permitsLearningTrial(request.grant(), request.quantity());
+    }
+
+    public boolean permitsLearningTrial(LearnedExecution.Request request, Format format) {
+        var current = tasks;
+        return current.learningFormat(request.grant()).filter(format::equals).isPresent()
+            && current.permitsLearningTrial(request.grant(), request.quantity());
     }
     private Cells.Index methods(){
         var view=published;
@@ -804,7 +817,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var source = new LearningEvent(prepared.preparation(), prepared).encode();
             var bytes = new ByteArrayOutputStream();
             try (var out = new DataOutputStream(bytes)) {
-                out.writeInt(1);
+                out.writeInt(call.format() == Format.SEQUENTIAL ? 1 : 2);
+                if (call.format() == Format.SHARED_TRIP) out.writeUTF("shared-trip");
                 out.writeInt(source.length);
                 out.write(source);
                 uuid(out, call.id());
@@ -824,7 +838,14 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
 
         static CallEvent decode(byte[] bytes) throws IOException {
             try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
-                if (in.readInt() != 1) throw new UnsupportedOperationException("model intent version");
+                var format = switch (in.readInt()) {
+                    case 1 -> Format.SEQUENTIAL;
+                    case 2 -> {
+                        if (!"shared-trip".equals(in.readUTF())) throw new IOException("unrecognized procedure format");
+                        yield Format.SHARED_TRIP;
+                    }
+                    default -> throw new UnsupportedOperationException("model intent version");
+                };
                 int size = in.readInt();
                 if (size < 1 || size > bytes.length - 8) throw new IOException("model window size");
                 var active = LearningEvent.decode(in.readNBytes(size)).active();
@@ -837,7 +858,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 var rejection = number == 2 ? Optional.of(new Learning.Rejection(uuid(in), in.readUTF(), in.readInt()))
                     : Optional.<Learning.Rejection>empty();
                 if (in.read() != -1) throw new IOException("trailing model intent");
-                return new CallEvent(new Learning.Call(active, id, number, observed, inputBytes, digest, rejection));
+                return new CallEvent(new Learning.Call(active, id, number, observed, inputBytes, digest, rejection, format));
             }
         }
     }
@@ -1357,7 +1378,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var results = modelResults.getOrDefault(run, List.of());
             if (results.size() != 1) return false;
             var original = results.getFirst().result();
-            return !original.checked() && call.rejected().filter(evidence ->
+            return !original.checked() && original.call().format() == call.format() && call.rejected().filter(evidence ->
                 evidence.firstCall().equals(original.call().id()) && evidence.digest().equals(original.responseDigest())
                 && evidence.bytes() == original.responseBytes()).isPresent();
         }
@@ -1372,7 +1393,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 return false;
             }
             boolean checked = new cc.research.generationrequest.Real().check(result.response(),
-                event.attempt().quantity()) instanceof cc.research.generationrequest.Contract.Candidate;
+                event.attempt().quantity(), result.call().format()) instanceof cc.research.generationrequest.Contract.Candidate;
             if (checked != result.checked()) return false;
             var prior = saved.isEmpty() ? null : saved.getLast().result();
             return (prior == null || !prior.proof().equals(result.proof()) && result.observed() >= prior.observed())
@@ -1387,7 +1408,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var windows = learning.getOrDefault(attempt.run(), List.of());
             var results = modelResults.getOrDefault(attempt.run(), List.of());
             if (windows.isEmpty() || results.isEmpty() || !trial.activation().equals(windows.getLast().active())
-                || !trial.binds(results.getLast().result())) {
+                || !trial.binds(results.getLast().result())
+                || results.getLast().result().call().format() == Format.SHARED_TRIP && attempt.quantity() != 2) {
                 return false;
             }
             return claimFree(trial);
@@ -1423,6 +1445,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 return false;
             }
             return switch (event.step()) {
+                case LearnedTrialJournal.BindPair pair -> state.permits(pair.value());
                 case LearnedTrialJournal.Arm arm -> state.permits(arm.value());
                 case LearnedTrialJournal.Report report -> state.permits(report.value());
                 case LearnedTrialJournal.Condition condition -> state.permits(condition.value());
@@ -1452,7 +1475,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 return Optional.empty();
             }
             var stored = modelResults.get(attempt.run()).getLast().result();
-            if (!offer.trial().binds(stored)) return Optional.empty();
+            if (!offer.trial().binds(stored) || stored.call().format() != Format.SEQUENTIAL) return Optional.empty();
             var checked = new cc.research.generationrequest.Real().check(stored.response(), attempt.quantity());
             if (!(checked instanceof cc.research.generationrequest.Contract.Candidate candidate)) return Optional.empty();
             var artifact = LearnedArtifact.from(offer.trial(), candidate);
@@ -1593,6 +1616,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 var run = nativeStep.request().run();
                 var state = learnedProgress.get(run);
                 switch (nativeStep.step()) {
+                    case LearnedTrialJournal.BindPair pair -> state.bind(pair.value());
                     case LearnedTrialJournal.Arm arm -> state.arm(arm.value());
                     case LearnedTrialJournal.Report report -> state.accept(report.value());
                     case LearnedTrialJournal.Condition condition -> state.observe(condition.value());
@@ -1609,7 +1633,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 learnedTrials.put(opened.attempt().run(), opened);
                 var run = opened.attempt().run();
                 var checked = modelResults.get(run).getLast().result();
-                var evaluation = new cc.research.generationrequest.Real().check(checked.response(), opened.attempt().quantity());
+                var evaluation = new cc.research.generationrequest.Real().check(checked.response(),
+                    opened.attempt().quantity(), checked.call().format());
                 if (!(evaluation instanceof cc.research.generationrequest.Contract.Candidate program)) {
                     throw new IOException("unverified learned program");
                 }
@@ -2727,6 +2752,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return learning(new ModelResultEvent(result), true);
     }
 
+    public CompletionStage<Ack> learnedPair(LearnedExecution execution, BatchRoute.PairedTrip pair, boolean readOnly) {
+        return learning(new NativeStepEvent(execution, new LearnedTrialJournal.BindPair(pair)), readOnly);
+    }
+
     public CompletionStage<Ack> learnedAction(Learning.Trial trial, LearnedTrial.Action action, boolean readOnly) {
         return learnedAction((LearnedExecution) trial, action, readOnly);
     }
@@ -2753,11 +2782,19 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
 
     private boolean permitsLearningRecord(ExecutionRecord event) {
         var request = event.request();
-        if (!tasks.permitsLearning(request.grant())) return false;
+        var format = tasks.learningFormat(request.grant()).orElse(null);
+        if (format == null) return false;
+        if (event instanceof CallEvent call && call.call().format() != format
+            || event instanceof ModelResultEvent result && result.result().call().format() != format) return false;
+        if ((event instanceof WorkEvent || event instanceof ArtifactEvent) && format != Format.SEQUENTIAL) return false;
+
         boolean trainingEffect = event instanceof TrialEvent || event instanceof ArtifactEvent
             || event instanceof LearningEvent stage && stage.prepared().stage() == Learning.Stage.DELIVER
             || event instanceof NativeStepEvent step && step.execution() instanceof Learning.Trial;
-        return !trainingEffect || permitsLearningTrial(request);
+        if (!trainingEffect) return format == Format.SEQUENTIAL || permitsLearningTrial(request, format);
+        var results = book.modelResults.getOrDefault(request.run(), List.of());
+        return !results.isEmpty() && results.getLast().result().call().format() == format
+            && permitsLearningTrial(request, format);
     }
 
     private synchronized CompletionStage<Ack> learning(ExecutionRecord event, boolean readOnly) {
