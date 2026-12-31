@@ -6,18 +6,25 @@ import cc.contract.Tasks.Point;
 import cc.contract.Types.Mode;
 import cc.contract.Types.Scope;
 import cc.execution.deposit.Contract.TransferReport;
+import cc.execution.deposit.Contract.TransferTicket;
 import cc.execution.harvest.Contract.Ticket;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
-/** The verified first receipt and next source reservation for a bounded task. */
-public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Optional<Continuation> following) {
+/** Verified receipts and ordered reservations of the same bounded delivery. */
+public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Optional<Continuation> following,
+                               Optional<Later> later) {
+    public DeliveryProgress(Demand demand, Optional<TransferReport> first, Optional<Continuation> following) {
+        this(demand, first, following, Optional.empty());
+    }
+
     public DeliveryProgress {
         Objects.requireNonNull(demand);
         Objects.requireNonNull(first);
         Objects.requireNonNull(following);
+        Objects.requireNonNull(later);
         if (first.isPresent()) {
             var report = first.get();
             if (report.delivered() != 1 || !demand.firstTicket().equals(report.ticket().pickup().ticket().origin().ticket()))
@@ -31,11 +38,27 @@ public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Op
                     || reservation.operation().equals(demand.run()) || reservation.operation().equals(demand.trace()))
                 throw new IllegalArgumentException("unbound later source");
         }
+        if (later.isPresent()) {
+            var leg = later.get();
+            if (following.filter(leg.reservation()::equals).isEmpty() ||
+                leg.pickup().origin().change().orElseThrow().tick() <= first.orElseThrow().change().orElseThrow().tick())
+                throw new IllegalArgumentException("unbound later harvest");
+        }
     }
 
-    public int confirmed(){return first.isPresent()?1:0;}
+    public int confirmed() {
+        return (first.isPresent() ? 1 : 0) + (later.flatMap(Later::receipt).isPresent() ? 1 : 0);
+    }
+
     public int remaining(){return demand.quantity()-confirmed();}
-    public int sequence(){return following.isPresent()?3:1+confirmed();}
+
+    public int sequence() {
+        if (later.isPresent()) {
+            var leg = later.get();
+            return leg.receipt().isPresent() ? 6 : leg.deposit().isPresent() ? 5 : 4;
+        }
+        return following.isPresent() ? 3 : 1 + confirmed();
+    }
 
     public record Demand(Scope scope, UUID run, UUID trace, long epoch, long generation, long deadline,
                          Grant grant, String pin, int quantity) {
@@ -52,9 +75,12 @@ public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Op
                 throw new IllegalArgumentException("unbound delivery demand");
         }
 
-        public Ticket firstTicket(){
+        public Ticket firstTicket(){return ticketAt(grant.first());}
+
+        private Ticket ticketAt(Point point) {
+            if (!Cells.inside(grant, point)) throw new IllegalArgumentException("source outside delivery patch");
             var source = new Grant(grant.world(), grant.principal(), grant.actor(), grant.dimension(), grant.key(),
-                grant.crop(), grant.item(), grant.source(), grant.first(), 1, 1, grant.destination(), grant.target());
+                grant.crop(), grant.item(), grant.source(), point, 1, 1, grant.destination(), grant.target());
             return new Ticket(scope, run, trace, epoch, generation, deadline, source, Cells.Program.depositPin(grant.key()));
         }
     }
@@ -65,6 +91,23 @@ public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Op
             Objects.requireNonNull(demand);
             Objects.requireNonNull(source);
             Objects.requireNonNull(operation);
+        }
+
+        public Ticket ticket(){return demand.ticketAt(source);}
+    }
+
+    /** A measured harvest authorizes a pickup arm, then verified custody precedes the exact transfer. */
+    public record Later(Continuation reservation, cc.execution.pickup.Contract.Ticket pickup,
+                        Optional<TransferTicket> deposit, Optional<TransferReport> receipt) {
+        public Later {
+            Objects.requireNonNull(reservation);
+            Objects.requireNonNull(pickup);
+            Objects.requireNonNull(deposit);
+            Objects.requireNonNull(receipt);
+            if (!reservation.ticket().equals(pickup.origin().ticket()) ||
+                deposit.filter(arm -> !arm.pickup().ticket().equals(pickup) || arm.pickupSequence() != 4).isPresent() ||
+                receipt.filter(done -> done.delivered() != 1 || deposit.filter(done.ticket()::equals).isEmpty()).isPresent())
+                throw new IllegalArgumentException("unbound later custody");
         }
     }
 }
