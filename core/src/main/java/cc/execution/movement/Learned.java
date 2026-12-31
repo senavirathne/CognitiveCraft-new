@@ -40,7 +40,12 @@ public final class Learned {
     }
 
     public record Intent(Learning.Activation window, Tasks.Read read, Target target, UUID operation,
-                         int ordinal, int precedingAttempts, double previousTravel) {
+                         int ordinal, int precedingAttempts, double previousTravel, boolean effectReach) {
+        public Intent(Learning.Activation window, Tasks.Read read, Target target, UUID operation,
+                      int ordinal, int precedingAttempts, double previousTravel) {
+            this(window, read, target, operation, ordinal, precedingAttempts, previousTravel, false);
+        }
+
         public Intent {
             Objects.requireNonNull(operation);
             var context = read.context();
@@ -51,7 +56,8 @@ public final class Learned {
                 || context.epoch() != attempt.epoch() || context.generation() != attempt.generation()
                 || context.budget().start() != window.entry() || context.deadline() != window.cutoff()
                 || context.budget().reserve() != Learning.SETTLEMENT_RESERVE
-                || !target.belongsTo(attempt.grant()) || ordinal < 1 || ordinal > 256
+                || !target.belongsTo(attempt.grant()) || effectReach && target.purpose() != Purpose.DESTINATION
+                || ordinal < 1 || ordinal > 256
                 || precedingAttempts < 0 || precedingAttempts >= 32
                 || !(previousTravel >= 0 && previousTravel <= 32)
                 || operation.equals(attempt.run()) || operation.equals(attempt.trace())
@@ -63,9 +69,11 @@ public final class Learned {
         private boolean alreadyInReach(Position at) {
             if (!at.reached(target.approach())) return false;
             if (target.purpose() == Purpose.SOURCE) return true;
-            var chest = read.grant().target();
-            var center = new Position(at.tick(), chest.x() + .5, chest.y() + .5, chest.z() + .5);
-            return at.distance(center) <= 1.25;
+            return LearnedDeposit.inReach(read.grant().target(), at.x(), at.y(), at.z());
+        }
+
+        private boolean reached(Position at) {
+            return effectReach ? alreadyInReach(at) : at.reached(target.approach());
         }
 
         public long sequence() { return 10L + 2L * ordinal; }
@@ -170,9 +178,8 @@ public final class Learned {
                 throw new IllegalArgumentException("unverified learned movement stop");
             }
             var lastWork = path.get(work - 1);
-            var target = intent.target().approach();
-            if (outcome == Outcome.ARRIVED && (work < 2 || path.getFirst().reached(target)
-                || !lastWork.reached(target) || !path.getLast().reached(target))
+            if (outcome == Outcome.ARRIVED && (work < 2 || intent.reached(path.getFirst())
+                || !intent.reached(lastWork) || !intent.reached(path.getLast()))
                 || outcome == Outcome.TIMEOUT && lastWork.tick() != Math.min(first + 40, intent.workEnd())) {
                 throw new IllegalArgumentException("unverified learned movement outcome");
             }
@@ -183,16 +190,12 @@ public final class Learned {
 
     public Learned(Intent intent, Confirmation confirmed, long tick, Navigator navigator) {
         if (!confirmed.permits(intent, tick)) throw new IllegalArgumentException("unconfirmed learned movement");
-        if (navigator instanceof Presence observer) {
-            motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
-                navigator, intent.precedingAttempts(), intent.previousTravel(), intent::alreadyInReach, observer::still,
-                (outcome, samples, work, stopped) -> new Report(intent, outcome, samples, work, stopped,
-                    outcome == Outcome.ARRIVED && !stopped));
-        } else {
-            motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
-                navigator, intent.precedingAttempts(), intent.previousTravel(),
-                (outcome, samples, work, stopped) -> new Report(intent, outcome, samples, work, stopped));
-        }
+        var observer = navigator instanceof Presence presence ? presence : null;
+        motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
+            navigator, intent.precedingAttempts(), intent.previousTravel(), intent::reached,
+            observer == null ? position -> false : intent::alreadyInReach, observer == null ? () -> false : observer::still,
+            (outcome, samples, work, stopped) -> new Report(intent, outcome, samples, work, stopped,
+                outcome == Outcome.ARRIVED && !stopped));
     }
 
     public Optional<Report> advance(long tick, boolean authorized) {

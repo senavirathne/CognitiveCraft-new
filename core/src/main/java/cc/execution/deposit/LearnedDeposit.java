@@ -1,5 +1,6 @@
 package cc.execution.deposit;
 
+import cc.contract.Tasks.Point;
 import cc.execution.deposit.Contract.TransferChange;
 import cc.execution.deposit.Contract.TransferConfirmation;
 import cc.execution.deposit.Contract.TransferOutcome;
@@ -14,6 +15,13 @@ import java.util.function.BooleanSupplier;
 /** A learned transfer conserves the verified unit and observes the complete current stock. */
 public final class LearnedDeposit {
     private LearnedDeposit() {}
+
+    public static boolean inReach(Point chest, double x, double y, double z) {
+        double dx = x - (chest.x() + .5);
+        double dy = y - (chest.y() + .5);
+        double dz = z - (chest.z() + .5);
+        return dx * dx + dy * dy + dz * dz <= 1.25 * 1.25;
+    }
 
     public record Witness(cc.execution.pickup.Contract.Report pickup, Stock stock, long revision, long observed) {
         public Witness {

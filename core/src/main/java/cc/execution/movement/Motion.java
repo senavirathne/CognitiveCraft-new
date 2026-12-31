@@ -22,6 +22,7 @@ final class Motion<R> {
     private final long entry, workEnd, cleanupLimit;
     private final Receipt<R> receipt;
     private final Navigator navigator;
+    private final Predicate<Position> reached;
     private final Predicate<Position> present;
     private final BooleanSupplier still;
     private final List<Position> path=new ArrayList<>(61);
@@ -35,13 +36,16 @@ final class Motion<R> {
 
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
            int attempts, double spent, Receipt<R> receipt) {
-        this(target, entry, workEnd, cleanupLimit, navigator, attempts, spent, position -> false, () -> false, receipt);
+        this(target, entry, workEnd, cleanupLimit, navigator, attempts, spent, position -> position.reached(target),
+            position -> false, () -> false, receipt);
     }
 
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
-           int attempts, double spent, Predicate<Position> present, BooleanSupplier still, Receipt<R> receipt) {
+           int attempts, double spent, Predicate<Position> reached, Predicate<Position> present,
+           BooleanSupplier still, Receipt<R> receipt) {
         this.target = Objects.requireNonNull(target);
         this.navigator = Objects.requireNonNull(navigator);
+        this.reached = Objects.requireNonNull(reached);
         this.present = Objects.requireNonNull(present);
         this.still = Objects.requireNonNull(still);
         this.receipt = Objects.requireNonNull(receipt);
@@ -114,7 +118,7 @@ final class Motion<R> {
         if(prev.distance(at)>1 || Report.travel(path)>remaining)return finish(Outcome.UNCERTAIN);
         int n=path.size();
         if(n-workSamples>=2 && prev.distance(at)==0 && path.get(n-3).distance(at)==0){
-            if(pending==Outcome.ARRIVED && !at.reached(target))
+            if(pending==Outcome.ARRIVED && !reached.test(at))
                 return finish(Outcome.UNCERTAIN);
             return finish(pending);
         }
@@ -134,7 +138,7 @@ final class Motion<R> {
                 path.clear();
                 observingPresence=false;
                 path.add(first);
-                if(first.reached(target) || first.distance(new Position(tick,target.x()+.5,target.y(),target.z()+.5))>remaining)
+                if(reached.test(first) || first.distance(new Position(tick,target.x()+.5,target.y(),target.z()+.5))>remaining)
                     return finish(Outcome.BLOCKED);
                 cutoff=Math.min(tick+40,workEnd);
                 sent=true;
@@ -150,7 +154,7 @@ final class Motion<R> {
             if(charged>remaining || previous.distance(at)>1)return stop(Outcome.UNCERTAIN);
             if(cancelled)return stop(Outcome.CANCELLED);
             if(!authorized || !navigator.permitted())return stop(Outcome.REVOKED);
-            if(at.reached(target))return stop(Outcome.ARRIVED);
+            if(reached.test(at))return stop(Outcome.ARRIVED);
             if(tick>=cutoff)return stop(Outcome.TIMEOUT);
             // Keep room for the next bounded segment and one further block to brake.
             if(remaining-charged<2 || !navigator.following())return stop(Outcome.BLOCKED);

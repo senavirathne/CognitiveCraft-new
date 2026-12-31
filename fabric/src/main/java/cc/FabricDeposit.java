@@ -85,7 +85,7 @@ final class FabricDeposit implements Destination {
             !FabricWorld.loaded(player, actor.blockPosition()) || !FabricWorld.loaded(player, target) ||
             !player.mayInteract(level, actor.blockPosition()) || !player.mayInteract(level, target) ||
             !actor.mayInteract(level, target) || !level.mayInteract(actor, target) ||
-            actor.distanceToSqr(target.getX() + .5, target.getY() + .5, target.getZ() + .5) > 1.25 * 1.25 ||
+            !LearnedDeposit.inReach(grant.target(), actor.getX(), actor.getY(), actor.getZ()) ||
             FabricInventoryRead.loadedChest(player, target).filter(current -> current == chest).isEmpty()) return false;
         var from = actor.blockPosition();
         if (!FabricWorld.loaded(player, new BlockPos(target.getX(), from.getY(), from.getZ())) ||

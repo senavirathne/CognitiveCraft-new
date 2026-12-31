@@ -63,7 +63,7 @@ final class LearnedTrialJournal {
             uuid(out, trial.lease());
             switch (step) {
                 case Arm arm -> {
-                    out.writeByte(1);
+                    out.writeByte(arm.value().motion().filter(Learned.Intent::effectReach).isPresent() ? 4 : 1);
                     writeAction(out, arm.value());
                 }
                 case Report report -> {
@@ -88,8 +88,9 @@ final class LearnedTrialJournal {
             if (!readRun(in).equals(trial.attempt().run()) || !uuid(in).equals(trial.lease())) {
                 throw new IOException("foreign learned operation");
             }
-            var result = switch (in.readUnsignedByte()) {
-                case 1 -> new Arm(readAction(in, trial));
+            int part = in.readUnsignedByte();
+            var result = switch (part) {
+                case 1, 4 -> new Arm(readAction(in, trial, part == 4));
                 case 2 -> {
                     var pending = state.pending().orElseThrow(() -> new IOException("unarmed learned report"));
                     if (!uuid(in).equals(pending.identity())) throw new IOException("unrelated learned report");
@@ -122,7 +123,8 @@ final class LearnedTrialJournal {
         out.writeDouble(move.previousTravel());
     }
 
-    private static LearnedTrial.Action readAction(DataInputStream in, Learning.Trial trial) throws IOException {
+    private static LearnedTrial.Action readAction(DataInputStream in, Learning.Trial trial, boolean effectReach)
+            throws IOException {
         int ordinal = in.readInt();
         var operation = Operation.valueOf(in.readUTF());
         var identity = uuid(in);
@@ -136,8 +138,8 @@ final class LearnedTrialJournal {
             var crop = purpose == Learned.Purpose.SOURCE ? Optional.of(state(in)) : Optional.<Cells.State>empty();
             var target = new Learned.Target(purpose, approach, revision, crop);
             move = Optional.of(new Learned.Intent(trial.activation(), read, target, identity, ordinal,
-                in.readInt(), in.readDouble()));
-        }
+                in.readInt(), in.readDouble(), effectReach));
+        } else if (effectReach) throw new IOException("missing destination reach intent");
         return new LearnedTrial.Action(ordinal, operation, identity, observed, move);
     }
 
