@@ -16,6 +16,8 @@ import net.minecraft.world.level.gamerules.GameRules;
 
 /** One synchronous carrier call on the original spawn. Never find a substitute by type or distance. */
 final class FabricPickup implements Carrier {
+    // Minecraft 26.3 Block drops use ItemEntity.setDefaultPickUpDelay.
+    static final int FRESH_DROP_PICKUP_DELAY_TICKS = 10;
     private final ServerLevel level;
     private final ServerPlayer player;
     private final Villager actor;

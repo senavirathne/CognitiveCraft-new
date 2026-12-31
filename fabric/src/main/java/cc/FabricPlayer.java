@@ -115,6 +115,10 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
         return Optional.empty();
     }
 
+    @Override public int freshDropPickupDelayTicks() {
+        return FabricPickup.FRESH_DROP_PICKUP_DELAY_TICKS;
+    }
+
     @Override public Learned.PickupContact pickupContact(cc.execution.pickup.Contract.Carrier carrier,
                                                         cc.execution.pickup.Contract.Ticket ticket) {
         return world.equals(ticket.origin().ticket().grant().world()) && carrier instanceof FabricPickup nativePickup

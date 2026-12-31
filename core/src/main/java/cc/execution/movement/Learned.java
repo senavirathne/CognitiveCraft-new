@@ -158,6 +158,9 @@ public final class Learned {
     public enum PickupContact { IN_REACH, WAITING, UNAVAILABLE }
 
     public interface NativeWorld extends Learning.NativeWorld {
+        /** Zero means the native delay has not been established for this world. */
+        default int freshDropPickupDelayTicks() { return 0; }
+
         default PickupContact pickupContact(cc.execution.pickup.Contract.Carrier carrier,
                                             cc.execution.pickup.Contract.Ticket pickup) {
             return PickupContact.UNAVAILABLE;
@@ -188,6 +191,7 @@ public final class Learned {
         default boolean waitingForNativeOwner() { return false; }
         boolean retainArrival();
         boolean arrivalHeld();
+        default long remainingArrivalTicks() { return 0; }
         void release();
     }
 
@@ -361,6 +365,11 @@ public final class Learned {
         var position = managed.position(tick);
         return position != null && position.tick() == tick && intent.settled(position)
             ? Optional.of(position) : Optional.empty();
+    }
+
+    public long remainingArrivalTicks(long tick) {
+        if (retainedPosition(tick).isEmpty()) return 0;
+        return managed.remainingArrivalTicks();
     }
 
     public void releaseReservation() {

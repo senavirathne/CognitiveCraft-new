@@ -2000,7 +2000,13 @@ final class Root implements App {
 
             private boolean arrivalHeld() {
                 if (arrived == null) return true;
-                return order.sharedTrip() ? arrived.retainedPosition(tick).isPresent() : arrived.arrivalHeld();
+                return order.sharedTrip() ? arrived.remainingArrivalTicks(tick) > 0 : arrived.arrivalHeld();
+            }
+
+            private boolean sharedPickupWindowOpen() {
+                int delay = nativeWorld.freshDropPickupDelayTicks();
+                return delay > 0 && arrived != null && claim.workEnd() - tick > delay
+                    && arrived.remainingArrivalTicks(tick) > delay;
             }
 
             private boolean working() {
@@ -2203,6 +2209,10 @@ final class Root implements App {
             }
 
             private void arm(OrderedCursor.Command next) {
+                if (order.sharedTrip() && next.operation() == Operation.HARVEST && !sharedPickupWindowOpen()) {
+                    stop(Reason.BUDGET_EXHAUSTED);
+                    return;
+                }
                 var operation = UUID.randomUUID();
                 Optional<Learned.Intent> movement = Optional.empty();
                 if (next.operation() == Operation.WALK_SOURCE || next.operation() == Operation.WALK_DESTINATION) {
@@ -2301,6 +2311,11 @@ final class Root implements App {
             }
 
             private void harvest() {
+                if (order.sharedTrip() && !sharedPickupWindowOpen()) {
+                    stop(Reason.BUDGET_EXHAUSTED);
+                    refuse();
+                    return;
+                }
                 var selected = order.selected().orElseThrow();
                 var original = attempt.grant();
                 var cell = new Tasks.Grant(original.world(), original.principal(), original.actor(), original.dimension(),

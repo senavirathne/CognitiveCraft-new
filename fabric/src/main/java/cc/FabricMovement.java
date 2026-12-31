@@ -32,6 +32,7 @@ final class FabricMovement implements Learned.ManagedNavigator {
     private final Optional<Learned.Intent> effectArrival;
     private Path owned;
     private Path reservation;
+    private long reservationTick = -1;
     private boolean stopped;
 
     private FabricMovement(ServerPlayer player, Villager actor, BlockPos target,
@@ -248,6 +249,7 @@ final class FabricMovement implements Learned.ManagedNavigator {
         if (coordinateNativePath) {
             if (!claimNativePath(brain, path)) return false;
             reservation = path;
+            reservationTick = actor.level().getGameTime();
         }
         owned=path;
         effectArrival.ifPresent(intent -> {
@@ -316,6 +318,7 @@ final class FabricMovement implements Learned.ManagedNavigator {
         var atRest = new Path(List.of(), target, true);
         if (!claimNativePath(actor.getBrain(), atRest)) return false;
         reservation = atRest;
+        reservationTick = actor.level().getGameTime();
         return true;
     }
 
@@ -324,11 +327,21 @@ final class FabricMovement implements Learned.ManagedNavigator {
             && actor.getNavigation().isDone() && holdsNativePath();
     }
 
+    @Override public long remainingArrivalTicks() {
+        if (!coordinateNativePath || !arrivalHeld()) return 0;
+        long now = actor.level().getGameTime();
+        if (reservationTick < 0 || now < reservationTick) return 0;
+        long originalRemainder = PATH_MEMORY_TICKS - (now - reservationTick);
+        long memoryRemainder = actor.getBrain().getTimeUntilExpiry(MemoryModuleType.PATH);
+        return Math.max(0, Math.min(originalRemainder, memoryRemainder));
+    }
+
     @Override public void release() {
         if (owned != null && effectArrival.isPresent()) FabricPathArrival.of(owned).cc$releaseArrival();
         if (reservation != null) {
             releaseNativePath(actor.getBrain(), reservation);
             reservation = null;
+            reservationTick = -1;
         }
     }
 }
