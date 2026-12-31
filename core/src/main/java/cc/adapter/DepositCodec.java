@@ -11,6 +11,7 @@ import cc.execution.deposit.Contract.TransferChange;
 import cc.execution.deposit.Contract.TransferOutcome;
 import cc.execution.deposit.Contract.TransferReport;
 import cc.execution.deposit.Contract.TransferTicket;
+import cc.execution.deposit.LearnedDeposit;
 import cc.execution.inventoryread.Contract.Slot;
 import cc.execution.inventoryread.Contract.SlotInfo;
 import cc.execution.inventoryread.Contract.Slots;
@@ -44,12 +45,21 @@ final class DepositCodec {
     }
 
     static void write(DataOutputStream out, TransferReport report) throws IOException {
-        FileStore.uuid(out, report.ticket().operation());
-        out.writeLong(report.ticket().pickupSequence());
-        out.writeUTF(report.outcome().name());
-        out.writeBoolean(report.change().isPresent());
-        if (report.change().isEmpty()) return;
-        var change = report.change().get();
+        write(out, report.ticket(), report.outcome(), report.change());
+    }
+
+    static void write(DataOutputStream out, LearnedDeposit.Report report) throws IOException {
+        write(out, report.ticket().transfer(), report.outcome(), report.change());
+    }
+
+    private static void write(DataOutputStream out, TransferTicket ticket, TransferOutcome outcome,
+                              Optional<TransferChange> measured) throws IOException {
+        FileStore.uuid(out, ticket.operation());
+        out.writeLong(ticket.pickupSequence());
+        out.writeUTF(outcome.name());
+        out.writeBoolean(measured.isPresent());
+        if (measured.isEmpty()) return;
+        var change = measured.orElseThrow();
         out.writeLong(change.tick());
         out.writeLong(change.revision());
         writeActor(out, change.actorBefore());
@@ -62,10 +72,20 @@ final class DepositCodec {
         if (pickup == null) throw new IOException("deposit without pickup evidence");
         var ticket = new TransferTicket(pickup, FileStore.uuid(in), in.readLong());
         var outcome = TransferOutcome.valueOf(in.readUTF());
-        if (!in.readBoolean()) return new TransferReport(ticket, outcome);
-        var change = new TransferChange(ticket, in.readLong(), in.readLong(),
-            readActor(in), readActor(in), readChest(in), readChest(in));
-        return new TransferReport(ticket, outcome, Optional.of(change));
+        return new TransferReport(ticket, outcome, readChange(in, ticket));
+    }
+
+    static LearnedDeposit.Report read(DataInputStream in, LearnedDeposit.Witness witness) throws IOException {
+        var transfer = new TransferTicket(witness.pickup(), FileStore.uuid(in), in.readLong());
+        var ticket = new LearnedDeposit.Ticket(transfer, witness);
+        var outcome = TransferOutcome.valueOf(in.readUTF());
+        return new LearnedDeposit.Report(ticket, outcome, readChange(in, transfer));
+    }
+
+    private static Optional<TransferChange> readChange(DataInputStream in, TransferTicket ticket) throws IOException {
+        if (!in.readBoolean()) return Optional.empty();
+        return Optional.of(new TransferChange(ticket, in.readLong(), in.readLong(),
+            readActor(in), readActor(in), readChest(in), readChest(in)));
     }
 
     private static void writeSlot(DataOutputStream out, Slot slot) throws IOException {

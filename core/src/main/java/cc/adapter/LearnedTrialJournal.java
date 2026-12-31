@@ -173,12 +173,16 @@ final class LearnedTrialJournal {
                 PickupCodec.write(out, pickup.report());
             }
             case LearnedTrial.Inventory inventory -> {
-                out.writeByte(5);
+                out.writeByte(inventory.scoped() ? 9 : 5);
                 out.writeLong(inventory.revision());
                 PickupCodec.stock(out, inventory.actor());
             }
             case LearnedTrial.Transfer transfer -> {
                 out.writeByte(6);
+                DepositCodec.write(out, transfer.report());
+            }
+            case LearnedTrial.LearnedTransfer transfer -> {
+                out.writeByte(10);
                 DepositCodec.write(out, transfer.report());
             }
             case LearnedTrial.Stopped stopped -> {
@@ -210,12 +214,14 @@ final class LearnedTrialJournal {
             }
             case 3 -> new LearnedTrial.Harvest(required(HarvestCodec.read(in, attempt.scope(), attempt.run(), attempt.trace())));
             case 4 -> new LearnedTrial.Pickup(required(PickupCodec.read(in, state.harvest().orElseThrow())));
-            case 5 -> {
+            case 5, 9 -> {
                 long revision = in.readLong();
-                yield new LearnedTrial.Inventory(PickupCodec.stock(in), revision);
+                yield new LearnedTrial.Inventory(PickupCodec.stock(in), revision, kind == 9);
             }
             case 6 -> new LearnedTrial.Transfer(required(DepositCodec.read(in, state.held().orElseThrow())));
             case 7 -> new LearnedTrial.Stopped(Reason.valueOf(in.readUTF()), in.readBoolean());
+            case 10 -> new LearnedTrial.LearnedTransfer(DepositCodec.read(in,
+                state.stockWitness().orElseThrow(() -> new IOException("missing committed custody witness"))));
             default -> throw new IOException("unknown learned evidence");
         };
     }

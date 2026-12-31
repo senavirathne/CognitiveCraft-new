@@ -8,6 +8,9 @@ import cc.execution.deposit.Contract.TransferTicket;
 import cc.execution.inventoryread.Contract.Slots;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
+import cc.execution.deposit.LearnedDeposit;
+import cc.execution.inventoryread.Contract.Stock;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -44,6 +47,17 @@ final class FabricDeposit implements Destination {
     }
 
     static Optional<Destination> bind(ServerPlayer player, TransferTicket ticket, BooleanSupplier connected) {
+        return locate(player, ticket, connected).map(handle -> handle);
+    }
+
+    static Optional<LearnedDeposit.Destination> bindLearned(ServerPlayer player, LearnedDeposit.Ticket ticket,
+                                                            BooleanSupplier connected) {
+        return locate(player, ticket.transfer(), connected).map(handle -> (wanted, tick, current) ->
+            ticket.equals(wanted) ? handle.performLearned(ticket, tick, current)
+                : new LearnedDeposit.Report(wanted, TransferOutcome.DENIED));
+    }
+
+    private static Optional<FabricDeposit> locate(ServerPlayer player, TransferTicket ticket, BooleanSupplier connected) {
         var level = player.level();
         var grant = ticket.pickup().ticket().origin().ticket().grant();
         if (!level.getServer().isSameThread() ||
@@ -99,13 +113,38 @@ final class FabricDeposit implements Destination {
         return -1;
     }
 
+    private record Measurement(TransferOutcome outcome, Optional<TransferChange> change) {
+        Measurement(TransferOutcome outcome) { this(outcome, Optional.empty()); }
+    }
+
     @Override
     public TransferReport perform(TransferTicket expected, long tick, BooleanSupplier current) {
-        var denied = new TransferReport(ticket, TransferOutcome.DENIED);
-        if (used || !ticket.equals(expected) || !ticket.live(tick) || !current.getAsBoolean() || !permitted()) return denied;
         var custody = ticket.pickup().change().orElseThrow();
+        var measured = measure(expected, tick, current, custody.after()::equals);
+        try {
+            return new TransferReport(ticket, measured.outcome(), measured.change());
+        } catch (IllegalArgumentException unproven) {
+            return new TransferReport(ticket, TransferOutcome.UNCERTAIN, measured.change());
+        }
+    }
+
+    private LearnedDeposit.Report performLearned(LearnedDeposit.Ticket expected, long tick, BooleanSupplier current) {
+        if (!expected.live(tick) || level.getLevelData().getGameTime() < expected.witness().revision()) {
+            return new LearnedDeposit.Report(expected, TransferOutcome.DENIED);
+        }
+        var measured = measure(expected.transfer(), tick, current, expected::keepsCredit);
+        try {
+            return new LearnedDeposit.Report(expected, measured.outcome(), measured.change());
+        } catch (IllegalArgumentException unproven) {
+            return new LearnedDeposit.Report(expected, TransferOutcome.UNCERTAIN);
+        }
+    }
+
+    private Measurement measure(TransferTicket expected, long tick, BooleanSupplier current, Predicate<Stock> keepsCredit) {
+        var denied = new Measurement(TransferOutcome.DENIED);
+        if (used || !ticket.equals(expected) || !ticket.live(tick) || !current.getAsBoolean() || !permitted()) return denied;
         var actorBefore = FabricWorld.inventory(actor);
-        if (!actorBefore.equals(custody.after())) return denied;
+        if (!keepsCredit.test(actorBefore)) return denied;
         var inventory = actor.getInventory();
         int sourceSlot = creditedSlot();
         var stack = inventory.getItem(sourceSlot);
@@ -119,7 +158,7 @@ final class FabricDeposit implements Destination {
         var existing = chest.getItem(targetSlot).copy();
         used = true;
         var moved = inventory.removeItem(sourceSlot, 1);
-        var uncertain = new TransferReport(ticket, TransferOutcome.UNCERTAIN);
+        var uncertain = new Measurement(TransferOutcome.UNCERTAIN);
         if (moved.getCount() != 1 || !ItemStack.isSameItemSameComponents(moved, requested) ||
             !current.getAsBoolean() || !permitted() ||
             !FabricInventoryRead.slots(chest, requested, DESTINATION_SLOTS).equals(before)) return uncertain;
@@ -129,10 +168,6 @@ final class FabricDeposit implements Destination {
         if (after.isEmpty()) return uncertain;
         var change = new TransferChange(ticket, tick, revision, actorBefore, FabricWorld.inventory(actor),
             before.get(), after.get());
-        try {
-            return new TransferReport(ticket, TransferOutcome.TRANSFERRED, Optional.of(change));
-        } catch (IllegalArgumentException unproven) {
-            return new TransferReport(ticket, TransferOutcome.UNCERTAIN, Optional.of(change));
-        }
+        return new Measurement(TransferOutcome.TRANSFERRED, Optional.of(change));
     }
 }

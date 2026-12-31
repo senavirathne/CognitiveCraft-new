@@ -5,6 +5,9 @@ import cc.contract.Tasks.Read;
 import cc.contract.Types.Context;
 import cc.contract.Outcomes.Reason;
 import cc.execution.deposit.Contract.TransferReport;
+import cc.execution.deposit.Contract.TransferTicket;
+import cc.execution.deposit.Contract.TransferOutcome;
+import cc.execution.deposit.LearnedDeposit;
 import cc.execution.inventoryread.Contract.Stock;
 import cc.execution.movement.Learned;
 import cc.research.generationrequest.Contract.Candidate;
@@ -53,18 +56,21 @@ public final class LearnedTrial {
         public long position() { return 10L + 2L * ordinal; }
     }
 
-    public sealed interface Evidence permits Crop, Motion, Harvest, Pickup, Inventory, Transfer, Stopped {}
+    public sealed interface Evidence permits Crop, Motion, Harvest, Pickup, Inventory, Transfer, LearnedTransfer, Stopped {}
     public record Crop(Source source) implements Evidence {}
     public record Motion(Learned.Report report) implements Evidence {}
     public record Harvest(cc.execution.harvest.Contract.Report report) implements Evidence {}
     public record Pickup(cc.execution.pickup.Contract.Report report) implements Evidence {}
-    public record Inventory(Stock actor, long revision) implements Evidence {
+    public record Inventory(Stock actor, long revision, boolean scoped) implements Evidence {
+        public Inventory(Stock actor, long revision) { this(actor, revision, false); }
+
         public Inventory {
             Objects.requireNonNull(actor);
             if (revision < 0) throw new IllegalArgumentException("inventory revision");
         }
     }
     public record Transfer(TransferReport report) implements Evidence {}
+    public record LearnedTransfer(LearnedDeposit.Report report) implements Evidence {}
     public record Stopped(Reason reason, boolean uncertain) implements Evidence {
         public Stopped {
             if (reason == null || reason == Reason.NONE) throw new IllegalArgumentException("missing stop reason");
@@ -97,11 +103,14 @@ public final class LearnedTrial {
     private final Set<UUID> identities = new HashSet<>();
     private final Set<Point> harvestedCells = new HashSet<>();
     private final List<TransferReport> transfers = new ArrayList<>();
+    private final List<TransferTicket> creditedTransfers = new ArrayList<>();
     private Action pending;
     private Source selected;
     private Point reachedSource;
     private cc.execution.harvest.Contract.Report harvested;
     private cc.execution.pickup.Contract.Report collected;
+    private LearnedDeposit.Witness stockWitness;
+    private long pickupPosition;
     private boolean observedRipe, reachedDestination, inventoried;
     private int attempts;
     private long latest, activeObservation;
@@ -130,10 +139,11 @@ public final class LearnedTrial {
     public List<TransferReport> transfers() { return List.copyOf(transfers); }
     public Optional<cc.execution.harvest.Contract.Report> harvest() { return Optional.ofNullable(harvested); }
     public Optional<cc.execution.pickup.Contract.Report> held() { return Optional.ofNullable(collected); }
+    public Optional<LearnedDeposit.Witness> stockWitness() { return Optional.ofNullable(stockWitness); }
     public int attempts() { return attempts; }
     public double travel() { return travel; }
     public long latest() { return latest; }
-    public boolean delivered() { return transfers.size() == trial.attempt().quantity(); }
+    public boolean delivered() { return creditedTransfers.size() == trial.attempt().quantity(); }
 
     public DeliveryProgress.Recovered projection(long settled, Reason reason) {
         if (settled < latest || settled > trial.activation().cutoff() || delivered() != (reason == Reason.NONE)
@@ -142,15 +152,15 @@ public final class LearnedTrial {
             throw new IllegalArgumentException("unbound learned settlement");
         }
         var receipts = new ArrayList<UUID>();
-        for (var transfer : transfers) {
-            var pickup = transfer.ticket().pickup().ticket();
+        for (var transfer : creditedTransfers) {
+            var pickup = transfer.pickup().ticket();
             pickup.origin().change().orElseThrow().drops().forEach(drop -> receipts.add(drop.entity()));
             receipts.add(pickup.operation());
-            receipts.add(transfer.ticket().operation());
+            receipts.add(transfer.operation());
         }
         var clock = new DeliveryProgress.LiveBoundary(activeObservation, settled);
         return new DeliveryProgress.Recovered(trial.attempt().grant().actor(), trial.activation().cutoff(),
-            trial.attempt().quantity(), transfers.size(), receipts, Optional.of(clock));
+            trial.attempt().quantity(), creditedTransfers.size(), receipts, Optional.of(clock));
     }
 
     private boolean ready(long observed) {
@@ -208,9 +218,10 @@ public final class LearnedTrial {
                 && (motion.report().samples().isEmpty() || motion.report().samples().getLast().tick() <= result.observed());
             case HARVEST -> evidence instanceof Harvest harvest && valid(harvest, result.observed());
             case PICKUP -> evidence instanceof Pickup pickup && valid(pickup, result.observed());
-            case INVENTORY -> evidence instanceof Inventory read && collected.change().orElseThrow().after().equals(read.actor())
-                && read.revision() >= collected.ticket().origin().change().orElseThrow().revision();
-            case TRANSFER -> evidence instanceof Transfer transfer && valid(transfer, result.observed());
+            case INVENTORY -> evidence instanceof Inventory read && valid(read, result.observed());
+            case TRANSFER -> stockWitness == null
+                ? evidence instanceof Transfer transfer && valid(transfer, result.observed())
+                : evidence instanceof LearnedTransfer learned && valid(learned, result.observed());
         };
     }
 
@@ -244,6 +255,21 @@ public final class LearnedTrial {
     private boolean valid(Pickup measurement, long observed) {
         var report = measurement.report();
         return report.ticket().origin().equals(harvested) && report.ticket().operation().equals(pending.identity())
+            && report.change().map(change -> change.tick() >= pending.observed() && change.tick() <= observed).orElse(true);
+    }
+
+    private boolean valid(Inventory read, long observed) {
+        if (read.revision() < collected.ticket().origin().change().orElseThrow().revision()) return false;
+        return read.scoped()
+            ? collected.ticket().live(observed) && LearnedDeposit.preservesCredit(collected, read.actor())
+            : collected.change().orElseThrow().after().equals(read.actor());
+    }
+
+    private boolean valid(LearnedTransfer measurement, long observed) {
+        var report = measurement.report();
+        var ticket = report.ticket();
+        return ticket.witness().equals(stockWitness) && ticket.transfer().pickup().equals(collected)
+            && ticket.transfer().operation().equals(pending.identity()) && ticket.transfer().pickupSequence() == pickupPosition
             && report.change().map(change -> change.tick() >= pending.observed() && change.tick() <= observed).orElse(true);
     }
 
@@ -292,9 +318,21 @@ public final class LearnedTrial {
             }
             case Motion motion -> moved(motion.report());
             case Harvest harvest -> harvested(harvest.report());
-            case Pickup pickup -> collected(pickup.report());
-            case Inventory observation -> inventoried = true;
-            case Transfer transfer -> transferred(transfer.report());
+            case Pickup pickup -> {
+                collected(pickup.report());
+                pickupPosition = result.action().position();
+            }
+            case Inventory observation -> {
+                inventoried = true;
+                stockWitness = observation.scoped()
+                    ? new LearnedDeposit.Witness(collected, observation.actor(), observation.revision(), latest) : null;
+            }
+            case Transfer transfer -> {
+                var report = transfer.report();
+                if (report.delivered() == 1) transfers.add(report);
+                transferred(report.ticket(), report.outcome());
+            }
+            case LearnedTransfer transfer -> transferred(transfer.report().ticket().transfer(), transfer.report().outcome());
             case Stopped stop -> stopped = stop;
         }
         if (stopped == null) cursor.complete((OrderedCursor.Command) next());
@@ -331,18 +369,20 @@ public final class LearnedTrial {
         }
         collected = report;
         inventoried = false;
+        stockWitness = null;
     }
 
-    private void transferred(TransferReport report) {
-        if (report.delivered() != 1) {
-            fail(report.outcome() == cc.execution.deposit.Contract.TransferOutcome.UNCERTAIN);
+    private void transferred(TransferTicket ticket, TransferOutcome outcome) {
+        if (outcome != TransferOutcome.TRANSFERRED) {
+            fail(outcome == TransferOutcome.UNCERTAIN);
             return;
         }
-        transfers.add(report);
+        creditedTransfers.add(ticket);
         selected = null;
         harvested = null;
         collected = null;
         inventoried = false;
+        stockWitness = null;
     }
 
     private void fail(boolean uncertain) {

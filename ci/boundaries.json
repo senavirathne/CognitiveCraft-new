@@ -134,7 +134,8 @@
     "core/src/main/java/cc/contract/LearnedTrial.java",
     "core/src/main/java/cc/adapter/LearnedTrialJournal.java",
     "core/src/main/java/cc/contract/LearnedArtifact.java",
-    "core/src/main/java/cc/knowledge/artifactstore/LearnedCatalog.java"
+    "core/src/main/java/cc/knowledge/artifactstore/LearnedCatalog.java",
+    "core/src/main/java/cc/execution/deposit/LearnedDeposit.java"
   ],
   "setup": [
     "AGENTS.md",

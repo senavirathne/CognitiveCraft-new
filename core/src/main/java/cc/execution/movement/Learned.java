@@ -6,6 +6,8 @@ import cc.contract.Learning;
 import cc.contract.Tasks;
 import cc.contract.Tasks.Point;
 import cc.contract.Types.Ack;
+import cc.contract.Types.PrincipalSource;
+import cc.execution.deposit.LearnedDeposit;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -91,6 +93,10 @@ public final class Learned {
         Optional<Target> destinationApproach(Tasks.Read read);
         Optional<Navigator> learnedNavigation(Confirmation confirmed, long tick, BooleanSupplier current);
         Optional<LearnedTrial.Inventory> learnedInventory(Tasks.Read read, BooleanSupplier current);
+        default Optional<LearnedDeposit.Destination> bindLearnedDeposit(
+                LearnedDeposit.Ticket ticket, PrincipalSource source) {
+            return Optional.empty();
+        }
     }
 
     /** Bound on the native host turn. No independently owned navigation may be active. */

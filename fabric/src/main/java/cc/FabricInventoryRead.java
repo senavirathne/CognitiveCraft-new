@@ -64,7 +64,7 @@ final class FabricInventoryRead {
         return locate(player, read, current).filter(selected::sameObjects)
             .filter(again -> revision == level.getLevelData().getGameTime()
                 && before.equals(FabricWorld.inventory(again.actor())))
-            .map(again -> new LearnedTrial.Inventory(before, revision));
+            .map(again -> new LearnedTrial.Inventory(before, revision, true));
     }
 
     private static Optional<Loaded> locate(ServerPlayer player, Tasks.Read read, BooleanSupplier connected) {

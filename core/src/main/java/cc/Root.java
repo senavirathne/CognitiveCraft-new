@@ -16,6 +16,7 @@ import cc.contract.LearnedArtifact;
 import cc.contract.LearnedTrial;
 import cc.contract.Learning;
 import cc.execution.movement.Learned;
+import cc.execution.deposit.LearnedDeposit;
 import cc.research.generationrequest.Contract.Fact;
 import cc.research.generationrequest.Contract.Operation;
 import cc.research.generationrequest.OrderedCursor;
@@ -2122,16 +2123,30 @@ final class Root implements App {
                         return;
                     }
                     var ticket = new TransferTicket(order.held().orElseThrow(), action.identity(), pickupPosition);
+                    var witness = order.stockWitness();
+                    if (witness.isPresent()) {
+                        var learned = new LearnedDeposit.Ticket(ticket, witness.orElseThrow());
+                        var destination = nativeWorld.bindLearnedDeposit(learned, source);
+                        if (destination.isEmpty()) return;
+                        var result = LearnedDeposit.execute(learned, confirmedTransfer(ticket), destination.orElseThrow(),
+                            tick, this::working);
+                        store(new LearnedTrial.LearnedTransfer(result));
+                        return;
+                    }
                     var destination = world.bindDeposit(ticket, source);
                     if (destination.isEmpty()) return;
+                    var transfer = new cc.execution.deposit.Real(ticket, confirmedTransfer(ticket),
+                        destination.orElseThrow(), this::working);
+                    store(new LearnedTrial.Transfer(transfer.execute(tick)));
+                }
+
+                private TransferConfirmation confirmedTransfer(TransferTicket ticket) {
                     var ack = transferAck;
                     transferAck = null;
                     // The verified operation position and the pickup custody sequence are distinct.
                     var custody = new Ack(ack.run(), ack.scope(), ack.epoch(), ack.generation(), ack.revision(),
                         ack.expectedRevision(), ticket.pickupSequence() + 1, ack.state());
-                    var proof = new TransferConfirmation(ticket, custody);
-                    var transfer = new cc.execution.deposit.Real(ticket, proof, destination.orElseThrow(), this::working);
-                    store(new LearnedTrial.Transfer(transfer.execute(tick)));
+                    return new TransferConfirmation(ticket, custody);
                 }
 
                 private void refuse() {

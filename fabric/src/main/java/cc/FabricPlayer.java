@@ -2,6 +2,7 @@ package cc;
 
 import cc.contract.LearnedTrial;
 import cc.execution.movement.Learned;
+import cc.execution.deposit.LearnedDeposit;
 import cc.contract.Ports.Player;
 import cc.contract.Tasks;
 import cc.contract.Types.*;
@@ -177,6 +178,18 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
     @Override
     public Optional<cc.execution.deposit.Contract.Destination> bindDeposit(
             cc.execution.deposit.Contract.TransferTicket ticket, PrincipalSource subject) {
+        return bindNativeDeposit(ticket, subject, (player, current) -> FabricDeposit.bind(player, ticket, current));
+    }
+
+    @Override public Optional<LearnedDeposit.Destination> bindLearnedDeposit(
+            LearnedDeposit.Ticket ticket, PrincipalSource subject) {
+        return bindNativeDeposit(ticket.transfer(), subject, (player, current) ->
+            FabricDeposit.bindLearned(player, ticket, current));
+    }
+
+    private <T> Optional<T> bindNativeDeposit(cc.execution.deposit.Contract.TransferTicket ticket,
+                                            PrincipalSource subject,
+                                            java.util.function.BiFunction<ServerPlayer, BooleanSupplier, Optional<T>> bind) {
         var harvest = ticket.pickup().ticket().origin().ticket();
         if (!subject.world().equals(world) || !subject.world().equals(harvest.scope().world()) ||
             !subject.principal().equals(harvest.scope().principal()) || subject.epoch() != harvest.epoch())
@@ -185,7 +198,7 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
             if (!entry.getValue().equals(subject)) continue;
             var link = entry.getKey();
             var current = link.getPlayer();
-            return FabricDeposit.bind(current, ticket, () ->
+            return bind.apply(current, () ->
                 subject.equals(players.get(link)) && link.isAcceptingMessages() && link.getPlayer() == current &&
                 current.connection == link && current.getUUID().equals(subject.principal()));
         }
