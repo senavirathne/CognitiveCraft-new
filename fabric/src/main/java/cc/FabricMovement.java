@@ -13,7 +13,7 @@ import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.level.pathfinder.Path;
 
 /** Host-thread handle for one exact navigation. Never commandeer an unrelated path. */
-final class FabricMovement implements Navigator {
+final class FabricMovement implements Learned.Presence {
     private final ServerPlayer player;
     private final Villager actor;
     private final BooleanSupplier connected;
@@ -155,6 +155,11 @@ final class FabricMovement implements Navigator {
         if(navigation.moveTo(path,.65) && navigation.getPath()==owned && allowed(owned))return true;
         // Once submitted, even a failed acknowledgement needs a single owned stop and a fence.
         throw new IllegalStateException("unconfirmed navigation");
+    }
+    @Override
+    public boolean still() {
+        return owned == null && !stopped && permitted() && actor.onGround() && actor.getNavigation().isDone()
+            && actor.getDeltaMovement().horizontalDistanceSqr() == 0;
     }
     public boolean following(){return owned!=null && !stopped && !actor.getNavigation().isDone();}
     public boolean stop(){

@@ -58,6 +58,14 @@ public final class Learned {
             }
         }
 
+        private boolean alreadyInReach(Position at) {
+            if (!at.reached(target.approach())) return false;
+            if (target.purpose() == Purpose.SOURCE) return true;
+            var chest = read.grant().target();
+            var center = new Position(at.tick(), chest.x() + .5, chest.y() + .5, chest.z() + .5);
+            return at.distance(center) <= 1.25;
+        }
+
         public long sequence() { return 10L + 2L * ordinal; }
         public long workEnd() { return window.cutoff() - Learning.SETTLEMENT_RESERVE; }
 
@@ -85,11 +93,23 @@ public final class Learned {
         Optional<LearnedTrial.Inventory> learnedInventory(Tasks.Read read, BooleanSupplier current);
     }
 
-    public record Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped) {
+    /** Bound on the native host turn. No independently owned navigation may be active. */
+    public interface Presence extends Navigator {
+        boolean still();
+    }
+
+    public record Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped,
+                         boolean alreadyPresent) {
+        public Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped) {
+            this(intent, outcome, samples, workSamples, stopped, false);
+        }
+
         public Report {
             Objects.requireNonNull(outcome);
             samples = List.copyOf(samples);
-            if (samples.isEmpty()) {
+            if (alreadyPresent) {
+                validatePresence(intent, outcome, samples, workSamples, stopped);
+            } else if (samples.isEmpty()) {
                 if (workSamples != -1 || stopped || outcome == Outcome.ARRIVED || outcome == Outcome.ARMED) {
                     throw new IllegalArgumentException("missing learned movement observations");
                 }
@@ -99,6 +119,24 @@ public final class Learned {
         }
 
         public double travel() { return Contract.Report.travel(samples); }
+
+        private static void validatePresence(Intent intent, Outcome outcome, List<Position> path,
+                                             int work, boolean stopped) {
+            if (outcome != Outcome.ARRIVED || stopped || work != Motion.PRESENCE_SAMPLES || path.size() != work) {
+                throw new IllegalArgumentException("invalid learned presence outcome");
+            }
+            var first = path.getFirst();
+            if (first.tick() < intent.read().context().tick() || path.getLast().tick() >= intent.workEnd()
+                || !intent.alreadyInReach(first)) {
+                throw new IllegalArgumentException("presence outside learned work");
+            }
+            for (int i = 1; i < path.size(); i++) {
+                var at = path.get(i);
+                if (at.tick() != first.tick() + i || first.distance(at) != 0) {
+                    throw new IllegalArgumentException("unsettled learned presence");
+                }
+            }
+        }
 
         private static void validateSamples(Intent intent, Outcome outcome, List<Position> path,
                                             int work, boolean stopped) {
@@ -139,9 +177,16 @@ public final class Learned {
 
     public Learned(Intent intent, Confirmation confirmed, long tick, Navigator navigator) {
         if (!confirmed.permits(intent, tick)) throw new IllegalArgumentException("unconfirmed learned movement");
-        motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
-            navigator, intent.precedingAttempts(), intent.previousTravel(),
-            (outcome, samples, work, stopped) -> new Report(intent, outcome, samples, work, stopped));
+        if (navigator instanceof Presence observer) {
+            motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
+                navigator, intent.precedingAttempts(), intent.previousTravel(), intent::alreadyInReach, observer::still,
+                (outcome, samples, work, stopped) -> new Report(intent, outcome, samples, work, stopped,
+                    outcome == Outcome.ARRIVED && !stopped));
+        } else {
+            motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
+                navigator, intent.precedingAttempts(), intent.previousTravel(),
+                (outcome, samples, work, stopped) -> new Report(intent, outcome, samples, work, stopped));
+        }
     }
 
     public Optional<Report> advance(long tick, boolean authorized) {

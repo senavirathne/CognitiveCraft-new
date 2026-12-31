@@ -151,8 +151,8 @@ final class LearnedTrialJournal {
                 out.writeLong(source.revision());
             }
             case LearnedTrial.Motion motion -> {
-                out.writeByte(2);
                 var report = motion.report();
+                out.writeByte(report.alreadyPresent() ? 8 : 2);
                 out.writeUTF(report.outcome().name());
                 out.writeInt(report.workSamples());
                 out.writeBoolean(report.stopped());
@@ -192,9 +192,10 @@ final class LearnedTrialJournal {
     private static LearnedTrial.Evidence readEvidence(DataInputStream in, LearnedTrial state, LearnedTrial.Action pending)
             throws IOException {
         var attempt = state.trial().attempt();
-        return switch (in.readUnsignedByte()) {
+        int kind = in.readUnsignedByte();
+        return switch (kind) {
             case 1 -> new LearnedTrial.Crop(new LearnedTrial.Source(point(in), state(in), in.readLong()));
-            case 2 -> {
+            case 2, 8 -> {
                 var outcome = Outcome.valueOf(in.readUTF());
                 int work = in.readInt();
                 boolean stopped = in.readBoolean();
@@ -205,7 +206,7 @@ final class LearnedTrialJournal {
                     path.add(new Position(in.readLong(), in.readDouble(), in.readDouble(), in.readDouble()));
                 }
                 var intent = pending.motion().orElseThrow(() -> new IOException("missing learned movement arm"));
-                yield new LearnedTrial.Motion(new Learned.Report(intent, outcome, path, work, stopped));
+                yield new LearnedTrial.Motion(new Learned.Report(intent, outcome, path, work, stopped, kind == 8));
             }
             case 3 -> new LearnedTrial.Harvest(required(HarvestCodec.read(in, attempt.scope(), attempt.run(), attempt.trace())));
             case 4 -> new LearnedTrial.Pickup(required(PickupCodec.read(in, state.harvest().orElseThrow())));

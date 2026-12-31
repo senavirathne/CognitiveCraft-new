@@ -5,11 +5,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 import static cc.execution.movement.Contract.*;
 
 /** One server-thread attempt. Path removal starts cleanup, it never proves physical rest. */
 final class Motion<R> {
+    static final int PRESENCE_SAMPLES = 3;
     @FunctionalInterface
     interface Receipt<R> {
         R finish(Outcome outcome, List<Position> samples, int workSamples, boolean stopped);
@@ -19,19 +22,28 @@ final class Motion<R> {
     private final long entry, workEnd, cleanupLimit;
     private final Receipt<R> receipt;
     private final Navigator navigator;
+    private final Predicate<Position> present;
+    private final BooleanSupplier still;
     private final List<Position> path=new ArrayList<>(61);
     private final double remaining;
     private final int attempts;
     private long cutoff,cleanupBy;
     private int workSamples;
-    private boolean sent,stopped;
+    private boolean sent,stopped,observingPresence;
     private Outcome pending;
     private R terminal;
 
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
            int attempts, double spent, Receipt<R> receipt) {
+        this(target, entry, workEnd, cleanupLimit, navigator, attempts, spent, position -> false, () -> false, receipt);
+    }
+
+    Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
+           int attempts, double spent, Predicate<Position> present, BooleanSupplier still, Receipt<R> receipt) {
         this.target = Objects.requireNonNull(target);
         this.navigator = Objects.requireNonNull(navigator);
+        this.present = Objects.requireNonNull(present);
+        this.still = Objects.requireNonNull(still);
         this.receipt = Objects.requireNonNull(receipt);
         this.entry = entry;
         this.workEnd = workEnd;
@@ -64,11 +76,33 @@ final class Motion<R> {
         cleanupBy=Math.min(path.getLast().tick()+20,cleanupLimit);
         return null;
     }
-    private Position sample(long tick){
+    private Position position(long tick){
         var at=navigator.position(tick);
         if(at.tick()!=tick)throw new IllegalStateException("stale motion");
+        return at;
+    }
+    private Position sample(long tick){
+        var at=position(tick);
         path.add(at);
         return at;
+    }
+    private R observePresence(Position at) {
+        observingPresence = true;
+        if (!still.getAsBoolean()) {
+            path.clear();
+            return null;
+        }
+        if (!path.isEmpty()) {
+            var previous = path.getLast();
+            if (at.tick() < previous.tick()) {
+                path.clear();
+                return finish(Outcome.DENIED);
+            }
+            if (at.tick() == previous.tick()) return null;
+            if (at.tick() != previous.tick() + 1 || previous.distance(at) != 0) path.clear();
+        }
+        path.add(at);
+        return path.size() == PRESENCE_SAMPLES ? finish(Outcome.ARRIVED) : null;
     }
     private R settle(long tick,boolean authorized,boolean cancelled){
         if(tick>cleanupBy || !navigator.isolated())return finish(Outcome.UNCERTAIN);
@@ -89,10 +123,17 @@ final class Motion<R> {
     private R turn(long tick,boolean authorized,boolean cancelled){
         if(terminal!=null)return terminal;
         try{
-            if(path.isEmpty()){
+            if(path.isEmpty() || observingPresence){
                 if(cancelled || !authorized || attempts>=32 || remaining<2 || tick<entry
-                    || tick>=workEnd || !navigator.permitted())return finish(Outcome.DENIED);
-                var first=sample(tick);
+                    || tick>=workEnd || !navigator.permitted()){
+                    path.clear();
+                    return finish(Outcome.DENIED);
+                }
+                var first=position(tick);
+                if(present.test(first))return observePresence(first);
+                path.clear();
+                observingPresence=false;
+                path.add(first);
                 if(first.reached(target) || first.distance(new Position(tick,target.x()+.5,target.y(),target.z()+.5))>remaining)
                     return finish(Outcome.BLOCKED);
                 cutoff=Math.min(tick+40,workEnd);
@@ -114,7 +155,13 @@ final class Motion<R> {
             // Keep room for the next bounded segment and one further block to brake.
             if(remaining-charged<2 || !navigator.following())return stop(Outcome.BLOCKED);
             return null;
-        }catch(RuntimeException failure){return stop(Outcome.UNCERTAIN);}
+        }catch(RuntimeException failure){
+            if(observingPresence){
+                path.clear();
+                return finish(Outcome.DENIED);
+            }
+            return stop(Outcome.UNCERTAIN);
+        }
     }
     public Optional<R> advance(long tick,boolean authorized){
         return Optional.ofNullable(turn(tick,authorized,false));
@@ -125,7 +172,10 @@ final class Motion<R> {
     public Optional<Outcome> stopping(){return Optional.ofNullable(pending);}
     public R cancel(long tick){
         if(terminal!=null)return terminal;
-        if(path.isEmpty())return finish(Outcome.DENIED);
+        if(observingPresence || path.isEmpty()){
+            path.clear();
+            return finish(Outcome.DENIED);
+        }
         // A shutdown cannot wait. Never infer a successful cleanup from a single final poll.
         if(sent && tick==path.getLast().tick()+1 && tick<=cutoff){
             try{sample(tick);}catch(RuntimeException ignored){}
