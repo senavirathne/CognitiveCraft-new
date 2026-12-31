@@ -3016,10 +3016,17 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     public void close(){
         beginClose();
         // The server waits for its last batch only at SERVER_STOPPED.
-        if(drain==null)return;
-        try{drain.get(DRAIN_SECONDS,TimeUnit.SECONDS);}
-        catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
-        catch(ExecutionException|TimeoutException failure){throw new IllegalStateException("telemetry shutdown failed");}
+        try {
+            if (drain != null) {
+                drain.get(DRAIN_SECONDS, TimeUnit.SECONDS);
+            } else if (!released.await(DRAIN_SECONDS, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("store shutdown failed");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException failure) {
+            throw new IllegalStateException("telemetry shutdown failed");
+        }
     }
     private final class Export implements Recorder.RecoverySink {
         private static final int CAPACITY=64;
