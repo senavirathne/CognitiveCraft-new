@@ -5,9 +5,13 @@ import java.util.function.BooleanSupplier;
 import cc.contract.Cells;
 import cc.contract.Tasks;
 import cc.execution.movement.Contract.*;
+import cc.execution.movement.BatchRoute;
 import cc.execution.movement.Learned;
+import cc.execution.targetlookup.Contract.Scan;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
@@ -72,6 +76,36 @@ final class FabricMovement implements Learned.ManagedNavigator {
         return Optional.empty();
     }
 
+    static Optional<BatchRoute.Evidence> batchEvidence(ServerPlayer player, Tasks.Read read, Scan field,
+                                                       BooleanSupplier connected) {
+        var actor = nativeActor(player, read, connected).orElse(null);
+        if (actor == null || field.request() != read || FabricWorld.sources(player, read, true).filter(field::equals).isEmpty()) {
+            return Optional.empty();
+        }
+        var itemId = Identifier.tryParse(read.grant().item());
+        if (itemId == null) return Optional.empty();
+        var item = BuiltInRegistries.ITEM.getOptional(itemId).orElse(null);
+        if (item == null || item.getDefaultInstance().isEmpty()) return Optional.empty();
+        var cells = BatchRoute.selectedCells(field);
+        var sources = new ArrayList<Learned.Target>();
+        for (int index = 0; index < cells.size(); index++) {
+            var first = cells.get(index);
+            var single = new Learned.Target(Learned.Purpose.SOURCE, first, field.revision(), field.cells().get(first));
+            if (standingFooting(player, actor, single)) sources.add(single);
+            for (var second : cells.subList(index + 1, cells.size())) {
+                if (first.y() != second.y() || Math.abs(first.x() - second.x()) + Math.abs(first.z() - second.z()) != 1) {
+                    continue;
+                }
+                var other = new Learned.AdjacentCrop(second, field.cells().get(second).orElseThrow());
+                var pair = new Learned.Target(Learned.Purpose.SOURCE, first, field.revision(), field.cells().get(first),
+                    Optional.of(other));
+                if (standingFooting(player, actor, pair)) sources.add(pair);
+            }
+        }
+        return Optional.of(new BatchRoute.Evidence(field, FabricWorld.space(actor.getInventory(), item.getDefaultInstance()),
+            sources));
+    }
+
     static Optional<Navigator> bindLearned(ServerPlayer player, Learned.Confirmation confirmed,
                                            long tick, BooleanSupplier connected) {
         var intent = confirmed.intent();
@@ -116,9 +150,13 @@ final class FabricMovement implements Learned.ManagedNavigator {
         var scan = FabricWorld.sources(player, read, true).orElse(null);
         if (scan == null || !target.crop().equals(scan.cells().get(target.approach()))
             || !Optional.of(second.state()).equals(scan.cells().get(second.point()))) return false;
+        return standingFooting(player, actor, target);
+    }
+
+    private static boolean standingFooting(ServerPlayer player, Villager actor, Learned.Target target) {
         var firstHeight = footingHeight(player, actor, block(target.approach()));
-        var secondHeight = footingHeight(player, actor, block(second.point()));
-        if (firstHeight.isEmpty() || !firstHeight.equals(secondHeight)) return false;
+        if (firstHeight.isEmpty() || target.adjacentCrop().filter(other ->
+            !firstHeight.equals(footingHeight(player, actor, block(other.point())))).isPresent()) return false;
         var stance = actor.getBoundingBox().move(target.standingX() - actor.getX(),
             firstHeight.orElseThrow() - actor.getY(), target.standingZ() - actor.getZ());
         var level = player.level();

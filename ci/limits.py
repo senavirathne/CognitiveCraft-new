@@ -609,6 +609,10 @@ def task_registry(root):
             ['git','show','dec93be0980fbd82c6000996b3b61e0f07183feb:ci/boundaries.json'],cwd=root)):
         raise ValueError('wrong paired source predecessor inventory')
     inventory['implementation'].append('core/src/main/java/cc/execution/deposit/BatchDeposit.java')
+    if inventory != json.loads(subprocess.check_output(
+            ['git','show','3a61203087ae0b570e11312dfc32c3b81deb22d6:ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong batch custody predecessor inventory')
+    inventory['implementation'].append('core/src/main/java/cc/execution/movement/BatchRoute.java')
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')

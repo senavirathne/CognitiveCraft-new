@@ -10,6 +10,7 @@ import cc.contract.Types.Ack;
 import cc.contract.Types.PrincipalSource;
 import cc.execution.deposit.BatchDeposit;
 import cc.execution.deposit.LearnedDeposit;
+import cc.execution.targetlookup.Contract.Scan;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -156,6 +157,9 @@ public final class Learned {
 
     public interface NativeWorld extends Learning.NativeWorld {
         Optional<Target> destinationApproach(Tasks.Read read);
+        default Optional<BatchRoute.Evidence> batchEvidence(Tasks.Read read, Scan field) {
+            return Optional.empty();
+        }
         Optional<Navigator> learnedNavigation(Confirmation confirmed, long tick, BooleanSupplier current);
         Optional<LearnedTrial.Inventory> learnedInventory(Tasks.Read read, BooleanSupplier current);
         default Optional<LearnedDeposit.Destination> bindLearnedDeposit(

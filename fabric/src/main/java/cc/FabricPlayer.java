@@ -1,7 +1,9 @@
 package cc;
 
 import cc.contract.LearnedTrial;
+import cc.execution.movement.BatchRoute;
 import cc.execution.movement.Learned;
+import cc.execution.targetlookup.Contract.Scan;
 import cc.execution.deposit.BatchDeposit;
 import cc.execution.deposit.LearnedDeposit;
 import cc.contract.Ports.Player;
@@ -107,6 +109,20 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
             var link = entry.getKey();
             var current = link.getPlayer();
             return FabricMovement.destinationApproach(current, read, () ->
+                subject.equals(players.get(link)) && link.isAcceptingMessages() && link.getPlayer() == current
+                    && current.connection == link && current.getUUID().equals(subject.principal()));
+        }
+        return Optional.empty();
+    }
+
+    @Override public Optional<BatchRoute.Evidence> batchEvidence(Tasks.Read read, Scan field) {
+        var subject = read.subject();
+        if (!subject.world().equals(world)) return Optional.empty();
+        for (var entry : players.entrySet()) {
+            if (!entry.getValue().equals(subject)) continue;
+            var link = entry.getKey();
+            var current = link.getPlayer();
+            return FabricMovement.batchEvidence(current, read, field, () ->
                 subject.equals(players.get(link)) && link.isAcceptingMessages() && link.getPlayer() == current
                     && current.connection == link && current.getUUID().equals(subject.principal()));
         }

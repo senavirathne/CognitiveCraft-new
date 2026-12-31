@@ -141,7 +141,8 @@
     "fabric/src/main/java/cc/FabricPathArrival.java",
     "fabric/src/main/java/cc/mixin/PathArrivalMixin.java",
     "fabric/src/main/resources/cognitivecraft.mixins.json",
-    "core/src/main/java/cc/execution/deposit/BatchDeposit.java"
+    "core/src/main/java/cc/execution/deposit/BatchDeposit.java",
+    "core/src/main/java/cc/execution/movement/BatchRoute.java"
   ],
   "setup": [
     "AGENTS.md",
