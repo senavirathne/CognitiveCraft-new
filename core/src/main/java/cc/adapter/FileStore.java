@@ -428,7 +428,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     }
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
     private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9, PICKUP=10, DEPOSIT=11;
-    private static final byte DELIVERY_PROGRESS = 12, DELIVERY_RECOVERY = 13;
+    private static final byte DELIVERY_PROGRESS = 12, RECOVERY_WITH_CUSTODY = 13, DELIVERY_RECOVERY = 14;
     private static final int DELIVERY_RECOVERY_VERSION = 14;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
@@ -729,8 +729,23 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             for(var item:pickup.origin().change().orElseThrow().drops())receipts.add(item.entity());
             if(held)receipts.add(pickup.operation());
         }
-        static Snapshot recoveryRow(Head head,DeliveryProgress progress){
+        private static void deliveryReceipts(List<UUID> receipts,TransferReport report){
+            pickupReceipts(receipts,report.ticket().pickup().ticket(),true);
+            receipts.add(report.ticket().operation());
+        }
+        private static DeliveryProgress.Recovered confirmedRecovery(DeliveryProgress progress){
+            var receipts=new ArrayList<UUID>();
+            progress.first().ifPresent(r->deliveryReceipts(receipts,r));
+            progress.later().flatMap(DeliveryProgress.Later::receipt).ifPresent(r->deliveryReceipts(receipts,r));
+            return recoveredResult(progress,receipts);
+        }
+        private static DeliveryProgress.Recovered recoveredResult(DeliveryProgress progress,List<UUID> receipts){
             var demand=progress.demand();
+            return new DeliveryProgress.Recovered(demand.grant().actor(),demand.deadline(),demand.quantity(),
+                progress.confirmed(),receipts);
+        }
+        // Validate the original trial encoding before presenting its delivery-only view.
+        private static DeliveryProgress.Recovered historicalRecovery(Head head,DeliveryProgress progress){
             var receipts=new ArrayList<UUID>();
             pickupReceipts(receipts,head.pickup(),head.deposit()!=null);
             progress.first().ifPresent(r->receipts.add(r.ticket().operation()));
@@ -738,17 +753,33 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 pickupReceipts(receipts,leg.pickup(),leg.deposit().isPresent());
                 leg.receipt().ifPresent(r->receipts.add(r.ticket().operation()));
             });
-            var result=new DeliveryProgress.Recovered(demand.grant().actor(),demand.deadline(),demand.quantity(),
-                progress.confirmed(),receipts);
+            return recoveredResult(progress,receipts);
+        }
+        static Snapshot recoveryRow(Head head,DeliveryProgress progress){
+            return recoveryRow(head,progress,confirmedRecovery(progress));
+        }
+        private static Snapshot recoveryRow(Head head,DeliveryProgress progress,DeliveryProgress.Recovered result){
+            var demand=progress.demand();
             return new Snapshot(head.scope(),Math.incrementExact(head.epoch()),Math.incrementExact(head.generation()),
                 head.revision()+1,Lifecycle.recoveredDelivery(demand.run(),demand.trace(),result));
         }
-        boolean recoveryMatches(Snapshot row){
+        boolean recoveryMatches(Snapshot row,boolean historical){
             var run=row.status().run();
             var before=heads.get(run);
             var progress=deliveries.get(run);
-            return before!=null && before.phase()==Phase.PENDING && before.revision()==1 &&
-                progress!=null && row.equals(recoveryRow(before,progress));
+            if(before==null || before.phase()!=Phase.PENDING || before.revision()!=1 || progress==null)return false;
+            var expected=historical?historicalRecovery(before,progress):confirmedRecovery(progress);
+            return row.equals(recoveryRow(before,progress,expected));
+        }
+        Snapshot deliveryReadback(Snapshot row)throws IOException{
+            var status=row.status();
+            if(status.delivery().isEmpty())return row;
+            var progress=deliveries.get(status.run());
+            if(!published || progress==null)throw new IOException("unverified recovered delivery");
+            var confirmed=confirmedRecovery(progress);
+            if(status.delivery().filter(confirmed::equals).isPresent())return row;
+            return new Snapshot(row.scope(),row.epoch(),row.generation(),row.revision(),
+                Lifecycle.recoveredDelivery(status.run(),status.trace(),confirmed));
         }
         void fold(Change event)throws Exception{
             if(event.kind()==DELIVERY_PROGRESS){
@@ -780,8 +811,9 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var row=event.row();
             var status=row.status();
             var before=heads.get(status.run());
-            if(event.kind()==DELIVERY_RECOVERY){
-                if(!recoveryMatches(row))throw new IOException("unbound recovered delivery");
+            if(event.kind()==DELIVERY_RECOVERY || event.kind()==RECOVERY_WITH_CUSTODY){
+                if(!recoveryMatches(row,event.kind()==RECOVERY_WITH_CUSTODY))
+                    throw new IOException("unbound recovered delivery");
                 projectHead(event);
                 return;
             }
@@ -847,7 +879,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 if(Lifecycle.reserved(status))held.add(status.run());
                 else held.remove(status.run());
                 if(status.phase()==Phase.CLOSED && !Lifecycle.refused(status)
-                        && watched.ids().contains(status.run()))answer=status;
+                        && watched.ids().contains(status.run()))
+                    answer=status.delivery().isPresent()?
+                        Lifecycle.recoveredDelivery(status.run(),status.trace(),confirmedRecovery(deliveries.get(status.run()))):
+                        status;
             }
             heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
                 row.generation(),status.phase(),Lifecycle.refused(status),fingerprint,answer,MotionCodec.ticket(status),
@@ -886,13 +921,14 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private Snapshot checked(Path file,boolean recovery)throws Exception{
         byte[] data=sealed(file);
         var row=decode(file,data);
-        if((commandResult(row.status()) || row.status().motion().isPresent() || row.status().harvest().isPresent()) && !book.published)throw new IOException("unpublished command");
+        if((commandResult(row.status()) || row.status().motion().isPresent() || row.status().harvest().isPresent() ||
+                row.status().delivery().isPresent()) && !book.published)throw new IOException("unpublished command");
         book.verify(row,data);
         if(recovery && book.scan!=null){
             try{book.scan.fold(new Change(LEGACY,data,row));}
             catch(Exception invalid){book.scan=null;} // Full validation remains mandatory on save.
         }
-        return row;
+        return book.deliveryReadback(row);
     }
     private static void append(DataOutputStream out,Change event)throws IOException{
         append(out,event.kind(),event.payload());
@@ -1593,7 +1629,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var head=book.heads.get(id);
             if(opening ? head!=null : head==null || head.revision()!=expected)return conflict;
             if(recovered){
-                if(!closing || !book.recoveryMatches(s))return conflict;
+                if(!closing || !book.recoveryMatches(s,false))return conflict;
             }else{
                 if(!Book.pickupTransition(head,s,request.armKind()) || !Book.depositTransition(head,s,request.armKind()))
                     return conflict;
