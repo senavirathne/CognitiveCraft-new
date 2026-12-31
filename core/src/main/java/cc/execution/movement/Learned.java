@@ -3,6 +3,7 @@ package cc.execution.movement;
 import cc.contract.Cells;
 import cc.contract.LearnedTrial;
 import cc.contract.Learning;
+import cc.contract.LearnedExecution;
 import cc.contract.Tasks;
 import cc.contract.Tasks.Point;
 import cc.contract.Types.Ack;
@@ -39,29 +40,36 @@ public final class Learned {
         }
     }
 
-    public record Intent(Learning.Activation window, Tasks.Read read, Target target, UUID operation,
+    public record Intent(LearnedExecution.Window executionWindow, Tasks.Read read, Target target, UUID operation,
                          int ordinal, int precedingAttempts, double previousTravel, boolean effectReach) {
         public Intent(Learning.Activation window, Tasks.Read read, Target target, UUID operation,
                       int ordinal, int precedingAttempts, double previousTravel) {
             this(window, read, target, operation, ordinal, precedingAttempts, previousTravel, false);
         }
 
+        public Intent(Learning.Activation window, Tasks.Read read, Target target, UUID operation,
+                      int ordinal, int precedingAttempts, double previousTravel, boolean effectReach) {
+            this(LearnedExecution.Window.trial(window), read, target, operation, ordinal,
+                precedingAttempts, previousTravel, effectReach);
+        }
+
+        public Learning.Activation window() { return executionWindow.activation().orElseThrow(); }
+
         public Intent {
             Objects.requireNonNull(operation);
             var context = read.context();
-            var attempt = window.preparation().attempt();
-            if (window.preparation().stage() != Learning.Stage.DELIVER
-                || !read.grant().equals(attempt.grant()) || read.quantity() != attempt.quantity()
+            var attempt = executionWindow.request();
+            if (!read.grant().equals(attempt.grant()) || read.quantity() != attempt.quantity()
                 || !context.scope().equals(attempt.scope()) || !context.run().equals(attempt.run())
                 || context.epoch() != attempt.epoch() || context.generation() != attempt.generation()
-                || context.budget().start() != window.entry() || context.deadline() != window.cutoff()
+                || context.budget().start() != executionWindow.entry() || context.deadline() != executionWindow.cutoff()
                 || context.budget().reserve() != Learning.SETTLEMENT_RESERVE
                 || !target.belongsTo(attempt.grant()) || effectReach && target.purpose() != Purpose.DESTINATION
                 || ordinal < 1 || ordinal > 256
                 || precedingAttempts < 0 || precedingAttempts >= 32
                 || !(previousTravel >= 0 && previousTravel <= 32)
                 || operation.equals(attempt.run()) || operation.equals(attempt.trace())
-                || operation.equals(window.preparation().proof())) {
+                || executionWindow.activation().filter(active -> operation.equals(active.preparation().proof())).isPresent()) {
                 throw new IllegalArgumentException("learned movement intent");
             }
         }
@@ -77,10 +85,10 @@ public final class Learned {
         }
 
         public long sequence() { return 10L + 2L * ordinal; }
-        public long workEnd() { return window.cutoff() - Learning.SETTLEMENT_RESERVE; }
+        public long workEnd() { return executionWindow.cutoff() - Learning.SETTLEMENT_RESERVE; }
 
         private boolean permits(Ack acknowledgement, long tick) {
-            return window.preparation().attempt().matches(acknowledgement, sequence())
+            return executionWindow.request().matches(acknowledgement, sequence())
                 && tick >= read.context().tick() && tick < workEnd();
         }
     }

@@ -2,6 +2,7 @@ package cc.adapter;
 
 import cc.contract.Cells;
 import cc.contract.LearnedTrial;
+import cc.contract.LearnedExecution;
 import cc.contract.Learning;
 import cc.contract.Outcomes.Reason;
 import cc.contract.Tasks;
@@ -55,12 +56,12 @@ final class LearnedTrialJournal {
         return uuid(in);
     }
 
-    static byte[] encode(Learning.Trial trial, Step step) throws IOException {
+    static byte[] encode(LearnedExecution execution, Step step) throws IOException {
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
             out.writeInt(VERSION);
-            uuid(out, trial.attempt().run());
-            uuid(out, trial.lease());
+            uuid(out, execution.request().run());
+            uuid(out, execution.lease());
             switch (step) {
                 case Arm arm -> {
                     out.writeByte(arm.value().motion().filter(Learned.Intent::effectReach).isPresent() ? 4 : 1);
@@ -83,21 +84,21 @@ final class LearnedTrialJournal {
     }
 
     static Step decode(byte[] bytes, LearnedTrial state) throws IOException {
-        var trial = state.trial();
+        var execution = state.execution();
         try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
-            if (!readRun(in).equals(trial.attempt().run()) || !uuid(in).equals(trial.lease())) {
+            if (!readRun(in).equals(execution.request().run()) || !uuid(in).equals(execution.lease())) {
                 throw new IOException("foreign learned operation");
             }
             int part = in.readUnsignedByte();
             var result = switch (part) {
-                case 1, 4 -> new Arm(readAction(in, trial, part == 4));
+                case 1, 4 -> new Arm(readAction(in, execution, part == 4));
                 case 2 -> {
                     var pending = state.pending().orElseThrow(() -> new IOException("unarmed learned report"));
                     if (!uuid(in).equals(pending.identity())) throw new IOException("unrelated learned report");
                     long observed = in.readLong();
                     yield new Report(new LearnedTrial.Result(pending, observed, readEvidence(in, state, pending)));
                 }
-                case 3 -> new Condition(readCondition(in, trial));
+                case 3 -> new Condition(readCondition(in, execution));
                 default -> throw new IOException("unknown learned operation");
             };
             if (in.read() != -1) throw new IOException("trailing learned operation");
@@ -123,7 +124,7 @@ final class LearnedTrialJournal {
         out.writeDouble(move.previousTravel());
     }
 
-    private static LearnedTrial.Action readAction(DataInputStream in, Learning.Trial trial, boolean effectReach)
+    private static LearnedTrial.Action readAction(DataInputStream in, LearnedExecution execution, boolean effectReach)
             throws IOException {
         int ordinal = in.readInt();
         var operation = Operation.valueOf(in.readUTF());
@@ -131,13 +132,13 @@ final class LearnedTrialJournal {
         long observed = in.readLong();
         Optional<Learned.Intent> move = Optional.empty();
         if (in.readBoolean()) {
-            var read = readRead(in, trial, observed);
+            var read = readRead(in, execution, observed);
             var purpose = Learned.Purpose.valueOf(in.readUTF());
             var approach = point(in);
             long revision = in.readLong();
             var crop = purpose == Learned.Purpose.SOURCE ? Optional.of(state(in)) : Optional.<Cells.State>empty();
             var target = new Learned.Target(purpose, approach, revision, crop);
-            move = Optional.of(new Learned.Intent(trial.activation(), read, target, identity, ordinal,
+            move = Optional.of(new Learned.Intent(execution.executionWindow(), read, target, identity, ordinal,
                 in.readInt(), in.readDouble(), effectReach));
         } else if (effectReach) throw new IOException("missing destination reach intent");
         return new LearnedTrial.Action(ordinal, operation, identity, observed, move);
@@ -197,7 +198,7 @@ final class LearnedTrialJournal {
 
     private static LearnedTrial.Evidence readEvidence(DataInputStream in, LearnedTrial state, LearnedTrial.Action pending)
             throws IOException {
-        var attempt = state.trial().attempt();
+        var attempt = state.execution().request();
         int kind = in.readUnsignedByte();
         return switch (kind) {
             case 1 -> new LearnedTrial.Crop(new LearnedTrial.Source(point(in), state(in), in.readLong()));
@@ -249,11 +250,11 @@ final class LearnedTrialJournal {
         out.writeInt(space.destinationSquared());
     }
 
-    private static LearnedTrial.Condition readCondition(DataInputStream in, Learning.Trial trial) throws IOException {
+    private static LearnedTrial.Condition readCondition(DataInputStream in, LearnedExecution execution) throws IOException {
         int ordinal = in.readInt();
         var fact = Fact.valueOf(in.readUTF());
         long observed = in.readLong();
-        var space = fact == Fact.SPACE ? Optional.of(new Tasks.Facts(readRead(in, trial, observed), in.readLong(),
+        var space = fact == Fact.SPACE ? Optional.of(new Tasks.Facts(readRead(in, execution, observed), in.readLong(),
             observed, in.readInt(), in.readInt(), in.readInt(), in.readInt(), in.readInt())) : Optional.<Tasks.Facts>empty();
         return new LearnedTrial.Condition(ordinal, fact, observed, space);
     }
@@ -263,11 +264,11 @@ final class LearnedTrialJournal {
         uuid(out, read.context().predecessor());
     }
 
-    private static Tasks.Read readRead(DataInputStream in, Learning.Trial trial, long tick) throws IOException {
+    private static Tasks.Read readRead(DataInputStream in, LearnedExecution execution, long tick) throws IOException {
         String operation = in.readUTF();
         UUID predecessor = uuid(in);
-        var attempt = trial.attempt();
-        var active = trial.activation();
+        var attempt = execution.request();
+        var active = execution.executionWindow();
         var grant = attempt.grant();
         var scope = attempt.scope();
         var context = new Context(scope, attempt.epoch(), attempt.run(), attempt.generation(), active.cutoff(),

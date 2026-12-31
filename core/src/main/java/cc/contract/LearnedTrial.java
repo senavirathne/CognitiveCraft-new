@@ -98,7 +98,7 @@ public final class LearnedTrial {
         public long position() { return 10L + 2L * ordinal; }
     }
 
-    private final Learning.Trial trial;
+    private final LearnedExecution execution;
     private final OrderedCursor cursor;
     private final Set<UUID> identities = new HashSet<>();
     private final Set<Point> harvestedCells = new HashSet<>();
@@ -118,18 +118,23 @@ public final class LearnedTrial {
     private Stopped stopped;
 
     public LearnedTrial(Learning.Trial trial, Candidate verified) {
-        if (verified.fixtures() != 4 || !Learning.digest(verified.response().getBytes(java.nio.charset.StandardCharsets.UTF_8))
-            .equals(trial.responseDigest())) {
-            throw new IllegalArgumentException("unrelated checked program");
-        }
-        this.trial = trial;
-        cursor = new OrderedCursor(verified.program(), trial.attempt().quantity());
-        latest = activeObservation = trial.observed();
-        var attempt = trial.attempt();
-        identities.addAll(List.of(attempt.run(), attempt.trace(), trial.lease(), trial.activation().preparation().proof()));
+        this((LearnedExecution) trial, verified);
     }
 
-    public Learning.Trial trial() { return trial; }
+    public LearnedTrial(LearnedExecution execution, Candidate verified) {
+        if (verified.fixtures() != 4 || !Learning.digest(verified.response().getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            .equals(execution.responseDigest())) {
+            throw new IllegalArgumentException("unrelated checked program");
+        }
+        this.execution = execution;
+        var request = execution.request();
+        cursor = new OrderedCursor(verified.program(), request.quantity());
+        latest = activeObservation = execution.observed();
+        identities.addAll(List.of(request.run(), request.trace(), execution.lease(), execution.proof()));
+    }
+
+    public Learning.Trial trial() { return (Learning.Trial) execution; }
+    public LearnedExecution execution() { return execution; }
     public OrderedCursor.Node next() { return cursor.next(); }
     public Optional<Source> selected() { return Optional.ofNullable(selected); }
     public Optional<Point> reachedSource() { return Optional.ofNullable(reachedSource); }
@@ -143,12 +148,12 @@ public final class LearnedTrial {
     public int attempts() { return attempts; }
     public double travel() { return travel; }
     public long latest() { return latest; }
-    public boolean delivered() { return creditedTransfers.size() == trial.attempt().quantity(); }
+    public boolean delivered() { return creditedTransfers.size() == execution.request().quantity(); }
 
     public DeliveryProgress.Recovered projection(long settled, Reason reason) {
-        if (settled < latest || settled > trial.activation().cutoff() || delivered() != (reason == Reason.NONE)
+        if (settled < latest || settled > execution.executionWindow().cutoff() || delivered() != (reason == Reason.NONE)
             || pending != null && reason != Reason.STORAGE_UNAVAILABLE && reason != Reason.INTERRUPTED
-                && settled < trial.workEnd()) {
+                && settled < execution.workEnd()) {
             throw new IllegalArgumentException("unbound learned settlement");
         }
         var receipts = new ArrayList<UUID>();
@@ -159,12 +164,12 @@ public final class LearnedTrial {
             receipts.add(transfer.operation());
         }
         var clock = new DeliveryProgress.LiveBoundary(activeObservation, settled);
-        return new DeliveryProgress.Recovered(trial.attempt().grant().actor(), trial.activation().cutoff(),
-            trial.attempt().quantity(), creditedTransfers.size(), receipts, Optional.of(clock));
+        return new DeliveryProgress.Recovered(execution.request().grant().actor(), execution.executionWindow().cutoff(),
+            execution.request().quantity(), creditedTransfers.size(), receipts, Optional.of(clock));
     }
 
     private boolean ready(long observed) {
-        return !delivered() && pending == null && stopped == null && observed >= latest && observed < trial.workEnd();
+        return !delivered() && pending == null && stopped == null && observed >= latest && observed < execution.workEnd();
     }
 
     public boolean permits(Action action) {
@@ -188,8 +193,9 @@ public final class LearnedTrial {
 
     private boolean permitsMotion(Action action) {
         var intent = action.motion().orElseThrow();
-        return intent.window().equals(trial.activation()) && intent.precedingAttempts() == attempts
-            && Double.compare(intent.previousTravel(), travel) == 0;
+        return intent.executionWindow().equals(execution.executionWindow()) && intent.precedingAttempts() == attempts
+            && Double.compare(intent.previousTravel(), travel) == 0
+            && (execution instanceof Learning.Trial || boundWork(intent.read()));
     }
 
     private static boolean effect(Operation operation) {
@@ -206,7 +212,7 @@ public final class LearnedTrial {
 
     public boolean permits(Result result) {
         if (pending == null || !pending.equals(result.action()) || result.observed() < latest
-            || result.observed() > trial.activation().cutoff()) {
+            || result.observed() > execution.executionWindow().cutoff()) {
             return false;
         }
         var evidence = result.evidence();
@@ -226,7 +232,7 @@ public final class LearnedTrial {
     }
 
     private boolean valid(Source source) {
-        var grant = trial.attempt().grant();
+        var grant = execution.request().grant();
         return source != null && Cells.inside(grant, source.point()) && source.state().block().equals(grant.crop())
             && !harvestedCells.contains(source.point()) && (reachedSource == null || reachedSource.equals(source.point()))
             && (selected == null || selected.point().equals(source.point()));
@@ -235,11 +241,11 @@ public final class LearnedTrial {
     private boolean valid(Harvest measurement, long observed) {
         var report = measurement.report();
         var ticket = report.ticket();
-        var attempt = trial.attempt();
+        var attempt = execution.request();
         var cell = ticket.grant();
         boolean matches = ticket.collecting() && ticket.scope().equals(attempt.scope()) && ticket.run().equals(attempt.run())
             && ticket.trace().equals(attempt.trace()) && ticket.epoch() == attempt.epoch() && ticket.generation() == attempt.generation()
-            && ticket.deadline() == trial.activation().cutoff() && cell.first().equals(selected.point())
+            && ticket.deadline() == execution.executionWindow().cutoff() && cell.first().equals(selected.point())
             && sameFields(cell, attempt.grant());
         if (!matches) return false;
         return report.change().map(change -> change.tick() >= pending.observed() && change.tick() <= observed
@@ -286,13 +292,18 @@ public final class LearnedTrial {
     }
 
     private boolean matches(Read read, long observed) {
-        var attempt = trial.attempt();
+        var attempt = execution.request();
         Context now = read.context();
         return read.grant().equals(attempt.grant()) && read.quantity() == attempt.quantity()
             && now.scope().equals(attempt.scope()) && now.run().equals(attempt.run()) && now.epoch() == attempt.epoch()
             && now.generation() == attempt.generation() && now.tick() == observed
-            && now.deadline() == trial.activation().cutoff() && now.budget().start() == trial.activation().entry()
-            && now.budget().reserve() == Learning.SETTLEMENT_RESERVE;
+            && now.deadline() == execution.executionWindow().cutoff() && now.budget().start() == execution.executionWindow().entry()
+            && now.budget().reserve() == Learning.SETTLEMENT_RESERVE
+            && (execution instanceof Learning.Trial || boundWork(read));
+    }
+
+    private boolean boundWork(Read read) {
+        return "work".equals(read.intent().operation()) && execution.lease().equals(read.context().predecessor());
     }
 
     public void observe(Condition condition) {
@@ -309,7 +320,7 @@ public final class LearnedTrial {
     public void accept(Result result) {
         if (!permits(result)) throw new IllegalArgumentException("ordered result refused");
         latest = result.observed();
-        if (latest < trial.workEnd()) activeObservation = latest;
+        if (latest < execution.workEnd()) activeObservation = latest;
         pending = null;
         switch (result.evidence()) {
             case Crop crop -> {

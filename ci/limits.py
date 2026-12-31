@@ -590,6 +590,13 @@ def task_registry(root):
             ['git','show',LEARNED_CUSTODY_PARENT+':ci/boundaries.json'],cwd=root)):
         raise ValueError('wrong learned custody predecessor source inventory')
     inventory['implementation'].append('core/src/main/java/cc/execution/deposit/LearnedDeposit.java')
+    if inventory != json.loads(subprocess.check_output(
+            ['git','show','ba1cf482dca8201699d79554898ae4003dc09f44:ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong ordinary learned work predecessor source inventory')
+    inventory['implementation'].extend((
+        'core/src/main/java/cc/contract/LearnedExecution.java',
+        'core/src/main/java/cc/contract/LearnedWork.java',
+    ))
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')

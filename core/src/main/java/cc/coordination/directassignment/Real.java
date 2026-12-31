@@ -3,14 +3,16 @@ package cc.coordination.directassignment;
 import cc.contract.Cells.*;
 import cc.contract.Types.*;
 import cc.contract.Learning;
+import cc.contract.LearnedWork;
 import cc.contract.Lookup;
 import java.util.*;
 
 /** Server-thread ownership. A lease can only be used or released by its exact holder. */
 public final class Real implements Contract, Learning.Coordinator {
-    private sealed interface Seat permits Planned, Learned {}
+    private sealed interface Seat permits Planned, Learned, Ordinary {}
     private record Planned(Claim claim) implements Seat {}
     private record Learned(Learning.Trial claim) implements Seat {}
+    private record Ordinary(LearnedWork claim) implements Seat {}
 
     private final Map<UUID,Seat> active=new HashMap<>();
     public Optional<Claim> claim(Plan plan,Context now){
@@ -46,5 +48,17 @@ public final class Real implements Contract, Learning.Coordinator {
 
     @Override public boolean release(Learning.Trial claim) {
         return held(claim) && active.remove(claim.attempt().grant().actor()) != null;
+    }
+
+    @Override public boolean claim(LearnedWork work) {
+        return active.putIfAbsent(work.request().grant().actor(), new Ordinary(work)) == null;
+    }
+
+    @Override public boolean held(LearnedWork work) {
+        return active.get(work.request().grant().actor()) instanceof Ordinary seat && seat.claim() == work;
+    }
+
+    @Override public boolean release(LearnedWork work) {
+        return held(work) && active.remove(work.request().grant().actor()) != null;
     }
 }

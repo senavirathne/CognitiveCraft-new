@@ -62,11 +62,12 @@ public final class Learning {
             }
         }
 
+        public LearnedExecution.Request request() {
+            return new LearnedExecution.Request(scope, run, trace, epoch, generation, revision, grant, quantity);
+        }
+
         public boolean matches(Ack acknowledgement, long position) {
-            return acknowledgement != null && acknowledgement.committed() && acknowledgement.run().equals(run)
-                && acknowledgement.scope().equals(scope) && acknowledgement.epoch() == epoch
-                && acknowledgement.generation() == generation && acknowledgement.revision() == revision
-                && acknowledgement.expectedRevision() == revision && acknowledgement.sequence() == position;
+            return request().matches(acknowledgement, position);
         }
     }
 
@@ -144,10 +145,14 @@ public final class Learning {
         Optional<Trial> claim(Activation activation, Result result, Ack confirmation, long tick);
         boolean held(Trial trial);
         boolean release(Trial trial);
+        boolean claim(LearnedWork work);
+        boolean held(LearnedWork work);
+        boolean release(LearnedWork work);
     }
 
     /** One live claim bound to the exact checked result and confirmed delivery activation. */
-    public record Trial(Activation activation, UUID lease, String responseDigest, long observed) {
+    public record Trial(Activation activation, UUID lease, String responseDigest, long observed)
+            implements LearnedExecution {
         public Trial {
             Objects.requireNonNull(lease);
             Objects.requireNonNull(responseDigest);
@@ -161,8 +166,8 @@ public final class Learning {
         }
 
         public Attempt attempt() { return activation.preparation().attempt(); }
-        public long position() { return 11; }
-        public long workEnd() { return activation.cutoff() - SETTLEMENT_RESERVE; }
+        @Override public LearnedExecution.Window executionWindow() { return LearnedExecution.Window.trial(activation); }
+        @Override public UUID proof() { return activation.preparation().proof(); }
 
         public boolean binds(Result checked) {
             var prepared = activation.preparation();
