@@ -2,6 +2,10 @@ package cc.research.irvalidation;
 
 import cc.contract.Cells;
 import cc.contract.Lookup.Body;
+import cc.research.generationrequest.Contract.*;
+import cc.research.providers.LocalModel;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /** Bounded source instructions or a chain of unary target reads. */
@@ -26,5 +30,54 @@ public final class Real implements Contract {
             bodies.addFirst(new Body(key,1,1,opcode,dependencies));
         }
         return new Cells.Program(pin,bodies);
+    }
+
+    public List<Instruction> validateLearned(String response) {
+        if (response.getBytes(StandardCharsets.UTF_8).length > 4_096
+            || !(LocalModel.json(response) instanceof Map<?,?> shape)
+            || !shape.keySet().equals(Set.of("version", "body")) || !BigInteger.ONE.equals(shape.get("version"))) {
+            throw new IllegalArgumentException("model program schema");
+        }
+        var body = learned(shape.get("body"), 1);
+        if (instructionCount(body) > 256) throw new IllegalArgumentException("instruction bound");
+        return body;
+    }
+
+    private List<Instruction> learned(Object raw, int depth) {
+        if (!(raw instanceof List<?> values) || values.isEmpty() || values.size() > 256 || depth > 4) {
+            throw new IllegalArgumentException("model instructions");
+        }
+        var result = new ArrayList<Instruction>();
+        for (var item : values) {
+            if (item instanceof String name) {
+                var op = Arrays.stream(Operation.values()).filter(value -> value.code().equals(name)).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException("unbound model operation"));
+                result.add(op);
+            } else if (item instanceof Map<?,?> block && block.keySet().equals(Set.of("repeat", "do"))
+                    && "quantity".equals(block.get("repeat"))) {
+                result.add(new Repeat(learned(block.get("do"), depth + 1)));
+            } else if (item instanceof Map<?,?> block && block.keySet().equals(Set.of("if", "then"))
+                    && block.get("if") instanceof String condition) {
+                var fact = Arrays.stream(Fact.values()).filter(value -> value.name().toLowerCase(Locale.ROOT).equals(condition))
+                    .findFirst().orElseThrow(() -> new IllegalArgumentException("unbound model predicate"));
+                result.add(new Guard(fact, learned(block.get("then"), depth + 1)));
+            } else {
+                throw new IllegalArgumentException("model instruction schema");
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private long instructionCount(List<Instruction> body) {
+        long count = 0;
+        for (var instruction : body) {
+            count += switch (instruction) {
+                case Operation op -> 1;
+                case Repeat repeat -> 1 + 8 * instructionCount(repeat.body());
+                case Guard guard -> 1 + instructionCount(guard.body());
+            };
+            if (count > 256) return count;
+        }
+        return count;
     }
 }

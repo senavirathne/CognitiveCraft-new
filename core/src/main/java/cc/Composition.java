@@ -117,6 +117,14 @@ public final class Composition {
         }
         return root(world,host,mode,ticks,player,storage,clock,()->{},recorder);
     }
+    public static App bindLearningServer(UUID world, Mode mode, int ticks, Player player, Storage storage, Clock clock,
+                                         cc.research.providers.LocalModel model) {
+        requireServerAdapters(player, storage, clock);
+        if (mode != Mode.PRODUCTION || ticks < 1 || ticks > 20) throw new IllegalArgumentException("invalid learning host");
+        return new Root(world, Host.SERVER, mode, ticks, player, storage, clock, () -> {}, new Graph(mode),
+            ((FileStore) storage).recorder(mode), Objects.requireNonNull(model));
+    }
+
     // CC-4: a server binds only its registered release adapters, in both modes, before it uses any.
     private static void requireServerAdapters(Player player,Storage storage,Clock clock){
         if(!(storage instanceof FileStore)||!named(player,"cc.FabricPlayer")||!named(clock,"cc.ServerClock"))

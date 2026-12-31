@@ -14,13 +14,20 @@ final class TaskDirectory implements Directory {
     private record Address(UUID principal,String key,String source,String destination){}
     private final Map<Address,Grant> grants;
     private final Set<String> keys;
-    static final TaskDirectory EMPTY=new TaskDirectory(Map.of(),Map.of(),Set.of());
+    static final TaskDirectory EMPTY = new TaskDirectory(Map.of(), Map.of(), Set.of(), Set.of());
     private final Map<Grant,Cells.Policy> policies;
     private final Set<Grant> nativeDeliveries;
+    private final Set<Grant> learningGrants;
     Optional<Cells.Policy> policy(Grant grant){return Optional.ofNullable(policies.get(grant));}
     boolean supportsTwoCellDelivery(Grant grant){return nativeDeliveries.contains(grant);}
 
-    private TaskDirectory(Map<Address,Grant> rows,Map<Grant,Cells.Policy> rules,Set<Grant> deliveries){
+    boolean permitsLearning(Grant grant) {
+        return learningGrants.contains(grant);
+    }
+
+    private TaskDirectory(Map<Address,Grant> rows, Map<Grant,Cells.Policy> rules, Set<Grant> deliveries,
+                          Set<Grant> learningGrants) {
+        this.learningGrants = Set.copyOf(learningGrants);
         policies=Map.copyOf(rules);
         nativeDeliveries=Set.copyOf(deliveries);
         grants=Map.copyOf(rows);
@@ -44,6 +51,7 @@ final class TaskDirectory implements Directory {
             var rules=new HashMap<Grant,Cells.Policy>();
             var kinds=new HashMap<String,String>();
             var deliveries=new HashSet<Grant>();
+            var learningGrants = new HashSet<Grant>();
             var lines=new String(data,StandardCharsets.US_ASCII).lines().iterator();
             while(lines.hasNext()){
                 var v=lines.next().split(" ",-1);
@@ -53,11 +61,14 @@ final class TaskDirectory implements Directory {
                 boolean inventory=v[0].equals("v6");
                 boolean deposit=v[0].equals("v7");
                 boolean nativeDelivery=v[0].equals("v9");
+                boolean learning = v[0].equals("v10");
                 boolean boundedDelivery=nativeDelivery || v[0].equals("v8");
                 boolean transfers=deposit || boundedDelivery;
                 boolean cell=move || harvest || pickup || inventory || transfers || v[0].equals("v2");
-                if((cell?v.length<19 || v.length>23:v.length!=18 || !v[0].equals("v1")) ||
-                   !v[1].equals(world.toString()))return EMPTY;
+                boolean validShape = v[0].equals("v1") && v.length == 18
+                    || cell && v.length >= 19 && v.length <= 23
+                    || learning && v.length == 19 && v[18].equals("wheat-delivery-v1");
+                if (!validShape || !v[1].equals(world.toString())) return EMPTY;
                 var grant=new Grant(world,UUID.fromString(v[2]),UUID.fromString(v[3]),v[4],v[5],v[6],v[7],v[8],
                     point(v,9),Integer.parseInt(v[12]),Integer.parseInt(v[13]),v[14],point(v,15));
                 if(!v[2].equals(grant.principal().toString()) || !v[3].equals(grant.actor().toString()))return EMPTY;
@@ -84,8 +95,13 @@ final class TaskDirectory implements Directory {
                 var key=new Address(grant.principal(),grant.key(),grant.source(),grant.destination());
                 if(entries.putIfAbsent(key,grant)!=null)return EMPTY;
                 if(nativeDelivery)deliveries.add(grant);
+                if (learning) {
+                    if (!grant.item().equals(grant.crop())
+                        || Cells.inside(grant, grant.target())) return EMPTY;
+                    learningGrants.add(grant);
+                }
             }
-            return new TaskDirectory(entries,rules,deliveries);
+            return new TaskDirectory(entries, rules, deliveries, learningGrants);
         }catch(IOException|IllegalArgumentException invalid){return EMPTY;}
     }
     private static Point point(String[] v,int i){

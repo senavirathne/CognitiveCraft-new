@@ -12,6 +12,8 @@ import cc.contract.Tasks;
 import cc.contract.Lookup;
 import cc.contract.Cells;
 import cc.contract.DeliveryProgress;
+import cc.contract.Learning;
+import cc.research.providers.LocalModel;
 import cc.adapter.FileStore;
 import cc.execution.deposit.Contract.TransferConfirmation;
 import cc.execution.deposit.Contract.TransferOutcome;
@@ -33,6 +35,7 @@ import static cc.platform.Lifecycle.*;
 final class Root implements App {
     private record Request(List<Component> route,Object input,String operation,Intent structured){}
     private record Entry(Scope scope,Status status){}
+    private enum LearningStep { PREPARING, ACTIVATING, QUEUED, CALL_INTENT, RESPONSE, RESULT }
     private enum DeliveryStep {
         DECLARED, HARVEST, PICKUP_ARMED, PICKUP, DEPOSIT_ARMED, DEPOSIT, RECEIPT, SOURCE_RESERVED
     }
@@ -49,6 +52,7 @@ final class Root implements App {
     private final Runnable hostTick;
     private final long origin;
     private final Recorder recorder;
+    private final LocalModel model;
     private final Recorder.TimeoutBuffer timeouts=new Recorder.TimeoutBuffer();
     Recorder.TimeoutEvents timeoutEvents(){
         confined();
@@ -65,6 +69,7 @@ final class Root implements App {
     // Closed and fenced runs, oldest first.
     private final SequencedMap<UUID,Entry> history=new LinkedHashMap<>();
     private final Scheduler<Run> scheduler=new Scheduler<>();
+    private final Map<UUID,Run> learners = new LinkedHashMap<>();
     private final Thread thread=Thread.currentThread();
     private final Queue<Snapshot> recovery=new ArrayDeque<>();
     // Independent of the 64-entry status window. Rebuilt during the all-page scan.
@@ -136,6 +141,12 @@ final class Root implements App {
 
     Root(UUID world,Host host,Mode mode,int delay,Player player,Storage store,Clock clock,Runnable hostTick,
          Composition.Graph graph,Recorder recorder){
+        this(world, host, mode, delay, player, store, clock, hostTick, graph, recorder, null);
+    }
+
+    Root(UUID world, Host host, Mode mode, int delay, Player player, Storage store, Clock clock, Runnable hostTick,
+         Composition.Graph graph, Recorder recorder, LocalModel model) {
+        this.model = model;
         this.recorder=recorder;
         this.world=Objects.requireNonNull(world);
         this.host=Objects.requireNonNull(host);
@@ -161,6 +172,7 @@ final class Root implements App {
         int count=positions.count();
         if(count>HOT_LIMIT)return count;
         count+=scheduler.count(run->!positions.includes(run.id));
+        for (var run : learners.values()) if (!positions.includes(run.id)) count++;
         for(var run:unresolved)if(!run.accepted && !positions.includes(run.id))count++;
         for(var entry:history.values()){
             var status=entry.status();
@@ -188,7 +200,7 @@ final class Root implements App {
         Reservations positions=available ? retention.reservations() : Lifecycle::reserved;
         if(available)history.values().removeIf(entry->!retained(entry) && !positions.reserved(entry.status()));
         // Pending starts reserve capacity but only an accepted start displaces a closed result.
-        if(history.size()+scheduler.count(run->run.accepted)<=HOT_LIMIT)return;
+        if(history.size()+scheduler.count(run->run.accepted)+learners.size()<=HOT_LIMIT)return;
         // A fence is an unresolved fact, so only closed runs are evicted.
         for(var it=history.values().iterator();it.hasNext();){
             if(!positions.reserved(it.next().status())){it.remove();return;}
@@ -534,6 +546,7 @@ final class Root implements App {
             // Keep the high-water mark and all cutoffs. This turn can revoke but never grant.
             clockFenced=true;
             scheduler.slice(Run::clockFault);
+            List.copyOf(learners.values()).forEach(Run::clockFault);
             return;
         }
         if(elapsed==tick)return;
@@ -541,6 +554,7 @@ final class Root implements App {
         tick=elapsed;
         if(!available){observeStartup();return;}
         unresolved.removeIf(Run::settle);
+        List.copyOf(learners.values()).forEach(Run::advance);
         scheduler.slice(Run::advance);
         if(!damaged.isEmpty())checkRepairs();
     }
@@ -555,6 +569,7 @@ final class Root implements App {
         }
         stopped=true;
         scheduler.slice(Run::shutdownMotion);
+        List.copyOf(learners.values()).forEach(Run::shutdownMotion);
         sessions.clear();
         try{store.close();}
         catch(RuntimeException|Error failure){closeFailure=failure;throw failure;}
@@ -687,8 +702,8 @@ final class Root implements App {
     public Status status(PrincipalSource who,UUID key){
         confined();
         if(ready()&&valid(who)){
-            var run=scheduler.find(who.principal());
-            if(run!=null&&run.accepted&&run.id.equals(key))return run.current();
+            var run = activeRun(who, key);
+            if (run != null && run.accepted) return run.current();
             var stored=history.get(key);
             if(stored!=null && stored.scope().equals(scope(who,mode))){
                 var answer=retention.current(stored.scope(),stored.status());
@@ -700,19 +715,32 @@ final class Root implements App {
     public Status cancel(PrincipalSource who,UUID key){
         confined();
         if(ready()&&valid(who)){
-            var run=scheduler.find(who.principal());
-            if(run!=null&&run.id.equals(key)&&run.phase==Phase.ACTIVE){
+            var run = activeRun(who, key);
+            if (run != null && run.phase == Phase.ACTIVE) {
                 run.cancel(Reason.CANCELLED);
             }
         }
         return status(who,key);
     }
+    private Run activeRun(PrincipalSource who, UUID key) {
+        var scheduled = scheduler.find(who.principal());
+        if (scheduled != null && scheduled.id.equals(key)) return scheduled;
+        var learner = learners.get(key);
+        return learner != null && learner.scope.equals(scope(who, mode)) ? learner : null;
+    }
+
     public List<UUID> suggest(PrincipalSource who,boolean cancellable){
         confined();
         if(!ready()||!valid(who))return List.of();
         List<UUID> ids=new ArrayList<>();
         var run=scheduler.find(who.principal());
         if(run!=null&&run.accepted&&(!cancellable||run.phase==Phase.ACTIVE))ids.add(run.id);
+        for (var learner : learners.values()) {
+            if (ids.size() == 16) break;
+            if (learner.scope.equals(scope(who, mode)) && (!cancellable || learner.phase == Phase.ACTIVE)) {
+                ids.add(learner.id);
+            }
+        }
         if(!cancellable)for(var item:history.values()){
             if(ids.size()==16)break;
             if(item.scope().equals(scope(who,mode))&&retained(item))ids.add(item.status().run());
@@ -725,6 +753,8 @@ final class Root implements App {
         final Scope scope;
         final UUID id=UUID.randomUUID(),trace=UUID.randomUUID();
         final long start=tick,deadline=tick+400;
+        private long closingDeadline = deadline;
+        private LearningRun learning;
         private int handoffs;
         private long lastProgress=-1,lastExpiry=-1;
         private void expired(TimeoutLimit limit,TimeoutActivity activity,long cutoff){
@@ -798,8 +828,15 @@ final class Root implements App {
                 ?new Composition.Inspection(id,generation,scope,request.structured()):null;
         }
         Status current(){
-            if(phase==Phase.FENCED)return fenced(id,trace,stages,deadline-tick,fence,deposited);
-            return transition(id,trace,phase,stages,deadline-tick,null);
+            if(phase==Phase.FENCED)return fenced(id,trace,stages,closingDeadline-tick,fence,deposited);
+            if (learning != null && phase == Phase.ACTIVE && learning.live != null) {
+                long remaining = Math.max(0, learning.live.cutoff() - tick);
+                String status = learning.live.preparation().stage() == Learning.Stage.WAIT_FOR_MODEL
+                    ? "Learning, waiting for the model" : "Learning, checking the proposed procedure";
+                return new Status(id, trace, phase, stages, remaining, Optional.empty(),
+                    status + " run " + id + " trace=" + trace + " remaining=" + remaining);
+            }
+            return transition(id,trace,phase,stages,closingDeadline-tick,null);
         }
         private Ticket reserveMotion(){
             if(command==null || host!=Host.SERVER || mode!=Mode.PRODUCTION || !"teach".equals(operation)
@@ -881,7 +918,7 @@ final class Root implements App {
                 status=attach(status,report);
             }
             expected=new Snapshot(scope,source.epoch(),generation,revision+1,status);
-            publication=Math.min(tick+100,deadline);
+            publication=Math.min(tick+100,closingDeadline);
             ack=(status.reply().isPresent()?Composition.settlement(store,expected,revision,null)
                 :store.compareAndSet(scope,expected,revision)).toCompletableFuture();
         }
@@ -950,7 +987,7 @@ final class Root implements App {
             phase=Phase.CLOSING;
             value=null;
             waiting=null;
-            try{write(transition(id,trace,Phase.CLOSED,stages,deadline-tick,terminal),1);}
+            try{write(transition(id,trace,Phase.CLOSED,stages,closingDeadline-tick,terminal),1);}
             catch(RuntimeException ex){fail(Fence.STORAGE);}
         }
         private void stopNavigation(){
@@ -960,6 +997,10 @@ final class Root implements App {
             }
         }
         void shutdownMotion(){
+            if (learning != null && phase == Phase.ACTIVE) {
+                learning.stop(Reason.INTERRUPTED);
+                return;
+            }
             if(bounded!=null && bounded.started() && phase==Phase.ACTIVE){
                 bounded.stop(Reason.INTERRUPTED);
                 return;
@@ -978,6 +1019,10 @@ final class Root implements App {
             write(Lifecycle.interrupt(admission.status(),false),1);
         }
         void cancel(Reason why){
+            if (learning != null && phase == Phase.ACTIVE) {
+                learning.stop(why);
+                return;
+            }
             if(bounded!=null && bounded.started() && phase==Phase.ACTIVE){
                 if(events!=null)events.cancelled(why);
                 bounded.stop(why);
@@ -1065,6 +1110,7 @@ final class Root implements App {
             boolean notified=phase==Phase.FENCED;
             phase=result.phase();
             scheduler.release(source.principal(),this);
+            learners.remove(id, this);
             remember(scope,status);
             if(events!=null){
                 if(phase==Phase.CLOSED)events.terminal(status.terminal().orElseThrow());
@@ -1073,6 +1119,10 @@ final class Root implements App {
             reply(source,result.message());
         }
         void clockFault(){
+            if (learning != null && phase == Phase.ACTIVE) {
+                learning.stop(Reason.INTERRUPTED);
+                return;
+            }
             if(bounded!=null && bounded.started() && phase==Phase.ACTIVE){
                 bounded.holdActor();
                 expected=bounded.repairOffer(admission);
@@ -1121,6 +1171,8 @@ final class Root implements App {
         void fail(Fence cause){
             if(phase==Phase.FENCED)return;
             scheduler.release(source.principal(),this);
+            learners.remove(id, this);
+            if (learning != null) learning.release();
             if(!accepted){
                 if(prepared!=null){stopDecision(Reason.STORAGE_UNAVAILABLE);return;}
                 // Withdraw a queued opening. Only readback can settle a write already underway.
@@ -1172,7 +1224,7 @@ final class Root implements App {
             }
             // Release the scheduler, but keep the history reservation while durability is unknown.
             if(cause==Fence.STORAGE||cause==Fence.UNAVAILABLE||cause==Fence.CLOCK){
-                due=cause==Fence.CLOCK?tick+1:deadline;
+                due=cause==Fence.CLOCK?tick+1:closingDeadline;
                 settlement=new RecoveryWindow(due);
                 unresolved.add(this);
             }
@@ -1211,7 +1263,7 @@ final class Root implements App {
             reread=read(0);
         }
         CompletableFuture<ReadResult> read(long cursor){
-            readBy=Math.max(deadline+READ_RETRY,tick+100);
+            readBy=Math.max(closingDeadline+READ_RETRY,tick+100);
             try{return Composition.readSettlement(store,scope,id,cursor).toCompletableFuture();}
             catch(RuntimeException ex){return CompletableFuture.failedFuture(ex);}
         }
@@ -1419,7 +1471,8 @@ final class Root implements App {
             var fresh=new Context(scope,source.epoch(),id,generation,deadline,context.budget(),
                 first.sequence(),first.predecessor(),tick,false);
             var query=new Tasks.Read(fresh,source,command,original.grant());
-            var policy=((cc.adapter.FileStore)store).policy(query.grant());
+            var files = (FileStore) store;
+            var policy = files.policy(query.grant());
             if(policy.isPresent()){
                 var configured=policy.get();
                 var support=Lookup.Support.DIRECT;
@@ -1432,7 +1485,8 @@ final class Root implements App {
             var observation=((World)player).observe(query);
             if(observation.request()!=query || !valid(source) || context.tick()!=tick ||
                 !catalog.authorized(request))throw new IllegalStateException("stale renewed observation");
-            return new Lookup.Input(view,stages.getLast(),catalog.revision(),true,graph.support(),Optional.of(observation));
+            var support = permitsLearning(files, query.grant()) ? Lookup.Support.DIRECT : graph.support();
+            return new Lookup.Input(view, stages.getLast(), catalog.revision(), true, support, Optional.of(observation));
         }
         CommandReply resolved(Lookup.Decision decision){
             return new CommandReply(switch(decision.route()){
@@ -1458,6 +1512,249 @@ final class Root implements App {
                 };
             });
         }
+        private boolean permitsLearning(FileStore files, Tasks.Grant grant) {
+            return files.permitsLearning(grant) && player instanceof Learning.NativeWorld nativeWorld
+                && nativeWorld.supportsDelivery(grant);
+        }
+
+        private boolean startLearning(Lookup.Decision decision) {
+            if (model == null || start > Long.MAX_VALUE - 24_400 || admission == null || !accepted) return false;
+            var slot = model.reserve(id).orElse(null);
+            if (slot == null) return false;
+            try {
+                learning = new LearningRun((FileStore) store, decision.input().view(), model, slot);
+                learning.prepare(Learning.Stage.WAIT_FOR_MODEL, stages.getLast().output(), deadline - 121);
+                return true;
+            } catch (RuntimeException failure) {
+                model.release(slot);
+                learning = null;
+                throw failure;
+            }
+        }
+
+        private final class LearningRun {
+            private final FileStore files;
+            private final Lookup.View lookup;
+            private final LocalModel model;
+            private final LocalModel.Slot slot;
+            private final Learning.Attempt attempt;
+            private final cc.research.generationrequest.Real generationRequest =
+                new cc.research.generationrequest.Real();
+            private Learning.Preparation prepared;
+            private Learning.Activation offered, live;
+            private Learning.Call call;
+            private LearningStep step;
+            private CompletableFuture<Ack> saving, readback;
+            private CompletableFuture<ModelAnswer> response;
+            private ModelAnswer answered;
+            private Learning.Result result;
+            private int inputBytes, outputBytes;
+            private long started;
+            private UUID lastProof;
+            private byte[] packet;
+            private boolean released;
+
+            LearningRun(FileStore files, Lookup.View lookup, LocalModel model, LocalModel.Slot slot) {
+                this.files = files;
+                this.lookup = lookup;
+                this.model = model;
+                this.slot = slot;
+                var request = lookup.request().authorized();
+                var limits = new Learning.Limits(start, 12_000, 12_000, 400, start + 24_400);
+                attempt = new Learning.Attempt(scope, id, trace, source.epoch(), generation, admission.revision(),
+                    request.grant(), request.quantity(), limits);
+            }
+
+            void prepare(Learning.Stage stage, UUID proof, long cutoff) {
+                prepared = new Learning.Preparation(attempt, stage, proof, tick, cutoff,
+                    new Learning.Charges(0, 0, 0, 4));
+                beginSave(LearningStep.PREPARING, files.prepareLearning(prepared));
+            }
+
+            private void beginSave(LearningStep next, CompletionStage<Ack> work) {
+                started = tick;
+                step = next;
+                saving = work.toCompletableFuture();
+                readback = null;
+            }
+
+            private Reason prerequisite() {
+                var catalog = files.catalog();
+                if (released || !valid(source) || generation != attempt.generation()
+                    || !permitsLearning(files, attempt.grant()) || !files.eligible(scope, attempt.grant().actor())
+                    || !catalog.authorized(lookup.request())) return Reason.AUTHORITY_DENIED;
+                return catalog.revision() == lookup.revision() && catalog.method(lookup.request()).isEmpty()
+                    ? Reason.NONE : Reason.STALE_OBSERVATION;
+            }
+
+            void advance() {
+                var blocker = prerequisite();
+                if (blocker != Reason.NONE) {
+                    stop(blocker);
+                    return;
+                }
+                long cutoff = switch (step) {
+                    case PREPARING -> prepared.previousCutoff();
+                    case ACTIVATING -> offered.cutoff();
+                    case QUEUED, CALL_INTENT, RESPONSE, RESULT -> live.cutoff();
+                };
+                if (tick > cutoff) {
+                    expired(TimeoutLimit.EXECUTION_WINDOW, TimeoutActivity.COMPONENT_WAIT, cutoff);
+                    stop(Reason.BUDGET_EXHAUSTED);
+                    return;
+                }
+                switch (step) {
+                    case PREPARING -> {
+                        var confirmed = confirmation(prepared.position());
+                        if (confirmed == null) return;
+                        lastProof = prepared.proof();
+                        offered = prepared.confirm(confirmed, tick).orElse(null);
+                        if (offered == null) {
+                            stop(Reason.BUDGET_EXHAUSTED);
+                            return;
+                        }
+                        closingDeadline = attempt.limits().hardDeadline();
+                        beginSave(LearningStep.ACTIVATING, files.activateLearning(offered));
+                    }
+                    case ACTIVATING -> {
+                        var confirmed = confirmation(offered.position());
+                        if (confirmed == null) return;
+                        if (tick >= offered.cutoff()) {
+                            stop(Reason.BUDGET_EXHAUSTED);
+                            return;
+                        }
+                        live = offered;
+                        if (live.preparation().stage() == Learning.Stage.WAIT_FOR_MODEL) {
+                            step = LearningStep.QUEUED;
+                            scheduler.release(source.principal(), Run.this);
+                            learners.put(id, Run.this);
+                            reply(source, currentStatus());
+                        } else dispatchIntent(Optional.empty(), Optional.empty());
+                    }
+                    case QUEUED -> {
+                        if (model.holds(slot)) prepare(Learning.Stage.LEARN, slot.proof(), live.cutoff());
+                    }
+                    case CALL_INTENT -> {
+                        var confirmed = confirmation(call.position());
+                        if (confirmed == null) return;
+                        lastProof = call.id();
+                        response = model.generate(slot, call, confirmed, tick, packet).thenApplyAsync(answer -> {
+                            var evaluation = answer.state() == LocalModel.State.ANSWERED
+                                ? generationRequest.check(answer.content(), attempt.quantity()) : null;
+                            return new ModelAnswer(answer, evaluation);
+                        });
+                        inputBytes += packet.length;
+                        packet = null;
+                        step = LearningStep.RESPONSE;
+                    }
+                    case RESPONSE -> receiveAnswer();
+                    case RESULT -> {
+                        if (confirmation(result.position()) != null) {
+                            lastProof = result.proof();
+                            useResult();
+                        }
+                    }
+                }
+            }
+
+            private String currentStatus() { return Run.this.current().message(); }
+
+            private Ack confirmation(long position) {
+                if (saving.isDone() && !saving.isCompletedExceptionally()) {
+                    var answer = saving.join();
+                    if (attempt.matches(answer, position)) return answer;
+                }
+                if (readback == null && (saving.isDone() || tick >= started + READ_RETRY)) {
+                    var read = switch (step) {
+                        case PREPARING -> files.readLearning(prepared);
+                        case ACTIVATING -> files.readLearning(offered);
+                        case CALL_INTENT -> files.readModelCall(call);
+                        case RESULT -> files.readModelResult(result);
+                        default -> throw new IllegalStateException("no outstanding learning publication");
+                    };
+                    readback = read.toCompletableFuture();
+                }
+                if (readback == null || !readback.isDone()) return null;
+                var answer = readback.isCompletedExceptionally() ? null : readback.join();
+                if (attempt.matches(answer, position)) return answer;
+                if (answer != null && answer.state() == WriteState.CONFLICT) stop(Reason.STORAGE_UNAVAILABLE);
+                else if (tick >= started + READ_RETRY) {
+                    readback = null;
+                    started = tick;
+                }
+                return null;
+            }
+
+            private void dispatchIntent(Optional<cc.research.generationrequest.Contract.Failure> feedback,
+                                        Optional<Learning.Rejection> rejection) {
+                packet = generationRequest.encode(attempt.quantity(), feedback);
+                call = new Learning.Call(live, UUID.randomUUID(), rejection.isPresent() ? 2 : 1,
+                    tick, packet.length, Learning.digest(packet), rejection);
+                beginSave(LearningStep.CALL_INTENT, files.prepareModelCall(call));
+            }
+
+            private void receiveAnswer() {
+                if (!response.isDone()) return;
+                if (response.isCompletedExceptionally()) {
+                    stop(Reason.MODEL_UNAVAILABLE);
+                    return;
+                }
+                answered = response.join();
+                if (answered.reply().state() != LocalModel.State.ANSWERED) {
+                    stop(Reason.MODEL_UNAVAILABLE);
+                    return;
+                }
+                outputBytes += answered.reply().bytes();
+                if (outputBytes > 6_144) {
+                    stop(Reason.ARTIFACT_INVALID);
+                    return;
+                }
+                boolean checked = answered.evaluation() instanceof cc.research.generationrequest.Contract.Candidate;
+                result = new Learning.Result(call, UUID.randomUUID(), tick, answered.reply().content(), checked,
+                    new Learning.Charges(call.number(), inputBytes, outputBytes, checked ? 0 : 4));
+                beginSave(LearningStep.RESULT, files.saveModelResult(result));
+            }
+
+            private void useResult() {
+                if (answered.evaluation() instanceof cc.research.generationrequest.Contract.Failure failure) {
+                    if (call.number() != 1 || tick == live.cutoff()) {
+                        stop(Reason.ARTIFACT_INVALID);
+                        return;
+                    }
+                    dispatchIntent(Optional.of(failure),
+                        Optional.of(new Learning.Rejection(call.id(), result.responseDigest(), result.responseBytes())));
+                    return;
+                }
+                stop(Reason.UNSUPPORTED_PRIMITIVE);
+            }
+
+            void release() {
+                if (released) return;
+                released = true;
+                model.release(slot);
+            }
+
+            void stop(Reason reason) {
+                if (phase != Phase.ACTIVE) return;
+                release();
+                if (lastProof == null) {
+                    var shell = reason == Reason.CANCELLED ? Shell.CANCELLED
+                        : reason == Reason.INTERRUPTED ? Shell.INTERRUPTED : Shell.FAILED;
+                    finish(shell, reason);
+                    return;
+                }
+                var prior = stages.getLast();
+                String code = reason == Reason.UNSUPPORTED_PRIMITIVE ? "CANDIDATE_CHECKED" : "LEARNING_STOPPED";
+                stages.add(new Stage(Research, Binding.REAL, 4, code, lastProof, prior.output(),
+                    UUID.randomUUID(), 2, tick - start, false));
+                phase = Phase.CLOSING;
+                value = null;
+                write(Lifecycle.learning(id, trace, stages, closingDeadline - tick, reason), 1);
+            }
+        }
+
+        private record ModelAnswer(LocalModel.Reply reply, cc.research.generationrequest.Contract.Evaluation evaluation) {}
+
         private final class BoundedDelivery {
             final FileStore files;
             final DeliveryProgress.Demand demand;
@@ -1921,7 +2218,12 @@ final class Root implements App {
                         }
                         reply=new CommandReply(Answer.CELL_NO_MODEL);
                     }else reply=resolved(decision);
-                }else reply=resolved(decision);
+                } else if (decision.route() == Route.MISSING_IMPLEMENTATION && operation.equals("teach")
+                    && input.observation().orElse(null) instanceof Tasks.Facts facts
+                    && permitsLearning((FileStore) store, facts.request().grant())) {
+                    if (startLearning(decision)) return;
+                    reply = new CommandReply(Answer.CELL_NO_MODEL);
+                } else reply=resolved(decision);
             }else if(stages.size()==4 && value instanceof Cells.Plan plan && output instanceof Optional<?> lease){
                 if(lease.orElse(null) instanceof Cells.Claim owned && owned.plan()==plan && graph.leases.held(owned)){
                     claim=owned;forward(owned);return;
@@ -1997,8 +2299,8 @@ final class Root implements App {
             try{
                 if(phase==Phase.CLEANUP){if(moving!=null)navigate();else clean();return;}
                 if(phase==Phase.RECONCILING){
-                    if(!readBack()&&tick>=deadline){
-                        expired(TimeoutLimit.HARD_DEADLINE,TimeoutActivity.CLOSE_READBACK,deadline);
+                    if(!readBack()&&tick>=closingDeadline){
+                        expired(TimeoutLimit.HARD_DEADLINE,TimeoutActivity.CLOSE_READBACK,closingDeadline);
                         // The budget ended with the stored row unread: fence, free the slot, and keep reading.
                         fail(Fence.UNAVAILABLE);
                     }
@@ -2037,6 +2339,10 @@ final class Root implements App {
                     // Once admitted, settlement is server-owned across disconnects.
                     if(!valid(source)){fail(Fence.STORAGE);return;}
                     admit();
+                    return;
+                }
+                if (learning != null) {
+                    learning.advance();
                     return;
                 }
                 if(moving!=null){navigate();return;}

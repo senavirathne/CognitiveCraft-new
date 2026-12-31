@@ -4,6 +4,7 @@ import cc.platform.Lifecycle.AdmissionStore;
 import cc.platform.Recorder;
 import cc.contract.Types.*;
 import cc.contract.Cells;
+import cc.contract.Learning;
 import cc.contract.DeliveryProgress;
 import cc.contract.DeliveryProgress.Continuation;
 import cc.contract.DeliveryProgress.Demand;
@@ -35,6 +36,9 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private volatile TaskDirectory tasks=TaskDirectory.EMPTY;
     public Optional<Cells.Policy> policy(Tasks.Grant grant){return tasks.policy(grant);}
     public boolean supportsTwoCellDelivery(Tasks.Grant grant){return tasks.supportsTwoCellDelivery(grant);}
+    public boolean permitsLearning(Tasks.Grant grant) {
+        return tasks.permitsLearning(grant);
+    }
     private Cells.Index methods(){
         var view=published;
         return view==null?new Cells.Index(0,Map.of()):view.methods();
@@ -120,6 +124,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private static boolean commandResult(Status status){
         return status.reply().isPresent() || !status.stages().isEmpty() && status.stages().getFirst().binding()==Binding.REAL;
     }
+    private static boolean learningResult(Status status) {
+        return commandResult(status) && status.terminal().flatMap(Terminal::last)
+            .filter(ResearchEnd.NOT_ADMITTED::equals).isPresent();
+    }
+
     private static byte[] encode(Snapshot s)throws IOException{
         var buf=new ByteArrayOutputStream();
         try(var out=new DataOutputStream(buf)){
@@ -136,10 +145,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             boolean collection=status.harvest().map(h->h.ticket().collecting()).orElse(false);
             boolean deposit=status.deposit().isPresent();
             boolean delivery=status.delivery().isPresent();
+            boolean learned = learningResult(status);
             boolean live=status.delivery().filter(result->result.live().isPresent()).isPresent();
             if(status.harvest().isPresent())out.writeInt(deposit?DEPOSIT_VERSION:collection?11:10);
             if(status.motion().isPresent())out.writeInt(status.motion().get().workSamples()<0?8:9);
-            out.writeInt(live?DELIVERY_LIVE_VERSION:delivery?DELIVERY_RECOVERY_VERSION:
+            out.writeInt(learned?LEARNING_SETTLEMENT_VERSION:live?DELIVERY_LIVE_VERSION:delivery?DELIVERY_RECOVERY_VERSION:
                 inventory?INVENTORY_RESULT_VERSION:observation?7:commandResult(status)?6:
                 Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
             uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());out.writeUTF(scope.mode().name());
@@ -155,6 +165,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 var end=status.terminal().get();
                 out.writeUTF(end.shell().name());out.writeUTF(end.reason().name());
                 if(delivery)DeliveryJournal.writeRecovered(out,status.delivery().orElseThrow());
+                else if(learned)out.writeBoolean(false);
                 else if(commandResult(status)){
                     out.writeBoolean(status.reply().isPresent());
                     if(status.reply().isPresent()){
@@ -215,7 +226,40 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             Arrays.copyOfRange(all,payload.length,all.length)))throw new IOException();
         return payload;
     }
+    private static void validateLearning(Snapshot row) throws IOException {
+        var status = row.status();
+        if (!canonical(row.scope()) || row.revision() != 2 || row.epoch() < 0 || row.generation() < 1
+            || status.remaining() < 0 || status.remaining() > 24_400 || status.stages().size() != 4
+            || status.reply().isPresent() || status.motion().isPresent() || status.harvest().isPresent()
+            || status.pickup().isPresent() || status.deposit().isPresent() || status.delivery().isPresent()) {
+            throw new IOException("learning settlement shape");
+        }
+        var owners = List.of(Component.Domain, Component.Knowledge, Component.Resolver, Component.Research);
+        var previous = status.trace();
+        var outputs = new HashSet<UUID>();
+        outputs.add(previous);
+        var reason = status.terminal().orElseThrow().reason();
+        for (int i = 0; i < owners.size(); i++) {
+            var step = status.stages().get(i);
+            String code = i < 3 ? "command" : reason == Reason.UNSUPPORTED_PRIMITIVE
+                ? "CANDIDATE_CHECKED" : "LEARNING_STOPPED";
+            if (step.owner() != owners.get(i) || step.binding() != Binding.REAL || step.sequence() != i + 1
+                || !code.equals(step.code()) || step.version() != 2 || step.previewOnly()
+                || !previous.equals(step.predecessor()) || !outputs.add(step.output()) || step.evidence() == null) {
+                throw new IOException("learning settlement lineage");
+            }
+            previous = step.output();
+        }
+        if (!status.equals(Lifecycle.learning(status.run(), status.trace(), status.stages(), status.remaining(), reason))) {
+            throw new IOException("invalid learning settlement result");
+        }
+    }
+
     private static void validate(Snapshot row)throws IOException{
+        if (learningResult(row.status())) {
+            validateLearning(row);
+            return;
+        }
         if(row.status().delivery().isPresent()){
             var status=row.status();
             var result=status.delivery().orElseThrow();
@@ -327,6 +371,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
             boolean inventory=version==INVENTORY_RESULT_VERSION;
+            boolean learned = version == LEARNING_SETTLEMENT_VERSION;
             boolean live=version==DELIVERY_LIVE_VERSION;
             boolean delivery=live || version==DELIVERY_RECOVERY_VERSION;
             boolean deposit=version==DEPOSIT_VERSION;
@@ -335,7 +380,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             boolean bounded=version==9;
             boolean motion=version==8 || bounded;
             if(motion || harvest)version=in.readInt();
-            if(inventory || delivery)version=6;
+            if(inventory || delivery || learned)version=6;
             if(version<1 || version>7)throw new UnsupportedOperationException();
             var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
             long epoch=in.readLong(), generation=in.readLong(),revision=in.readLong();
@@ -380,6 +425,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 if(left!=status.remaining() || !stages.equals(status.stages()) ||
                     terminal.shell()!=result.shell() || terminal.reason()!=result.reason())
                     throw new IOException("invalid delivery settlement terminal");
+            } else if (learned) {
+                if (terminal == null || in.readBoolean()) throw new IOException("missing learning settlement");
+                status = Lifecycle.learning(id, trace, stages, left, terminal.reason());
+                if (terminal.shell() != status.terminal().orElseThrow().shell() || left != status.remaining()) {
+                    throw new IOException("invalid learning terminal");
+                }
             }else if(version>=6 && in.readBoolean()){
                 var answer=Answer.valueOf(in.readUTF());
                 int total=in.readInt(),n=in.readInt();
@@ -445,8 +496,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
     private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9, PICKUP=10, DEPOSIT=11;
     private static final byte DELIVERY_PROGRESS = 12, RECOVERY_WITH_CUSTODY = 13, DELIVERY_RECOVERY = 14;
-    private static final byte DELIVERY_LIVE_SETTLEMENT = 15;
-    private static final int DELIVERY_RECOVERY_VERSION = 14, DELIVERY_LIVE_VERSION = 15;
+    private static final byte DELIVERY_LIVE_SETTLEMENT = 15, LEARNING_PROGRESS = 16, MODEL_INTENT = 17, MODEL_RESULT = 18, LEARNING_SETTLEMENT = 19;
+    private static final int DELIVERY_RECOVERY_VERSION = 14, DELIVERY_LIVE_VERSION = 15, LEARNING_SETTLEMENT_VERSION = 16;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,
@@ -603,6 +654,204 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             Book.latestObservation(open.head(),open.progress()),settledTick,reason));
     }
     private record Change(byte kind,byte[] payload,Snapshot row){}
+
+    private static boolean progress(byte kind) {
+        return kind == DELIVERY_PROGRESS || kind == LEARNING_PROGRESS || kind == MODEL_INTENT || kind == MODEL_RESULT;
+    }
+
+    private sealed interface LearningRecord permits LearningEvent, CallEvent, ModelResultEvent {
+        Learning.Attempt attempt();
+        long position();
+        byte kind();
+        byte[] encode() throws IOException;
+    }
+
+    private record LearningEvent(Learning.Preparation prepared, Learning.Activation active)
+            implements LearningRecord {
+        @Override public Learning.Attempt attempt() { return prepared.attempt(); }
+
+        @Override public long position() { return active == null ? prepared.position() : active.position(); }
+
+        @Override public byte kind() { return LEARNING_PROGRESS; }
+
+        @Override public byte[] encode() throws IOException {
+            var bytes = new ByteArrayOutputStream();
+            try (var out = new DataOutputStream(bytes)) {
+                var attempt = attempt();
+                var grant = attempt.grant();
+                var limits = attempt.limits();
+                var charges = prepared.charges();
+                out.writeInt(1);
+                uuid(out, attempt.run());
+                uuid(out, attempt.trace());
+                uuid(out, attempt.scope().world());
+                uuid(out, attempt.scope().principal());
+                uuid(out, attempt.scope().domain());
+                uuid(out, grant.actor());
+                out.writeLong(attempt.epoch());
+                out.writeLong(attempt.generation());
+                out.writeLong(attempt.revision());
+                out.writeInt(attempt.quantity());
+                out.writeUTF(grant.dimension());
+                out.writeUTF(grant.key());
+                out.writeUTF(grant.crop());
+                out.writeUTF(grant.item());
+                out.writeUTF(grant.source());
+                writePoint(out, grant.first());
+                out.writeInt(grant.width());
+                out.writeInt(grant.depth());
+                out.writeUTF(grant.destination());
+                writePoint(out, grant.target());
+                out.writeLong(limits.arrival());
+                out.writeInt(limits.waitTicks());
+                out.writeInt(limits.learnTicks());
+                out.writeInt(limits.deliveryTicks());
+                out.writeLong(limits.ancestorCutoff());
+                out.writeUTF(prepared.stage().name());
+                uuid(out, prepared.proof());
+                out.writeLong(prepared.observed());
+                out.writeLong(prepared.previousCutoff());
+                out.writeInt(charges.calls());
+                out.writeInt(charges.inputBytes());
+                out.writeInt(charges.outputBytes());
+                out.writeInt(charges.remainingFixtures());
+                out.writeBoolean(active != null);
+                if (active != null) {
+                    out.writeLong(active.entry());
+                    out.writeLong(active.cutoff());
+                }
+            }
+            return bytes.toByteArray();
+        }
+
+        static LearningEvent decode(byte[] bytes) throws IOException {
+            try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+                if (in.readInt() != 1) throw new UnsupportedOperationException("learning journal version");
+                var run = uuid(in);
+                var trace = uuid(in);
+                var scope = new Scope(uuid(in), uuid(in), uuid(in), Mode.PRODUCTION);
+                var actor = uuid(in);
+                long epoch = in.readLong();
+                long generation = in.readLong();
+                long revision = in.readLong();
+                int quantity = in.readInt();
+                var grant = new Tasks.Grant(scope.world(), scope.principal(), actor, in.readUTF(), in.readUTF(),
+                    in.readUTF(), in.readUTF(), in.readUTF(), readPoint(in), in.readInt(), in.readInt(),
+                    in.readUTF(), readPoint(in));
+                var limits = new Learning.Limits(in.readLong(), in.readInt(), in.readInt(), in.readInt(), in.readLong());
+                var attempt = new Learning.Attempt(scope, run, trace, epoch, generation, revision, grant, quantity, limits);
+                var stage = Learning.Stage.valueOf(in.readUTF());
+                var proof = uuid(in);
+                long observed = in.readLong();
+                long cutoff = in.readLong();
+                var charges = new Learning.Charges(in.readInt(), in.readInt(), in.readInt(), in.readInt());
+                var prepared = new Learning.Preparation(attempt, stage, proof, observed, cutoff, charges);
+                var active = in.readBoolean() ? new Learning.Activation(prepared, in.readLong(), in.readLong()) : null;
+                if (in.read() != -1) throw new IOException("trailing learning evidence");
+                return new LearningEvent(prepared, active);
+            }
+        }
+
+        private static void writePoint(DataOutputStream out, Tasks.Point point) throws IOException {
+            out.writeInt(point.x());
+            out.writeInt(point.y());
+            out.writeInt(point.z());
+        }
+
+        private static Tasks.Point readPoint(DataInputStream in) throws IOException {
+            return new Tasks.Point(in.readInt(), in.readInt(), in.readInt());
+        }
+    }
+    private record CallEvent(Learning.Call call) implements LearningRecord {
+        @Override public Learning.Attempt attempt() { return call.attempt(); }
+        @Override public long position() { return call.position(); }
+        @Override public byte kind() { return MODEL_INTENT; }
+
+        @Override public byte[] encode() throws IOException {
+            var prepared = call.window();
+            var source = new LearningEvent(prepared.preparation(), prepared).encode();
+            var bytes = new ByteArrayOutputStream();
+            try (var out = new DataOutputStream(bytes)) {
+                out.writeInt(1);
+                out.writeInt(source.length);
+                out.write(source);
+                uuid(out, call.id());
+                out.writeInt(call.number());
+                out.writeLong(call.observed());
+                out.writeInt(call.inputBytes());
+                out.writeUTF(call.inputDigest());
+                if (call.rejected().isPresent()) {
+                    var rejection = call.rejected().orElseThrow();
+                    uuid(out, rejection.firstCall());
+                    out.writeUTF(rejection.digest());
+                    out.writeInt(rejection.bytes());
+                }
+            }
+            return bytes.toByteArray();
+        }
+
+        static CallEvent decode(byte[] bytes) throws IOException {
+            try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+                if (in.readInt() != 1) throw new UnsupportedOperationException("model intent version");
+                int size = in.readInt();
+                if (size < 1 || size > bytes.length - 8) throw new IOException("model window size");
+                var active = LearningEvent.decode(in.readNBytes(size)).active();
+                if (active == null) throw new IOException("model intent without activation");
+                var id = uuid(in);
+                int number = in.readInt();
+                long observed = in.readLong();
+                int inputBytes = in.readInt();
+                String digest = in.readUTF();
+                var rejection = number == 2 ? Optional.of(new Learning.Rejection(uuid(in), in.readUTF(), in.readInt()))
+                    : Optional.<Learning.Rejection>empty();
+                if (in.read() != -1) throw new IOException("trailing model intent");
+                return new CallEvent(new Learning.Call(active, id, number, observed, inputBytes, digest, rejection));
+            }
+        }
+    }
+
+    private record ModelResultEvent(Learning.Result result) implements LearningRecord {
+        @Override public Learning.Attempt attempt() { return result.call().attempt(); }
+        @Override public long position() { return result.position(); }
+        @Override public byte kind() { return MODEL_RESULT; }
+
+        @Override public byte[] encode() throws IOException {
+            var source = new CallEvent(result.call()).encode();
+            var bytes = new ByteArrayOutputStream();
+            try (var out = new DataOutputStream(bytes)) {
+                out.writeInt(1);
+                out.writeInt(source.length);
+                out.write(source);
+                uuid(out, result.proof());
+                out.writeLong(result.observed());
+                out.writeUTF(result.response());
+                out.writeBoolean(result.checked());
+                var charges = result.charges();
+                out.writeInt(charges.calls());
+                out.writeInt(charges.inputBytes());
+                out.writeInt(charges.outputBytes());
+                out.writeInt(charges.remainingFixtures());
+            }
+            return bytes.toByteArray();
+        }
+
+        static ModelResultEvent decode(byte[] bytes) throws IOException {
+            try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+                if (in.readInt() != 1) throw new UnsupportedOperationException("model result version");
+                int size = in.readInt();
+                if (size < 1 || size > bytes.length - 8) throw new IOException("model intent size");
+                var call = CallEvent.decode(in.readNBytes(size)).call();
+                var proof = uuid(in);
+                long observed = in.readLong();
+                var response = in.readUTF();
+                boolean checked = in.readBoolean();
+                var charges = new Learning.Charges(in.readInt(), in.readInt(), in.readInt(), in.readInt());
+                if (in.read() != -1) throw new IOException("trailing model result");
+                return new ModelResultEvent(new Learning.Result(call, proof, observed, response, checked, charges));
+            }
+        }
+    }
+
     private static final class Book {
         boolean published;
         final Window watched;
@@ -617,6 +866,9 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         final Set<Receipt> used=new HashSet<>();
         final Set<Receipt> uncertainDrops=new HashSet<>();
         final Map<UUID,DeliveryProgress> deliveries=new HashMap<>();
+        final Map<UUID,List<LearningEvent>> learning = new HashMap<>();
+        final Map<UUID,List<CallEvent>> calls = new HashMap<>();
+        final Map<UUID,List<ModelResultEvent>> modelResults = new HashMap<>();
         private Map<UUID,DeliveryProgress> deliveryView=Map.of();
         Map<UUID,DeliveryProgress> deliveryView(){
             if(deliveryView==null)deliveryView=Map.copyOf(deliveries);
@@ -849,7 +1101,141 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             return new Snapshot(row.scope(),row.epoch(),row.generation(),row.revision(),
                 Lifecycle.recoveredDelivery(status.run(),status.trace(),confirmed));
         }
+        boolean learningOpen(Learning.Attempt attempt) {
+            var head = heads.get(attempt.run());
+            return head != null && !head.refused() && head.revision() == attempt.revision()
+                && (head.phase() == Phase.ACTIVE || head.phase() == Phase.PENDING)
+                && head.scope().equals(attempt.scope()) && head.trace().equals(attempt.trace())
+                && head.epoch() == attempt.epoch() && head.generation() == attempt.generation()
+                && head.intent() == null && head.crop() == null && !deliveries.containsKey(attempt.run());
+        }
+
+        LearningRecord learningReadback(LearningRecord event) {
+            UUID run = event.attempt().run();
+            if (event instanceof CallEvent call) {
+                var saved = calls.getOrDefault(run, List.of());
+                return call.call().number() <= saved.size() ? saved.get(call.call().number() - 1) : null;
+            }
+            if (event instanceof ModelResultEvent result) {
+                int number = result.result().call().number();
+                var saved = modelResults.getOrDefault(run, List.of());
+                return number <= saved.size() ? saved.get(number - 1) : null;
+            }
+            var saved = learning.getOrDefault(run, List.of());
+            return event.position() <= saved.size() ? saved.get((int) event.position() - 1) : null;
+        }
+
+        boolean allowsCall(CallEvent event) {
+            var call = event.call();
+            UUID run = call.attempt().run();
+            var windows = learning.getOrDefault(run, List.of());
+            var previous = calls.getOrDefault(run, List.of());
+            if (!learningOpen(event.attempt()) || windows.isEmpty() || !call.window().equals(windows.getLast().active())
+                || call.number() != previous.size() + 1) return false;
+            if (call.number() == 1) return true;
+            var results = modelResults.getOrDefault(run, List.of());
+            if (results.size() != 1) return false;
+            var original = results.getFirst().result();
+            return !original.checked() && call.rejected().filter(evidence ->
+                evidence.firstCall().equals(original.call().id()) && evidence.digest().equals(original.responseDigest())
+                && evidence.bytes() == original.responseBytes()).isPresent();
+        }
+
+        boolean allowsModelResult(ModelResultEvent event) {
+            var result = event.result();
+            UUID run = event.attempt().run();
+            var intents = calls.getOrDefault(run, List.of());
+            var saved = modelResults.getOrDefault(run, List.of());
+            if (!learningOpen(event.attempt()) || intents.size() != result.call().number()
+                || !intents.getLast().call().equals(result.call()) || saved.size() + 1 != result.call().number()) {
+                return false;
+            }
+            boolean checked = new cc.research.generationrequest.Real().check(result.response(),
+                event.attempt().quantity()) instanceof cc.research.generationrequest.Contract.Candidate;
+            if (checked != result.checked()) return false;
+            var prior = saved.isEmpty() ? null : saved.getLast().result();
+            return (prior == null || !prior.proof().equals(result.proof()) && result.observed() >= prior.observed())
+                && result.charges().inputBytes() == result.call().inputBytes() + (prior == null ? 0 : prior.charges().inputBytes())
+                && result.charges().outputBytes() == result.responseBytes() + (prior == null ? 0 : prior.charges().outputBytes());
+        }
+
+        boolean allowsLearning(LearningRecord record) {
+            if (record instanceof CallEvent call) return allowsCall(call);
+            if (record instanceof ModelResultEvent result) return allowsModelResult(result);
+            var event = (LearningEvent) record;
+            var attempt = event.attempt();
+            if (!learningOpen(attempt)) return false;
+            var events = learning.getOrDefault(attempt.run(), List.of());
+            if (event.position() != events.size() + 1L) return false;
+            var previous = events.isEmpty() ? null : events.getLast();
+            if (event.active() != null) {
+                return previous != null && previous.active() == null && event.prepared().equals(previous.prepared());
+            }
+            if (!event.prepared().follows(previous == null ? null : previous.active())
+                || events.stream().anyMatch(saved -> saved.prepared().proof().equals(event.prepared().proof()))) return false;
+            if (event.prepared().stage() != Learning.Stage.DELIVER) return true;
+            var results = modelResults.getOrDefault(attempt.run(), List.of());
+            if (results.isEmpty()) return false;
+            var candidate = results.getLast().result();
+            return candidate.checked() && event.prepared().proof().equals(candidate.proof())
+                && event.prepared().charges().equals(candidate.charges()) && event.prepared().observed() >= candidate.observed();
+        }
+
+        boolean learningMatches(Snapshot row) {
+            var status = row.status();
+            var windows = learning.getOrDefault(status.run(), List.of());
+            if (windows.isEmpty() || !learningResult(status)) return false;
+            var attempt = windows.getFirst().attempt();
+            if (!learningOpen(attempt) || !row.scope().equals(attempt.scope()) || row.epoch() != attempt.epoch()
+                || row.generation() != attempt.generation() || row.revision() != 2 || !status.trace().equals(attempt.trace())) {
+                return false;
+            }
+            var research = status.stages().getLast();
+            var limits = attempt.limits();
+            if (research.ticks() < 0 || research.ticks() > limits.hardDeadline() - limits.arrival()) return false;
+            long settled = limits.arrival() + research.ticks();
+            long deadline = settled + status.remaining();
+            if (deadline != limits.hardDeadline() && deadline != limits.arrival() + Learning.ORDINARY_TICKS) return false;
+            var results = modelResults.getOrDefault(status.run(), List.of());
+            if ("CANDIDATE_CHECKED".equals(research.code())) {
+                if (results.isEmpty()) return false;
+                var checked = results.getLast().result();
+                return checked.checked() && checked.proof().equals(research.evidence())
+                    && checked.observed() <= settled && settled <= checked.call().window().cutoff();
+            }
+            return windows.stream().anyMatch(window -> window.prepared().proof().equals(research.evidence())
+                    && window.prepared().observed() <= settled)
+                || calls.getOrDefault(status.run(), List.of()).stream().anyMatch(call ->
+                    call.call().id().equals(research.evidence()) && call.call().observed() <= settled)
+                || results.stream().anyMatch(result -> result.result().proof().equals(research.evidence())
+                    && result.result().observed() <= settled);
+        }
+
         void fold(Change event)throws Exception{
+            if (event.kind() == MODEL_RESULT) {
+                var checked = ModelResultEvent.decode(event.payload());
+                if (!allowsModelResult(checked)) throw new IOException("unverified model result");
+                modelResults.computeIfAbsent(checked.attempt().run(), run -> new ArrayList<>()).add(checked);
+                var digest = MessageDigest.getInstance("SHA-256");
+                advance(event, digest, digest.digest(event.payload()));
+                return;
+            }
+            if (event.kind() == MODEL_INTENT) {
+                var offered = CallEvent.decode(event.payload());
+                if (!allowsCall(offered)) throw new IOException("unverified model intent");
+                calls.computeIfAbsent(offered.attempt().run(), run -> new ArrayList<>()).add(offered);
+                var digest = MessageDigest.getInstance("SHA-256");
+                advance(event, digest, digest.digest(event.payload()));
+                return;
+            }
+            if (event.kind() == LEARNING_PROGRESS) {
+                var learned = LearningEvent.decode(event.payload());
+                if (!allowsLearning(learned)) throw new IOException("unverified learning transition");
+                learning.computeIfAbsent(learned.attempt().run(), run -> new ArrayList<>()).add(learned);
+                var digest = MessageDigest.getInstance("SHA-256");
+                advance(event, digest, digest.digest(event.payload()));
+                return;
+            }
             if(event.kind()==DELIVERY_PROGRESS){
                 var progress=verifyDelivery(event.payload());
                 used.addAll(deliveryClaims(progress));
@@ -887,6 +1273,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 projectHead(event);
                 return;
             }
+            if (event.kind() == LEARNING_SETTLEMENT) {
+                if (!learningMatches(row)) throw new IOException("unbound learning settlement");
+                projectHead(event);
+                return;
+            }
+            if (learningResult(status)) throw new IOException("learning result without verified lineage");
             if(status.delivery().isPresent())throw new IOException("recovered delivery without verified lineage");
             if(deliveries.containsKey(status.run()) && (event.kind()==SETTLE || event.kind()==REFUSE))
                 throw new IOException("bounded delivery requires its own settlement");
@@ -1016,7 +1408,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         in.readFully(data);
         // Decoding only sees bytes already read. A transport error above must
         // remain retryable even when file metadata has not changed.
-        if(kind==MEMBER || kind==DELIVERY_PROGRESS)return new Change(kind,data,null);
+        if(kind==MEMBER || progress(kind))return new Change(kind,data,null);
         try{return new Change(kind,data,decode(null,data));}
         catch(IOException invalid){throw new IllegalArgumentException("event data",invalid);}
     }
@@ -1044,7 +1436,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         // Let the filesystem schedule consecutive writes together. Keep every
         // data barrier and install in order under the existing pending marker.
         try(var batch=new Staging()){
-            for(var event:changes)if(event.kind()!=LEGACY && event.kind()!=DELIVERY_PROGRESS){
+            for(var event:changes)if(event.kind()!=LEGACY && !progress(event.kind())){
                 stage(batch,run(event.row().status().run()),event.payload());
                 if(batch.files.size()==64)install(batch);
             }
@@ -1159,7 +1551,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // destination before rewriting any file while another is blocked.
             checkProjectionTarget(root.resolve("retained"));
             for(var change:pending)
-                if(change.kind()!=DELIVERY_PROGRESS)checkProjectionTarget(run(change.row().status().run()));
+                if(!progress(change.kind()))checkProjectionTarget(run(change.row().status().run()));
             for(var id:expired)checkProjectionTarget(run(id));
             project(pending,expired);
         }
@@ -1278,9 +1670,16 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     while(check.size<book.size){
                         var change=next(in);
                         check.fold(change);
-                        if(change.kind()==DELIVERY_PROGRESS){
-                            if(expired.contains(DeliveryJournal.run(change.payload())))continue;
-                        }else if(change.kind()!=MEMBER && change.kind()!=METHOD && expired.contains(change.row().status().run())){
+                        if (progress(change.kind())) {
+                            var id = switch (change.kind()) {
+                                case DELIVERY_PROGRESS -> DeliveryJournal.run(change.payload());
+                                case LEARNING_PROGRESS -> LearningEvent.decode(change.payload()).attempt().run();
+                                case MODEL_INTENT -> CallEvent.decode(change.payload()).attempt().run();
+                                case MODEL_RESULT -> ModelResultEvent.decode(change.payload()).attempt().run();
+                                default -> throw new IOException("unrecognized progress record");
+                            };
+                            if (expired.contains(id)) continue;
+                        } else if(change.kind()!=MEMBER && change.kind()!=METHOD && expired.contains(change.row().status().run())){
                             var record=Registration.enrollment(change.row());
                             if(record!=null && record.equals(book.members.get(record.actor())))change=record.checkpoint();
                             else if(change.row().status().reply().flatMap(CommandReply::observation)
@@ -1323,7 +1722,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         checkpoint(prior,List.of());
         var view=published.heads();
         for(var event:changes){
-            if(event.kind()==DELIVERY_PROGRESS)continue;
+            if(progress(event.kind()))continue;
             var id=event.row().status().run();
             view.put(id,book.heads.get(id));
         }
@@ -1692,6 +2091,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             boolean arming=request.armKind()!=0;
             boolean delivery=s.status().delivery().isPresent();
             boolean live=s.status().delivery().filter(result->result.live().isPresent()).isPresent();
+            boolean learned = learningResult(s.status());
             if(!scope.equals(s.scope()) || (arming?expected!=1 || s.revision()!=1:expected+1!=s.revision()) ||
                     !(opening || start || closing || refusing || arming) || deciding && !start ||
                     s.status().terminal().isPresent()!=closing)return conflict;
@@ -1719,7 +2119,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     s.status().motion().isPresent() && !closing && !deciding)return conflict;
                 if(!delivery && closing && !Objects.equals(head.crop(),HarvestCodec.ticket(s.status())) ||
                     s.status().harvest().isPresent() && !closing && !deciding && !arming)return conflict;
-                if(commandResult(s.status())){
+                if (learned && (!closing || !book.learningMatches(s))) return conflict;
+                if(commandResult(s.status()) && !learned){
                     if(head==null || head.phase()!=Phase.ACTIVE && head.intent()==null && head.crop()==null)return conflict;
                     var record=Registration.enrollment(s);
                     if(record!=null && !book.allowed(record))return conflict;
@@ -1764,7 +2165,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // A scoped continuation keeps its original ordered membership across
             // unrelated local publications. Same-scope and global views go stale.
             cursors.values().removeIf(c->c.scope().isEmpty() || c.scope().get().equals(scope));
-            byte kind=live?DELIVERY_LIVE_SETTLEMENT:delivery?DELIVERY_RECOVERY:
+            byte kind=learned?LEARNING_SETTLEMENT:live?DELIVERY_LIVE_SETTLEMENT:delivery?DELIVERY_RECOVERY:
                 arming?request.armKind():preparing?PREPARE:
                 deciding?ACCEPT:refusing?REFUSE:closing?SETTLE:phase==Phase.PENDING?ARM:START;
             var event=new Change(kind,data,s);
@@ -1841,6 +2242,92 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return offer(row.scope(),row,1,null,null,null,DEPOSIT)
             .thenApply(ack->new cc.execution.deposit.Contract.TransferConfirmation(transfer,ack));
     }
+    public CompletionStage<Ack> prepareLearning(Learning.Preparation prepared) {
+        return learning(new LearningEvent(prepared, null), false);
+    }
+
+    public CompletionStage<Ack> activateLearning(Learning.Activation active) {
+        return learning(new LearningEvent(active.preparation(), active), false);
+    }
+
+    public CompletionStage<Ack> readLearning(Learning.Preparation prepared) {
+        return learning(new LearningEvent(prepared, null), true);
+    }
+
+    public CompletionStage<Ack> readLearning(Learning.Activation active) {
+        return learning(new LearningEvent(active.preparation(), active), true);
+    }
+
+    public CompletionStage<Ack> prepareModelCall(Learning.Call call) {
+        return learning(new CallEvent(call), false);
+    }
+
+    public CompletionStage<Ack> readModelCall(Learning.Call call) {
+        return learning(new CallEvent(call), true);
+    }
+
+    public CompletionStage<Ack> saveModelResult(Learning.Result result) {
+        return learning(new ModelResultEvent(result), false);
+    }
+
+    public CompletionStage<Ack> readModelResult(Learning.Result result) {
+        return learning(new ModelResultEvent(result), true);
+    }
+
+    private synchronized CompletionStage<Ack> learning(LearningRecord event, boolean readOnly) {
+        pending = null;
+        var attempt = event.attempt();
+        return submit(() -> {
+            boolean committing = false;
+            try (var owner = claimDirectory();
+                 var channel = FileChannel.open(root.resolve(".lock"), READ, WRITE, LinkOption.NOFOLLOW_LINKS);
+                 var lock = channel.lock()) {
+                synchronizeView(channel, null);
+                var head = book.heads.get(attempt.run());
+                if (head == null || !head.scope().equals(attempt.scope())) return learningAck(event, WriteState.CONFLICT);
+                checked(run(attempt.run()));
+                if (!readOnly && !book.learningOpen(attempt)) return learningAck(event, WriteState.CONFLICT);
+                var saved = book.learningReadback(event);
+                if (saved != null) {
+                    return learningAck(event, saved.equals(event) ? WriteState.COMMITTED : WriteState.CONFLICT);
+                }
+                if (readOnly || !book.published || !tasks.permitsLearning(attempt.grant())
+                    || !eligible(attempt.scope(), attempt.grant().actor()) || !book.allowsLearning(event)) {
+                    return learningAck(event, WriteState.CONFLICT);
+                }
+                var bytes = event.encode();
+                if (book.size + 5L + bytes.length > LOG_LIMIT) return learningAck(event, WriteState.FAILED);
+                var change = new Change(event.kind(), bytes, null);
+                long prior = book.size;
+                invalidate(channel);
+                committing = true;
+                book.fold(change);
+                commit(List.of(change), prior);
+                book.streamVersion = streamVersion();
+                generation = revision(channel);
+                cursors.values().removeIf(cursor -> cursor.scope().isEmpty()
+                    || cursor.scope().get().equals(attempt.scope()));
+                return learningAck(event, WriteState.COMMITTED);
+            } catch (java.nio.channels.OverlappingFileLockException busy) {
+                // This did not establish the intended record or its absence.
+                return learningAck(event, readOnly ? WriteState.UNCERTAIN : WriteState.CONFLICT);
+            } catch (Exception failure) {
+                if (committing) {
+                    book = null;
+                    cursors.clear();
+                }
+                if (!publicationAccess()) denied = true;
+                return learningAck(event, committing || readOnly ? WriteState.UNCERTAIN : WriteState.FAILED);
+            }
+        });
+    }
+
+    private static Ack learningAck(LearningRecord event, WriteState state) {
+        var attempt = event.attempt();
+        return new Ack(attempt.run(), attempt.scope(), attempt.epoch(), attempt.generation(), attempt.revision(),
+            attempt.revision(), event.position(), state);
+    }
+
     public CompletionStage<Ack> declareDelivery(Demand demand){
         return declareDelivery(demand,List.of());
     }

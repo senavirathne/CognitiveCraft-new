@@ -122,7 +122,12 @@
     "core/src/main/java/cc/execution/deposit/Real.java",
     "core/src/main/java/cc/adapter/DepositCodec.java",
     "fabric/src/main/java/cc/FabricDeposit.java",
-    "core/src/main/java/cc/adapter/DeliveryJournal.java"
+    "core/src/main/java/cc/adapter/DeliveryJournal.java",
+    "core/src/main/java/cc/contract/Learning.java",
+    "core/src/main/java/cc/research/generationrequest/Contract.java",
+    "core/src/main/java/cc/research/generationrequest/Real.java",
+    "core/src/main/java/cc/research/providers/LocalModel.java",
+    "fabric/src/main/java/cc/FabricModelTransport.java"
   ],
   "setup": [
     "AGENTS.md",

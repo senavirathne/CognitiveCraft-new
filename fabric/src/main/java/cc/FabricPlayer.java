@@ -1,13 +1,18 @@
 package cc;
 
+import cc.contract.Learning;
 import cc.contract.Ports.Player;
+import cc.contract.Tasks;
 import cc.contract.Types.*;
 import java.util.*;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 
-public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess,cc.contract.Ports.World {
+public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess,cc.contract.Ports.World, Learning.NativeWorld {
     private final UUID world;
     // Keyed by connection, because respawn replaces the ServerPlayer and hands it the same connection.
     private final Map<ServerGamePacketListenerImpl,PrincipalSource> players=new IdentityHashMap<>();
@@ -90,6 +95,11 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
         }
         return Optional.empty();
     }
+    @Override public boolean supportsDelivery(Tasks.Grant grant) {
+        return world.equals(grant.world()) && BuiltInRegistries.BLOCK.getKey(Blocks.WHEAT).toString().equals(grant.crop())
+            && BuiltInRegistries.ITEM.getKey(Items.WHEAT).toString().equals(grant.item());
+    }
+
     public cc.contract.Tasks.Observation observe(cc.contract.Tasks.Read query){
         var subject=query.subject();
         if(subject.world().equals(world))for(var entry:players.entrySet()){

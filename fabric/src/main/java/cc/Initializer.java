@@ -23,6 +23,7 @@ public final class Initializer implements DedicatedServerModInitializer {
     // The reply while the shell is unbound: the one a bound shell gives before storage is ready.
     private static final String UNBOUND="request rejected: STORAGE_UNAVAILABLE";
     private Mode mode;
+    private cc.research.providers.LocalModel model;
     private int ticks;
     private FileStore store;
     // The shell binds once the world identity is read. A failed read is retried every 100 ticks, one at a time.
@@ -37,6 +38,8 @@ public final class Initializer implements DedicatedServerModInitializer {
         ServerLifecycleEvents.SERVER_STARTING.register(server->{
             var path=server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
             store=FileStore.server(path,mode,System.getProperty("cc.telemetry"));
+            model = mode == Mode.PRODUCTION ? cc.research.providers.LocalModel.configured(
+                System.getenv("COGNITIVECRAFT_OLLAMA_MODEL"), FabricModelTransport::new).orElse(null) : null;
             identity=read();
             try{identity.get(5,TimeUnit.SECONDS);}
             catch(InterruptedException e){Thread.currentThread().interrupt();}
@@ -112,7 +115,9 @@ public final class Initializer implements DedicatedServerModInitializer {
             var world=identity.join();
             // Until binding succeeds, shutdown must close the store directly.
             var playerChannel=new FabricPlayer(world);
-            playerChannel.app=Composition.bind(world,Host.SERVER,mode,ticks,playerChannel,store,new ServerClock(server));
+            var clock = new ServerClock(server);
+            playerChannel.app = model == null ? Composition.bind(world, Host.SERVER, mode, ticks, playerChannel, store, clock)
+                : Composition.bindLearningServer(world, mode, ticks, playerChannel, store, clock, model);
             channel=playerChannel;
             // Players who joined while the shell was unbound. Before the server starts there is no player list.
             var players=server.getPlayerList();

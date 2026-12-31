@@ -18,6 +18,30 @@ def source(path,text):
     for name in owners:
         if '/'+name+'/' in path and any('cc.'+peer+'.' in text for peer in owners-{name}):
             raise ValueError('sibling dependency')
+
+LEARNING_PARENT = "4b0709ba4cbd1908e1ad808ca2f929928c34bbb0"
+LEARNING_ADAPTER = "fabric/src/main/java/cc/FabricModelTransport.java"
+LEARNING_ADAPTER_SHA256 = "0d516a77cc5c316b0e571727b8037b6ab1abd9c5291fd727cda865fafc960378"
+LEARNING_ADAPTER_IMPORTS = (
+    "import java.net.Proxy;",
+    "import java.net.ProxySelector;",
+    "import java.net.SocketAddress;",
+    "import java.net.URI;",
+    "import java.net.http.HttpClient;",
+    "import java.net.http.HttpRequest;",
+    "import java.net.http.HttpResponse;",
+)
+
+def current_source(path,text):
+    if path == LEARNING_ADAPTER:
+        if hashlib.sha256(text.encode()).hexdigest() != LEARNING_ADAPTER_SHA256:
+            raise ValueError('unreviewed learning transport')
+        for declaration in LEARNING_ADAPTER_IMPORTS:
+            if text.count(declaration+'\n') != 1:
+                raise ValueError('unexpected learning import')
+            text=text.replace(declaration+'\n','',1)
+    source(path,text)
+
 HANDOFF = '3905b1223f31c0ba08b645443c85bafda2e46a8b'
 
 def frozen_contracts(root, head, contracts, *, commands=False):
@@ -522,6 +546,16 @@ def task_registry(root):
         raise ValueError('wrong delivery prefix predecessor source inventory')
     inventory['contracts'].append(DELIVERY_PREFIX_CONTRACT)
     inventory['implementation'].append(DELIVERY_PREFIX_CODEC)
+    if inventory != json.loads(subprocess.check_output(
+            ['git','show',LEARNING_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong learning predecessor source inventory')
+    inventory['implementation'].extend((
+        'core/src/main/java/cc/contract/Learning.java',
+        'core/src/main/java/cc/research/generationrequest/Contract.java',
+        'core/src/main/java/cc/research/generationrequest/Real.java',
+        'core/src/main/java/cc/research/providers/LocalModel.java',
+        LEARNING_ADAPTER,
+    ))
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')
@@ -612,7 +646,7 @@ def check():
         command_registry(ROOT)
         task_registry(ROOT)
     for path in actual:
-        if '/src/main/' in path:source(path,(ROOT/path).read_text())
+        if '/src/main/' in path:current_source(path,(ROOT/path).read_text())
     if state!='setup':
         for item in read('config/registry.json')['entries']:
             if item['kind']!='component':continue

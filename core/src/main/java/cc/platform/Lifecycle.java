@@ -72,6 +72,23 @@ public final class Lifecycle {
         return "Inventory observed for "+item+". Actor stock "+actor.stock(item)+", room "+actor.room(item)
             +". Destination stock "+destination.stock(item)+", room "+destination.room(item)+".";
     }
+    public static Status learning(UUID run, UUID trace, List<Stage> stages, long left, Reason reason) {
+        String text = switch (reason) {
+            case UNSUPPORTED_PRIMITIVE -> "Procedure checked, native trial unavailable";
+            case MODEL_UNAVAILABLE -> "Learning model unavailable";
+            case ARTIFACT_INVALID -> "Learning proposal rejected";
+            case BUDGET_EXHAUSTED -> "Learning window expired";
+            case CANCELLED -> "Learning cancelled";
+            case INTERRUPTED -> "Learning interrupted";
+            default -> "Learning stopped";
+        };
+        var shell = reason == Reason.CANCELLED ? Shell.CANCELLED
+            : reason == Reason.INTERRUPTED ? Shell.INTERRUPTED : Shell.REFUSED;
+        var terminal = new Terminal(shell, Optional.of(ResearchEnd.NOT_ADMITTED), reason,
+            Optional.of(Component.Research), Binding.REAL, NONE);
+        return status(text, run, trace, Phase.CLOSED, stages, left, terminal);
+    }
+
     public static Status command(UUID run,UUID trace,List<Stage> stages,long left,CommandReply reply){
         String text=switch(reply.answer()){
             case INVENTORY_READ -> inventory(reply);
