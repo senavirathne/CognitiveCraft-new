@@ -1,6 +1,7 @@
 package cc;
 
 import cc.execution.harvest.Contract.Drop;
+import cc.execution.movement.Learned.PickupContact;
 import cc.execution.pickup.Contract.*;
 import java.util.*;
 import java.util.function.BooleanSupplier;
@@ -52,18 +53,35 @@ final class FabricPickup implements Carrier {
             player.mayInteract(level,item.blockPosition()) && actor.mayInteract(level,item.blockPosition()) &&
             level.mayInteract(actor,item.blockPosition());
     }
-    public Readiness inspect(Ticket ticket){
-        if(used || !origin.equals(ticket.origin()) || !level.getServer().isSameThread())return Readiness.DENY;
-        var item=entity(ticket);
-        if(!authorized(item) || item.level()!=level || item.isRemoved() || !item.isAlive() ||
-            level.getEntity(ticket.source().entity())!=item || item.getOwner()!=null ||
-            !ticket.source().equals(FabricHarvest.describe(item)) || !eligible(level,actor,item.getItem()))
-            return Readiness.DENY;
+    private Optional<ItemEntity> observedItem(Ticket ticket) {
+        if (used || !origin.equals(ticket.origin()) || !level.getServer().isSameThread()) return Optional.empty();
+        var item = entity(ticket);
+        if (!authorized(item) || item.level() != level || item.isRemoved() || !item.isAlive()
+            || level.getEntity(ticket.source().entity()) != item || item.getOwner() != null
+            || !ticket.source().equals(FabricHarvest.describe(item)) || !eligible(level, actor, item.getItem())) {
+            return Optional.empty();
+        }
         // Native pickup moves as much as will fit. A bigger stack must not exceed the single-unit allowance.
-        if(Math.min(item.getItem().getCount(),FabricWorld.space(actor.getInventory(),item.getItem()))!=1)
-            return Readiness.DENY;
-        if(item.hasPickUpDelay())return Readiness.WAIT;
-        return actor.getBoundingBox().inflate(1,0,1).intersects(item.getBoundingBox())?Readiness.READY:Readiness.DENY;
+        return Math.min(item.getItem().getCount(), FabricWorld.space(actor.getInventory(), item.getItem())) == 1
+            ? Optional.of(item) : Optional.empty();
+    }
+
+    private boolean inReach(ItemEntity item) {
+        return actor.getBoundingBox().inflate(1, 0, 1).intersects(item.getBoundingBox());
+    }
+
+    PickupContact contact(Ticket ticket) {
+        var item = observedItem(ticket).orElse(null);
+        if (item == null) return PickupContact.UNAVAILABLE;
+        if (inReach(item)) return PickupContact.IN_REACH;
+        return item.hasPickUpDelay() ? PickupContact.WAITING : PickupContact.UNAVAILABLE;
+    }
+
+    public Readiness inspect(Ticket ticket) {
+        var item = observedItem(ticket).orElse(null);
+        if (item == null) return Readiness.DENY;
+        if (item.hasPickUpDelay()) return Readiness.WAIT;
+        return inReach(item) ? Readiness.READY : Readiness.DENY;
     }
     public Report perform(Ticket ticket,long tick,BooleanSupplier current){
         if(used)throw new IllegalStateException("spent pickup");

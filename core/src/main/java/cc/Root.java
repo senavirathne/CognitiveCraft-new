@@ -2177,9 +2177,9 @@ final class Root implements App {
                                 stop(Reason.ACTION_FAILED);
                                 return;
                             }
-                            var contact = carrier.inspect(ticket);
-                            if (contact == cc.execution.pickup.Contract.Readiness.WAIT) return;
-                            if (contact != cc.execution.pickup.Contract.Readiness.READY) {
+                            var contact = nativeWorld.pickupContact(carrier, ticket);
+                            if (contact == Learned.PickupContact.WAITING) return;
+                            if (contact != Learned.PickupContact.IN_REACH) {
                                 stop(Reason.ACTION_FAILED);
                                 return;
                             }

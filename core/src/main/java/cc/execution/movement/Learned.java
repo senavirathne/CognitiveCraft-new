@@ -155,7 +155,14 @@ public final class Learned {
         }
     }
 
+    public enum PickupContact { IN_REACH, WAITING, UNAVAILABLE }
+
     public interface NativeWorld extends Learning.NativeWorld {
+        default PickupContact pickupContact(cc.execution.pickup.Contract.Carrier carrier,
+                                            cc.execution.pickup.Contract.Ticket pickup) {
+            return PickupContact.UNAVAILABLE;
+        }
+
         Optional<Target> destinationApproach(Tasks.Read read);
         default Optional<BatchRoute.Evidence> batchEvidence(Tasks.Read read, Scan field) {
             return Optional.empty();
