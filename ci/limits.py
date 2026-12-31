@@ -125,6 +125,9 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         delivery_live_clock_contract(git, frozen)
         pin = DELIVERY_CLOCK_HANDOFF
         git('merge-base','--is-ancestor',pin,head)
+        learned_live_terminal_contract(git, frozen)
+        pin = LEARNED_LIVE_TERMINAL_HANDOFF
+        git('merge-base','--is-ancestor',pin,head)
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -508,6 +511,22 @@ def delivery_live_clock_contract(git, base):
     changed = set(git('diff', '--name-only', DELIVERY_CLOCK_PARENT, DELIVERY_CLOCK_HANDOFF).decode().splitlines())
     if changed != approved or not changed <= base:
         raise ValueError('unexpected live clock contract change')
+
+LEARNED_LIVE_TERMINAL_PARENT = '43e6f96c8acb22814b8da94bedc2a5ba6819537b'
+LEARNED_LIVE_TERMINAL_HANDOFF = 'ba89d58c4d9476e511d667ec91a2172e08f35715'
+
+def learned_live_terminal_contract(git, base):
+    parent = git('show', '-s', '--format=%P', LEARNED_LIVE_TERMINAL_HANDOFF).decode().strip()
+    if parent != LEARNED_LIVE_TERMINAL_PARENT:
+        raise ValueError('wrong learned live terminal contract parent')
+    git('merge-base', '--is-ancestor', DELIVERY_CLOCK_HANDOFF, parent)
+    if git('diff', '--name-only', DELIVERY_CLOCK_HANDOFF, parent, '--', *sorted(base)):
+        raise ValueError('previous live clock contract changed')
+    approved = {DELIVERY_PREFIX_CONTRACT}
+    changed = set(git('diff', '--name-only', parent, LEARNED_LIVE_TERMINAL_HANDOFF).decode().splitlines())
+    if changed != approved or not changed <= base:
+        raise ValueError('unexpected learned live terminal contract change')
+
 
 def task_registry(root):
     def prior(path):
