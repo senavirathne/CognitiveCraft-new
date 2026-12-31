@@ -107,6 +107,94 @@ final class FabricMovement implements Learned.ManagedNavigator {
             sources));
     }
 
+    /** Price bounded, flat loaded corridors without taking a native navigation or changing the world. */
+    static Map<BatchRoute.Leg, BatchRoute.MotionEstimate> batchMotionEstimates(ServerPlayer player,
+            BatchRoute.Evidence evidence, Learned.Target destination, BooleanSupplier connected) {
+        var field = evidence.field();
+        var read = field.request();
+        var actor = nativeActor(player, read, connected).orElse(null);
+        var sources = evidence.sources();
+        int plane = destination.approach().y();
+        if (actor == null || sources.isEmpty() || sources.size() > 24
+                || destination.revision() != field.revision()
+                || field.revision() != player.level().getLevelData().getGameTime()
+                || actor.getX() != field.x() || actor.getY() != field.y() || actor.getZ() != field.z()
+                || Math.abs(field.y() - plane) > .5) {
+            return Map.of();
+        }
+        var origin = new RoutePosition(field.x(), field.z());
+        var starts = new LinkedHashMap<Learned.Target, RoutePosition>();
+        for (var source : sources) {
+            if (source.approach().y() == plane) starts.put(source, new RoutePosition(source.standingX(), source.standingZ()));
+        }
+        var targets = new ArrayList<>(starts.keySet());
+        targets.add(destination);
+        var estimates = new HashMap<BatchRoute.Leg, BatchRoute.MotionEstimate>();
+        var footing = new HashMap<BlockPos, Boolean>();
+        for (var target : targets) {
+            var goal = block(target.approach());
+            var steps = corridorDistances(goal, point -> footing.computeIfAbsent(point,
+                cell -> routeFooting(player, actor, cell)));
+            priceLeg(estimates, Optional.empty(), origin, target, steps, plane);
+            for (var start : starts.entrySet()) {
+                if (!start.getKey().equals(target)) {
+                    priceLeg(estimates, Optional.of(start.getKey()), start.getValue(), target, steps, plane);
+                }
+            }
+        }
+        return Map.copyOf(estimates);
+    }
+
+    private record RoutePosition(double x, double z) {
+        BlockPos cell(int y) { return new BlockPos((int) Math.floor(x), y, (int) Math.floor(z)); }
+    }
+
+    private static boolean routeFooting(ServerPlayer player, Villager actor, BlockPos cell) {
+        var height = footingHeight(player, actor, cell);
+        if (height.isEmpty() || Math.abs(height.orElseThrow() - cell.getY()) > .125) return false;
+        var standing = actor.getBoundingBox().move(cell.getX() + .5 - actor.getX(),
+            height.orElseThrow() - actor.getY(), cell.getZ() + .5 - actor.getZ());
+        return player.level().getWorldBorder().isWithinBounds(standing) && player.level().noCollision(actor, standing);
+    }
+
+    private static Map<BlockPos, Integer> corridorDistances(BlockPos goal,
+            java.util.function.Predicate<BlockPos> passable) {
+        if (!passable.test(goal)) return Map.of();
+        var distances = new HashMap<BlockPos, Integer>();
+        Deque<BlockPos> pending = new ArrayDeque<>();
+        pending.add(goal);
+        distances.put(goal, 0);
+        while (!pending.isEmpty()) {
+            var current = pending.removeFirst();
+            int distance = distances.get(current);
+            if (distance >= 15) continue;
+            for (var direction : Direction.Plane.HORIZONTAL) {
+                var next = current.relative(direction);
+                if (next.distSqr(goal) > 64 || distances.containsKey(next) || !passable.test(next)) continue;
+                distances.put(next, distance + 1);
+                pending.addLast(next);
+            }
+        }
+        return distances;
+    }
+
+    private static void priceLeg(Map<BatchRoute.Leg, BatchRoute.MotionEstimate> estimates,
+            Optional<Learned.Target> from, RoutePosition start, Learned.Target target, Map<BlockPos, Integer> distances,
+            int plane) {
+        var cell = start.cell(plane);
+        var steps = distances.get(cell);
+        if (steps == null || Math.hypot(start.x() - target.approach().x() - .5,
+                start.z() - target.approach().z() - .5) > 8) return;
+        double direct = Math.hypot(start.x() - target.standingX(), start.z() - target.standingZ());
+        double walking = steps == 0 ? direct : steps
+            + Math.hypot(start.x() - cell.getX() - .5, start.z() - cell.getZ() - .5)
+            + Math.hypot(target.standingX() - target.approach().x() - .5,
+                target.standingZ() - target.approach().z() - .5);
+        int ticks = 5 + (int) Math.ceil(5 * walking);
+        if (ticks <= PATH_MEMORY_TICKS) estimates.put(new BatchRoute.Leg(from, target),
+            new BatchRoute.MotionEstimate(ticks, Math.max(direct, walking)));
+    }
+
     static Optional<Navigator> bindLearned(ServerPlayer player, Learned.Confirmation confirmed,
                                            long tick, BooleanSupplier connected) {
         var intent = confirmed.intent();

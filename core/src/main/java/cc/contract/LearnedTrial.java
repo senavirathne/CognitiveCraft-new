@@ -15,6 +15,7 @@ import cc.execution.movement.BatchRoute;
 import cc.research.generationrequest.Contract.Candidate;
 import cc.research.generationrequest.Contract.Fact;
 import cc.research.generationrequest.Contract.Format;
+import cc.research.generationrequest.Contract.Instruction;
 import cc.research.generationrequest.Contract.Operation;
 import cc.research.generationrequest.OrderedCursor;
 import java.util.ArrayList;
@@ -117,11 +118,14 @@ public final class LearnedTrial {
     }
 
     private final LearnedExecution execution;
-    private final OrderedCursor cursor;
+    private final Format format;
+    private final List<Instruction> program;
     private final BatchDeposit batch;
     private final int sharedInstructionBound;
+    private OrderedCursor cursor;
     private BatchRoute.PairedTrip route;
-    private int examined;
+    private BatchRoute.SingleReturn singleReturnRoute;
+    private int examined, visited;
     private UUID readyDrop;
     private Inventory batchInventory;
     private final Set<UUID> identities = new HashSet<>();
@@ -151,26 +155,31 @@ public final class LearnedTrial {
             throw new IllegalArgumentException("unrelated checked program");
         }
         this.execution = execution;
+        format = verified.format();
+        program = verified.program();
         var request = execution.request();
-        if (verified.format() == Format.SHARED_TRIP) {
-            if (!(execution instanceof Learning.Trial) || request.quantity() != 2) {
-                throw new IllegalArgumentException("shared trip requires the authorized two-place trial");
-            }
-            batch = new BatchDeposit(execution);
-            sharedInstructionBound = cc.research.irvalidation.Real.sharedInstructionBound(verified.program(), request.quantity());
-            cursor = new OrderedCursor(verified.program(), request.quantity(), batch::held);
-        } else {
-            batch = null;
-            sharedInstructionBound = 0;
-            cursor = new OrderedCursor(verified.program(), request.quantity());
+        if (format != Format.SEQUENTIAL && (!(execution instanceof Learning.Trial)
+                || sharedTrip() && request.quantity() != 2)) {
+            throw new IllegalArgumentException("batch format requires scoped trial authority");
         }
+        batch = format == Format.SEQUENTIAL ? null : new BatchDeposit(execution);
+        sharedInstructionBound = sharedTrip()
+            ? cc.research.irvalidation.Real.sharedInstructionBound(program, request.quantity()) : 0;
+        cursor = switch (format) {
+            case SEQUENTIAL -> new OrderedCursor(program, request.quantity());
+            case SHARED_TRIP -> new OrderedCursor(program, request.quantity(), batch::held);
+            case SINGLE_RETURN -> null;
+        };
         latest = activeObservation = execution.observed();
         identities.addAll(List.of(request.run(), request.trace(), execution.lease(), execution.proof()));
     }
 
     public Learning.Trial trial() { return (Learning.Trial) execution; }
     public LearnedExecution execution() { return execution; }
-    public OrderedCursor.Node next() { return cursor.next(); }
+    public OrderedCursor.Node next() {
+        if (cursor == null) throw new IllegalStateException("ordered visits require a bound route");
+        return cursor.next();
+    }
     public Optional<Source> selected() { return Optional.ofNullable(selected); }
     public Optional<Point> reachedSource() { return Optional.ofNullable(reachedSource); }
     public Set<Point> harvestedCells() { return Set.copyOf(harvestedCells); }
@@ -184,20 +193,39 @@ public final class LearnedTrial {
     public double travel() { return travel; }
     public long latest() { return latest; }
     public boolean delivered() { return creditedTransfers.size() == execution.request().quantity(); }
-    public boolean sharedTrip() { return batch != null; }
+    public boolean sharedTrip() { return format == Format.SHARED_TRIP; }
+    public boolean singleReturn() { return format == Format.SINGLE_RETURN; }
     public int sharedInstructionBound() { return sharedInstructionBound; }
     public Optional<BatchRoute.PairedTrip> route() { return Optional.ofNullable(route); }
+    public Optional<BatchRoute.SingleReturn> singleReturnRoute() { return Optional.ofNullable(singleReturnRoute); }
     public Optional<BatchDeposit.Ticket> batchDebit() { return batch == null ? Optional.empty() : batch.pending(); }
 
     public Optional<Point> nextPairedSource() {
-        if (route == null || examined >= 2) return Optional.empty();
-        var source = route.source();
-        return Optional.of(examined == 0 ? source.approach() : source.adjacentCrop().orElseThrow().point());
+        return route == null ? Optional.empty() : nextBoundSource(route.source());
+    }
+
+    public Optional<Learned.Target> nextVisit() {
+        if (singleReturnRoute == null || visited == singleReturnRoute.plan().sources().size()) return Optional.empty();
+        return Optional.of(singleReturnRoute.plan().sources().get(visited));
+    }
+
+    public Optional<Point> nextBatchSource() {
+        return singleReturn() ? nextBoundSource(currentVisit()) : nextPairedSource();
+    }
+
+    private Learned.Target currentVisit() {
+        if (!singleReturn()) return route == null ? null : route.source();
+        return visited == 0 ? null : singleReturnRoute.plan().sources().get(visited - 1);
+    }
+
+    private Optional<Point> nextBoundSource(Learned.Target visit) {
+        if (visit == null || examined >= 2) return Optional.empty();
+        return examined == 0 ? Optional.of(visit.approach()) : visit.adjacentCrop().map(Learned.AdjacentCrop::point);
     }
 
     public boolean permits(BatchRoute.PairedTrip trip) {
         long observed = trip.request().context().tick();
-        return batch != null && route == null && ready(observed) && trip.instructions() == sharedInstructionBound
+        return sharedTrip() && route == null && ready(observed) && trip.instructions() == sharedInstructionBound
             && matches(trip.request(), observed) && execution.lease().equals(trip.request().context().predecessor());
     }
 
@@ -205,6 +233,32 @@ public final class LearnedTrial {
         if (!permits(trip)) throw new IllegalArgumentException("unrelated paired trip");
         route = trip;
         latest = activeObservation = trip.request().context().tick();
+    }
+
+    public boolean permits(BatchRoute.SingleReturn declaration) {
+        var read = declaration.request();
+        long observed = read.context().tick();
+        if (!singleReturn() || singleReturnRoute != null || !ready(observed) || !matches(read, observed)
+            || !execution.lease().equals(read.context().predecessor()) || !"teach".equals(read.intent().operation())) {
+            return false;
+        }
+        return declaration.checkedInstructions() == cc.research.irvalidation.Real.singleReturnInstructionBound(
+            program, execution.request().quantity(), visitSizes(declaration));
+    }
+
+    public void bind(BatchRoute.SingleReturn declaration) {
+        if (!permits(declaration)) throw new IllegalArgumentException("unrelated ordered route");
+        cursor = new OrderedCursor(program, execution.request().quantity(), visitSizes(declaration), batch::held);
+        singleReturnRoute = declaration;
+        latest = activeObservation = declaration.request().context().tick();
+    }
+
+    private static List<Integer> visitSizes(BatchRoute.SingleReturn declaration) {
+        return declaration.plan().sources().stream().map(visit -> visit.adjacentCrop().isPresent() ? 2 : 1).toList();
+    }
+
+    private boolean routeBound() {
+        return batch == null || route != null || singleReturnRoute != null;
     }
 
     public DeliveryProgress.Recovered projection(long settled, Reason reason) {
@@ -230,13 +284,13 @@ public final class LearnedTrial {
     }
 
     public boolean permits(Action action) {
-        if (!ready(action.observed()) || batch != null && route == null
+        if (!ready(action.observed()) || !routeBound()
             || !(next() instanceof OrderedCursor.Command node)
             || node.ordinal() != action.ordinal() || node.operation() != action.operation()
             || identities.contains(action.identity()) || effect(action.operation()) && attempts >= MAX_ACTIONS) {
             return false;
         }
-        if (batch != null) return permitsShared(action);
+        if (batch != null) return permitsBatch(action);
         return switch (action.operation()) {
             case OBSERVE -> harvested == null && collected == null;
             case WALK_SOURCE -> permitsMotion(action) && harvested == null && collected == null
@@ -251,13 +305,12 @@ public final class LearnedTrial {
         };
     }
 
-    private boolean permitsShared(Action action) {
+    private boolean permitsBatch(Action action) {
         return switch (action.operation()) {
-            case OBSERVE -> harvested == null && selected == null && nextPairedSource().isPresent();
-            case WALK_SOURCE -> selected != null && reachedSource == null && !reachedDestination && harvested == null
-                && permitsMotion(action) && route.source().equals(action.motion().orElseThrow().target());
+            case OBSERVE -> harvested == null && selected == null && nextBatchSource().isPresent();
+            case WALK_SOURCE -> !reachedDestination && harvested == null && permitsMotion(action) && permitsVisit(action);
             case WALK_DESTINATION -> batch.held() > 0 && !reachedDestination && permitsMotion(action)
-                && route.destination().equals(action.motion().orElseThrow().target());
+                && permitsReturn(action);
             case HARVEST -> observedRipe && selected != null && reachedSource != null && !reachedDestination
                 && harvested == null && !harvestedCells.contains(selected.point());
             case PICKUP -> harvested != null && readyDrop != null && reachedSource != null && !reachedDestination;
@@ -266,6 +319,19 @@ public final class LearnedTrial {
                 && batch.corroborates(batchInventory.actor(), batchInventory.revision(), action.observed());
             case WALK_PICKUP -> false;
         };
+    }
+
+    private boolean permitsVisit(Action action) {
+        var target = action.motion().orElseThrow().target();
+        if (!singleReturn()) return selected != null && reachedSource == null && route.source().equals(target);
+        return selected == null && nextBatchSource().isEmpty() && nextVisit().filter(target::equals).isPresent();
+    }
+
+    private boolean permitsReturn(Action action) {
+        var target = action.motion().orElseThrow().target();
+        if (!singleReturn()) return route.destination().equals(target);
+        return selected == null && nextBatchSource().isEmpty() && nextVisit().isEmpty()
+            && singleReturnRoute.plan().destination().equals(target);
     }
 
     private boolean permitsMotion(Action action) {
@@ -315,8 +381,8 @@ public final class LearnedTrial {
     }
 
     private boolean validMissing(MissingCrop missing) {
-        return nextPairedSource().filter(missing.point()::equals).isPresent()
-            && missing.revision() >= route.source().revision();
+        return nextBatchSource().filter(missing.point()::equals).isPresent()
+            && missing.revision() >= currentVisit().revision();
     }
 
     private boolean validTransfer(Evidence evidence, long observed) {
@@ -332,8 +398,8 @@ public final class LearnedTrial {
 
     private boolean valid(Source source) {
         if (batch != null) {
-            return source != null && nextPairedSource().filter(source.point()::equals).isPresent()
-                && source.revision() >= route.source().revision() && plannedState(source.point()).equals(source.state());
+            return source != null && nextBatchSource().filter(source.point()::equals).isPresent()
+                && source.revision() >= currentVisit().revision() && plannedState(source.point()).equals(source.state());
         }
         var grant = execution.request().grant();
         return source != null && Cells.inside(grant, source.point()) && source.state().block().equals(grant.crop())
@@ -342,7 +408,7 @@ public final class LearnedTrial {
     }
 
     private Cells.State plannedState(Point point) {
-        var source = route.source();
+        var source = currentVisit();
         return source.approach().equals(point) ? source.crop().orElseThrow() : source.adjacentCrop().orElseThrow().state();
     }
 
@@ -397,11 +463,12 @@ public final class LearnedTrial {
     }
 
     public boolean permits(Condition condition) {
-        if (!ready(condition.observed()) || batch != null && route == null
+        if (!ready(condition.observed()) || !routeBound()
             || !(next() instanceof OrderedCursor.Condition next)
             || next.ordinal() != condition.ordinal() || next.guard().condition() != condition.fact()) return false;
         if (condition.fact() == Fact.PICKUP_APPROACH_REQUIRED) {
-            return batch != null && harvested != null && harvested.change().orElseThrow().drops().stream()
+            return batch != null && next.guard().pickupContactConfirmed() == singleReturn()
+                && harvested != null && harvested.change().orElseThrow().drops().stream()
                 .filter(drop -> drop.item().equals(execution.request().grant().item())).findFirst()
                 .filter(drop -> condition.contactedDrop().filter(drop.entity()::equals).isPresent()).isPresent();
         }
@@ -425,6 +492,7 @@ public final class LearnedTrial {
 
     public void observe(Condition condition) {
         if (!permits(condition)) throw new IllegalArgumentException("ordered condition refused");
+        var predicate = (OrderedCursor.Condition) next();
         boolean holds = switch (condition.fact()) {
             case MATURE -> observedRipe;
             case HOLDING -> inventoried && (batch == null ? collected != null : batch.held() > 0);
@@ -432,12 +500,12 @@ public final class LearnedTrial {
             case SOURCE_APPROACH_REQUIRED -> reachedSource == null;
             case PICKUP_APPROACH_REQUIRED -> {
                 readyDrop = condition.contactedDrop().orElseThrow();
-                yield false;
+                yield predicate.guard().pickupContactConfirmed();
             }
             case CREDITED_STOCK_ON_TRIP -> batch.held() > 0;
         };
         latest = activeObservation = condition.observed();
-        cursor.observe((OrderedCursor.Condition) next(), holds);
+        cursor.observe(predicate, holds);
     }
 
     public void accept(Result result) {
@@ -497,6 +565,10 @@ public final class LearnedTrial {
         var target = report.intent().target();
         reachedDestination = target.purpose() == Learned.Purpose.DESTINATION;
         reachedSource = reachedDestination ? null : target.approach();
+        if (singleReturn() && !reachedDestination) {
+            visited++;
+            examined = 0;
+        }
     }
 
     private void harvested(cc.execution.harvest.Contract.Report report) {

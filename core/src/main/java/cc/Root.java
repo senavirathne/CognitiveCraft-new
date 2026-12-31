@@ -1703,7 +1703,7 @@ final class Root implements App {
                 if (released || !valid(source) || generation != attempt.generation()
                     || !permitsLearning(files, attempt.grant()) || !files.eligible(scope, attempt.grant().actor())
                     || files.learningFormat(attempt.grant()).filter(format::equals).isEmpty()
-                    || format == Format.SHARED_TRIP && !files.permitsLearningTrial(attempt.request(), format)
+                    || format != Format.SEQUENTIAL && !files.permitsLearningTrial(attempt.request(), format)
                     || !catalog.authorized(lookup.request())) return Reason.AUTHORITY_DENIED;
                 return catalog.revision(lookup.request()) == lookup.revision() && catalog.learned(lookup.request()).isEmpty()
                     ? Reason.NONE : Reason.STALE_OBSERVATION;
@@ -1909,7 +1909,7 @@ final class Root implements App {
         }
 
         private final class NativeRun {
-            private enum Saving { CLAIM, PAIR, ACTION, RESULT, CONDITION }
+            private enum Saving { CLAIM, PAIR, ROUTE, ACTION, RESULT, CONDITION }
 
             private final FileStore files;
             private final Lookup.View lookup;
@@ -1925,6 +1925,7 @@ final class Root implements App {
             private long position, offeredAt, advancedAt = -1;
             private boolean opened;
             private BatchRoute.PairedTrip pairedTrip;
+            private BatchRoute.SingleReturn returnRoute;
             private LearnedTrial.Action action;
             private LearnedTrial.Result outcome;
             private LearnedTrial.Condition condition;
@@ -1998,9 +1999,13 @@ final class Root implements App {
                     : artifact.isEmpty() && files.permitsLearningTrial(attempt, candidate.format());
             }
 
+            private boolean batched() {
+                return order.sharedTrip() || order.singleReturn();
+            }
+
             private boolean arrivalHeld() {
                 if (arrived == null) return true;
-                return order.sharedTrip() ? arrived.remainingArrivalTicks(tick) > 0 : arrived.arrivalHeld();
+                return batched() ? arrived.remainingArrivalTicks(tick) > 0 : arrived.arrivalHeld();
             }
 
             private boolean sharedPickupWindowOpen() {
@@ -2061,7 +2066,7 @@ final class Root implements App {
                     if (confirmation == null) return;
                     var confirmedStep = saving;
                     saved(confirmation);
-                    if (order.sharedTrip() && (confirmedStep == Saving.RESULT || confirmedStep == Saving.CONDITION)
+                    if (batched() && (confirmedStep == Saving.RESULT || confirmedStep == Saving.CONDITION)
                         && offered == null && !order.delivered() && working()) {
                         // The next physical arm still needs its own writer confirmation.
                         next();
@@ -2089,8 +2094,9 @@ final class Root implements App {
                     finish(Reason.NONE);
                 } else if (stopping != null) {
                     finish(stopping);
-                } else if (order.sharedTrip() && order.route().isEmpty()) {
-                    bindPair();
+                } else if (order.sharedTrip() && order.route().isEmpty()
+                        || order.singleReturn() && order.singleReturnRoute().isEmpty()) {
+                    bindRoute();
                 } else {
                     next();
                 }
@@ -2111,6 +2117,10 @@ final class Root implements App {
                     case PAIR -> {
                         order.bind(pairedTrip);
                         pairedTrip = null;
+                    }
+                    case ROUTE -> {
+                        order.bind(returnRoute);
+                        returnRoute = null;
                     }
                     case ACTION -> {
                         order.arm(action);
@@ -2142,7 +2152,7 @@ final class Root implements App {
                 return new Tasks.Read(context, source, lookup.request().authorized().intent(), grant);
             }
 
-            private void bindPair() {
+            private void bindRoute() {
                 var request = read(attempt.grant(), false);
                 var field = world.sources(request, false).orElse(null);
                 var witness = world.sources(request, true).orElse(null);
@@ -2152,14 +2162,41 @@ final class Root implements App {
                     stop(Reason.STALE_OBSERVATION);
                     return;
                 }
-                pairedTrip = nativeWorld.batchEvidence(request, field).flatMap(evidence ->
-                    BatchRoute.pairedTrip(evidence, witness, facts, destination, order.sharedInstructionBound())).orElse(null);
+                var evidence = nativeWorld.batchEvidence(request, field).orElse(null);
+                if (evidence == null || !working()) {
+                    stop(Reason.STALE_OBSERVATION);
+                    return;
+                }
+                if (order.singleReturn()) {
+                    bindSingleReturn(evidence, witness, facts, destination);
+                    return;
+                }
+                pairedTrip = BatchRoute.pairedTrip(evidence, witness, facts, destination, order.sharedInstructionBound())
+                    .orElse(null);
                 if (pairedTrip == null || !order.permits(pairedTrip)) {
                     stop(Reason.ACTION_FAILED);
                     return;
                 }
                 offer(Saving.PAIR, pairedTrip.position(), files.learnedPair(claim, pairedTrip, false),
                     () -> files.learnedPair(claim, pairedTrip, true));
+            }
+
+            private void bindSingleReturn(BatchRoute.Evidence evidence, cc.execution.targetlookup.Contract.Scan witness,
+                                          Tasks.Facts facts, Learned.Target destination) {
+                var estimates = nativeWorld.batchMotionEstimates(evidence, destination);
+                // Forecasts use the measured shared confirmation and physical pickup cadence.
+                // Each native action still checks the real arrival and remaining clocks.
+                var effects = new BatchRoute.EffectEstimate(23, 0);
+                var reservation = new BatchRoute.ReservationTiming(60, 17, 17, 6, 1);
+                returnRoute = BatchRoute.bindSingleReturn(evidence, witness, facts, destination, estimates,
+                    effects, reservation, visits -> cc.research.irvalidation.Real.singleReturnInstructionBound(
+                        candidate.program(), attempt.quantity(), visits)).orElse(null);
+                if (returnRoute == null || !working() || !order.permits(returnRoute)) {
+                    stop(Reason.ACTION_FAILED);
+                    return;
+                }
+                offer(Saving.ROUTE, returnRoute.position(), files.learnedRoute(claim, returnRoute, false),
+                    () -> files.learnedRoute(claim, returnRoute, true));
             }
 
             private Optional<LearnedTrial.Source> crop(Tasks.Read request, Optional<Tasks.Point> exact) {
@@ -2211,12 +2248,12 @@ final class Root implements App {
                             () -> files.learnedCondition(claim, condition, true));
                     }
                     case OrderedCursor.Finished finished -> stop(finished == OrderedCursor.Finished.INSTRUCTION_LIMIT
-                        ? Reason.BUDGET_EXHAUSTED : order.sharedTrip() ? Reason.ACTION_FAILED : Reason.ARTIFACT_INVALID);
+                        ? Reason.BUDGET_EXHAUSTED : batched() ? Reason.ACTION_FAILED : Reason.ARTIFACT_INVALID);
                 }
             }
 
             private void arm(OrderedCursor.Command next) {
-                if (order.sharedTrip() && next.operation() == Operation.HARVEST && !sharedPickupWindowOpen()) {
+                if (batched() && next.operation() == Operation.HARVEST && !sharedPickupWindowOpen()) {
                     stop(Reason.BUDGET_EXHAUSTED);
                     return;
                 }
@@ -2229,7 +2266,10 @@ final class Root implements App {
                     }
                     var request = read(attempt.grant(), false);
                     Optional<Learned.Target> target;
-                    if (order.sharedTrip()) {
+                    if (order.singleReturn()) {
+                        target = next.operation() == Operation.WALK_SOURCE ? order.nextVisit()
+                            : order.singleReturnRoute().map(route -> route.plan().destination());
+                    } else if (order.sharedTrip()) {
                         var route = order.route().orElseThrow();
                         target = Optional.of(next.operation() == Operation.WALK_SOURCE ? route.source() : route.destination());
                     } else if (next.operation() == Operation.WALK_SOURCE) {
@@ -2258,7 +2298,7 @@ final class Root implements App {
             private void dispatch(Ack confirmation) {
                 switch (action.operation()) {
                     case OBSERVE -> {
-                        if (order.sharedTrip()) observePairedSource();
+                        if (batched()) observeBoundSource();
                         else crop(read(attempt.grant(), false), order.reachedSource())
                             .<LearnedTrial.Evidence>map(LearnedTrial.Crop::new)
                             .ifPresentOrElse(this::store, this::refuse);
@@ -2280,12 +2320,15 @@ final class Root implements App {
                     case PICKUP -> pickup(confirmation);
                     case INVENTORY -> nativeWorld.learnedInventory(read(attempt.grant(), false), this::working)
                         .<LearnedTrial.Evidence>map(value -> value).ifPresentOrElse(this::store, this::refuse);
-                    case TRANSFER -> transferAck = confirmation;
+                    case TRANSFER -> {
+                        transferAck = confirmation;
+                        if (order.singleReturn()) deposit();
+                    }
                 }
             }
 
-            private void observePairedSource() {
-                var point = order.nextPairedSource().orElseThrow();
+            private void observeBoundSource() {
+                var point = order.nextBatchSource().orElseThrow();
                 var request = read(attempt.grant(), false);
                 var first = world.sources(request, false).orElse(null);
                 var second = world.sources(request, true).orElse(null);
@@ -2318,7 +2361,7 @@ final class Root implements App {
             }
 
             private void harvest() {
-                if (order.sharedTrip() && !sharedPickupWindowOpen()) {
+                if (batched() && !sharedPickupWindowOpen()) {
                     stop(Reason.BUDGET_EXHAUSTED);
                     refuse();
                     return;
@@ -2380,7 +2423,7 @@ final class Root implements App {
                     refuse();
                     return;
                 }
-                if (order.sharedTrip()) {
+                if (batched()) {
                     var ticket = order.batchDebit().orElseThrow();
                     var destination = nativeWorld.bindBatchDeposit(ticket, source);
                     if (destination.isEmpty()) return;
@@ -2428,7 +2471,7 @@ final class Root implements App {
             private void store(LearnedTrial.Evidence evidence) {
                 outcome = new LearnedTrial.Result(action, tick, evidence);
                 if (!order.permits(outcome)) {
-                    boolean uncertain = !order.sharedTrip()
+                    boolean uncertain = !batched()
                         || action.operation() != Operation.OBSERVE && action.operation() != Operation.INVENTORY;
                     outcome = new LearnedTrial.Result(action, tick, new LearnedTrial.Stopped(Reason.ACTION_FAILED, uncertain));
                 }

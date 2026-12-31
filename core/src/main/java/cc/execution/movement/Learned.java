@@ -170,6 +170,11 @@ public final class Learned {
         default Optional<BatchRoute.Evidence> batchEvidence(Tasks.Read read, Scan field) {
             return Optional.empty();
         }
+        default java.util.Map<BatchRoute.Leg, BatchRoute.MotionEstimate> batchMotionEstimates(
+                BatchRoute.Evidence evidence, Target destination) {
+            return java.util.Map.of();
+        }
+
         Optional<Navigator> learnedNavigation(Confirmation confirmed, long tick, BooleanSupplier current);
         Optional<LearnedTrial.Inventory> learnedInventory(Tasks.Read read, BooleanSupplier current);
         default Optional<LearnedDeposit.Destination> bindLearnedDeposit(

@@ -8,7 +8,7 @@ public interface Contract {
     byte[] encode(int quantity, Optional<Failure> failure);
     Evaluation check(String response, int quantity);
 
-    enum Format { SEQUENTIAL, SHARED_TRIP }
+    enum Format { SEQUENTIAL, SHARED_TRIP, SINGLE_RETURN }
 
     sealed interface Instruction permits Operation, Repeat, TripRepeat, Guard {}
     enum Operation implements Instruction {
@@ -34,7 +34,7 @@ public interface Contract {
     }
 
     enum TripBound {
-        TRIP, SOURCE_IN_TRIP, HELD_IN_TRIP;
+        TRIP, SOURCE_IN_TRIP, HELD_IN_TRIP, VISIT, SOURCE_IN_VISIT, HELD_ON_ROUTE;
 
         public String code() { return name().toLowerCase(Locale.ROOT).replace('_', '-'); }
     }
@@ -44,8 +44,17 @@ public interface Contract {
     record Repeat(List<Instruction> body) implements Instruction {
         public Repeat { body = List.copyOf(body); }
     }
-    record Guard(Fact condition, List<Instruction> body) implements Instruction {
-        public Guard { body = List.copyOf(body); }
+    record Guard(Fact condition, List<Instruction> body, boolean pickupContactConfirmed) implements Instruction {
+        public Guard(Fact condition, List<Instruction> body) {
+            this(condition, body, false);
+        }
+
+        public Guard {
+            body = List.copyOf(body);
+            if (pickupContactConfirmed && condition != Fact.PICKUP_APPROACH_REQUIRED) {
+                throw new IllegalArgumentException("confirmed contact guard requires pickup contact");
+            }
+        }
     }
 
     sealed interface Evaluation permits Candidate, Failure {}

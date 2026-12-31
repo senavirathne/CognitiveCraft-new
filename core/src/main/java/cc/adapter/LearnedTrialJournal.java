@@ -33,6 +33,7 @@ import java.util.UUID;
 /** New frames retain exact ordered evidence. Older receipt codecs retain their existing forms. */
 final class LearnedTrialJournal {
     private static final int VERSION = 1;
+    private static final int SINGLE_RETURN_VERSION = 2;
 
     private LearnedTrialJournal() {}
 
@@ -127,6 +128,85 @@ final class LearnedTrialJournal {
             if (in.read() != -1) throw new IOException("trailing learned operation");
             return result;
         }
+    }
+
+    static UUID singleReturnRun(byte[] bytes) throws IOException {
+        try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            return readSingleReturnRun(in);
+        }
+    }
+
+    private static UUID readSingleReturnRun(DataInputStream in) throws IOException {
+        if (in.readInt() != SINGLE_RETURN_VERSION) throw new IOException("single-return route version");
+        return uuid(in);
+    }
+
+    static byte[] encodeSingleReturn(LearnedExecution execution, BatchRoute.SingleReturn route) throws IOException {
+        if (!singleReturnScope(execution, route)) throw new IOException("foreign single-return declaration");
+        var bytes = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(bytes)) {
+            out.writeInt(SINGLE_RETURN_VERSION);
+            uuid(out, execution.request().run());
+            uuid(out, execution.lease());
+            out.writeUTF(execution.responseDigest());
+            var origin = route.origin();
+            out.writeLong(origin.tick());
+            writeRead(out, route.request());
+            out.writeDouble(origin.x());
+            out.writeDouble(origin.y());
+            out.writeDouble(origin.z());
+            var plan = route.plan();
+            out.writeInt(plan.sources().size());
+            for (var source : plan.sources()) {
+                out.writeByte(source.adjacentCrop().isPresent() ? 1 : 0);
+                writeTarget(out, source);
+            }
+            writeTarget(out, plan.destination());
+            out.writeInt(plan.units());
+            out.writeInt(plan.effectAttempts());
+            out.writeInt(plan.expandedInstructions());
+            out.writeLong(plan.estimatedActiveTicks());
+            out.writeDouble(plan.estimatedTravel());
+            out.writeInt(route.actorRoom());
+            out.writeInt(route.destinationRoom());
+            out.writeInt(route.checkedInstructions());
+        }
+        return bytes.toByteArray();
+    }
+
+    static BatchRoute.SingleReturn decodeSingleReturn(byte[] bytes, LearnedExecution execution) throws IOException {
+        try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            if (!readSingleReturnRun(in).equals(execution.request().run()) || !uuid(in).equals(execution.lease())
+                || !in.readUTF().equals(execution.responseDigest())) {
+                throw new IOException("foreign single-return declaration");
+            }
+            long tick = in.readLong();
+            var read = readRead(in, execution, tick);
+            var origin = new Position(tick, in.readDouble(), in.readDouble(), in.readDouble());
+            int visits = in.readInt();
+            if (visits < 1 || visits > execution.request().quantity()) throw new IOException("single-return visit count");
+            var sources = new ArrayList<Learned.Target>(visits);
+            for (int visit = 0; visit < visits; visit++) {
+                int shape = in.readUnsignedByte();
+                if (shape > 1) throw new IOException("single-return visit shape");
+                sources.add(readTarget(in, shape == 1));
+            }
+            var destination = readTarget(in, false);
+            var plan = new BatchRoute.Plan(sources, destination, in.readInt(), in.readInt(), in.readInt(),
+                in.readLong(), in.readDouble());
+            var route = new BatchRoute.SingleReturn(read, origin, plan, in.readInt(), in.readInt(), in.readInt());
+            if (!singleReturnScope(execution, route)) throw new IOException("unrelated single-return declaration");
+            if (in.read() != -1) throw new IOException("trailing single-return declaration");
+            return route;
+        } catch (IllegalArgumentException invalid) {
+            throw new IOException("invalid single-return declaration", invalid);
+        }
+    }
+
+    private static boolean singleReturnScope(LearnedExecution execution, BatchRoute.SingleReturn route) {
+        long observed = route.origin().tick();
+        return execution instanceof Learning.Trial && observed >= execution.observed() && observed < execution.workEnd()
+            && route.request().equals(requestRead(execution, observed, "teach", execution.lease()));
     }
 
     private static void writeAction(DataOutputStream out, LearnedTrial.Action action) throws IOException {
@@ -409,8 +489,10 @@ final class LearnedTrialJournal {
     }
 
     private static Tasks.Read readRead(DataInputStream in, LearnedExecution execution, long tick) throws IOException {
-        String operation = in.readUTF();
-        UUID predecessor = uuid(in);
+        return requestRead(execution, tick, in.readUTF(), uuid(in));
+    }
+
+    private static Tasks.Read requestRead(LearnedExecution execution, long tick, String operation, UUID predecessor) {
         var attempt = execution.request();
         var active = execution.executionWindow();
         var grant = attempt.grant();

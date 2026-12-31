@@ -139,6 +139,21 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
         return Optional.empty();
     }
 
+    @Override public Map<BatchRoute.Leg, BatchRoute.MotionEstimate> batchMotionEstimates(
+            BatchRoute.Evidence evidence, Learned.Target destination) {
+        var subject = evidence.field().request().subject();
+        if (!subject.world().equals(world)) return Map.of();
+        for (var entry : players.entrySet()) {
+            if (!entry.getValue().equals(subject)) continue;
+            var link = entry.getKey();
+            var current = link.getPlayer();
+            return FabricMovement.batchMotionEstimates(current, evidence, destination, () ->
+                subject.equals(players.get(link)) && link.isAcceptingMessages() && link.getPlayer() == current
+                    && current.connection == link && current.getUUID().equals(subject.principal()));
+        }
+        return Map.of();
+    }
+
     @Override public Optional<cc.execution.movement.Contract.Navigator> learnedNavigation(
             Learned.Confirmation confirmed, long tick, BooleanSupplier currentClaim) {
         var subject = confirmed.intent().read().subject();

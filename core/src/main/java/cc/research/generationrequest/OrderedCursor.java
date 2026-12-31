@@ -22,6 +22,8 @@ public final class OrderedCursor {
 
     private final int quantity;
     private final IntSupplier heldOnTrip;
+    private final List<Integer> visitSizes;
+    private final int routeCapacity;
     private final Deque<Frame> frames = new ArrayDeque<>();
     private Node current;
     private int ordinal;
@@ -32,9 +34,22 @@ public final class OrderedCursor {
 
     /** A shared-trip caller counts only custody already confirmed on the current trip. */
     public OrderedCursor(List<Instruction> body, int quantity, IntSupplier heldOnTrip) {
+        this(body, quantity, List.of(), heldOnTrip);
+    }
+
+    /** Each source count comes from a bound physical visit in the same order as its declaration. */
+    public OrderedCursor(List<Instruction> body, int quantity, List<Integer> visitSizes, IntSupplier heldOnRoute) {
         if (quantity < 1 || quantity > 8) throw new IllegalArgumentException("ordered quantity");
+        this.visitSizes = List.copyOf(visitSizes);
+        if (this.visitSizes.size() > quantity || this.visitSizes.stream().anyMatch(size -> size < 1 || size > 2)) {
+            throw new IllegalArgumentException("bounded source visits");
+        }
+        routeCapacity = this.visitSizes.stream().mapToInt(Integer::intValue).sum();
+        if (routeCapacity > quantity || routeCapacity > 0 && heldOnRoute == null) {
+            throw new IllegalArgumentException("bounded route custody");
+        }
         this.quantity = quantity;
-        this.heldOnTrip = heldOnTrip;
+        this.heldOnTrip = heldOnRoute;
         frames.push(new Frame(List.copyOf(body), 1));
     }
 
@@ -72,6 +87,12 @@ public final class OrderedCursor {
     private void repeatOnTrip(TripRepeat repeat) {
         if (heldOnTrip == null) throw new IllegalStateException("shared trip outside its authorized format");
         var trip = frames.stream().filter(frame -> frame.trip).findFirst();
+        if (!visitSizes.isEmpty()) {
+            repeatOnRoute(repeat, trip.orElse(null));
+            return;
+        }
+        if (repeat.bound() == TripBound.VISIT || repeat.bound() == TripBound.SOURCE_IN_VISIT
+            || repeat.bound() == TripBound.HELD_ON_ROUTE) throw new IllegalStateException("unbound source visits");
         if (repeat.bound() == TripBound.TRIP) {
             if (trip.isPresent()) throw new IllegalStateException("nested shared trip");
             frames.push(new Frame(repeat.body(), Math.ceilDiv(quantity, 2), true));
@@ -81,6 +102,27 @@ public final class OrderedCursor {
         int count = repeat.bound() == TripBound.SOURCE_IN_TRIP ? capacity : heldOnTrip.getAsInt();
         if (count < 0 || count > capacity) throw new IllegalStateException("custody outside the current trip");
         if (count > 0) frames.push(new Frame(repeat.body(), count));
+    }
+
+    private void repeatOnRoute(TripRepeat repeat, Frame visit) {
+        switch (repeat.bound()) {
+            case VISIT -> {
+                if (visit != null) throw new IllegalStateException("nested source visits");
+                frames.push(new Frame(repeat.body(), visitSizes.size(), true));
+            }
+            case SOURCE_IN_VISIT -> {
+                if (visit == null) throw new IllegalStateException("source outside a bound visit");
+                frames.push(new Frame(repeat.body(), visitSizes.get(visit.iteration)));
+            }
+            case HELD_ON_ROUTE -> {
+                int count = heldOnTrip.getAsInt();
+                if (visit != null || count < 0 || count > routeCapacity) {
+                    throw new IllegalStateException("custody outside the bound route");
+                }
+                if (count > 0) frames.push(new Frame(repeat.body(), count));
+            }
+            default -> throw new IllegalStateException("legacy loop in single-return route");
+        }
     }
 
     public void complete(Command command) {

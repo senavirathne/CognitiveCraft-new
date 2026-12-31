@@ -531,7 +531,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9, PICKUP=10, DEPOSIT=11;
     private static final byte DELIVERY_PROGRESS = 12, RECOVERY_WITH_CUSTODY = 13, DELIVERY_RECOVERY = 14;
     private static final byte DELIVERY_LIVE_SETTLEMENT = 15, LEARNING_PROGRESS = 16, MODEL_INTENT = 17, MODEL_RESULT = 18, LEARNING_SETTLEMENT = 19, LEARNED_TRIAL = 20, LEARNED_OPERATION = 21, LEARNED_DELIVERY = 22, LEARNED_ARTIFACT = 23;
-    private static final byte LEARNED_WORK = 24, LEARNED_WORK_DELIVERY = 25;
+    private static final byte LEARNED_WORK = 24, LEARNED_WORK_DELIVERY = 25, LEARNED_ROUTE = 26;
     private static final int DELIVERY_RECOVERY_VERSION = 14, DELIVERY_LIVE_VERSION = 15, LEARNING_SETTLEMENT_VERSION = 16, LEARNED_DELIVERY_VERSION = 17;
     private static final int LEARNED_WORK_VERSION = 18;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
@@ -695,10 +695,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private static boolean progress(byte kind) {
         return kind == DELIVERY_PROGRESS || kind == LEARNING_PROGRESS || kind == MODEL_INTENT
             || kind == MODEL_RESULT || kind == LEARNED_TRIAL || kind == LEARNED_OPERATION || kind == LEARNED_ARTIFACT
-            || kind == LEARNED_WORK;
+            || kind == LEARNED_WORK || kind == LEARNED_ROUTE;
     }
 
-    private sealed interface ExecutionRecord permits LearningRecord, NativeStepEvent, WorkEvent {
+    private sealed interface ExecutionRecord permits LearningRecord, NativeStepEvent, NativeRouteEvent, WorkEvent {
         LearnedExecution.Request request();
         long position();
         byte kind();
@@ -817,8 +817,17 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var source = new LearningEvent(prepared.preparation(), prepared).encode();
             var bytes = new ByteArrayOutputStream();
             try (var out = new DataOutputStream(bytes)) {
-                out.writeInt(call.format() == Format.SEQUENTIAL ? 1 : 2);
-                if (call.format() == Format.SHARED_TRIP) out.writeUTF("shared-trip");
+                switch (call.format()) {
+                    case SEQUENTIAL -> out.writeInt(1);
+                    case SHARED_TRIP -> {
+                        out.writeInt(2);
+                        out.writeUTF("shared-trip");
+                    }
+                    case SINGLE_RETURN -> {
+                        out.writeInt(3);
+                        out.writeUTF("single-return");
+                    }
+                }
                 out.writeInt(source.length);
                 out.write(source);
                 uuid(out, call.id());
@@ -843,6 +852,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     case 2 -> {
                         if (!"shared-trip".equals(in.readUTF())) throw new IOException("unrecognized procedure format");
                         yield Format.SHARED_TRIP;
+                    }
+                    case 3 -> {
+                        if (!"single-return".equals(in.readUTF())) throw new IOException("unrecognized route procedure");
+                        yield Format.SINGLE_RETURN;
                     }
                     default -> throw new UnsupportedOperationException("model intent version");
                 };
@@ -960,6 +973,16 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     .map(drop -> new Receipt(scope.world(), scope.mode(), drop.entity())).toList();
             }
             return List.of();
+        }
+    }
+
+    private record NativeRouteEvent(LearnedExecution execution, BatchRoute.SingleReturn route) implements ExecutionRecord {
+        @Override public LearnedExecution.Request request() { return execution.request(); }
+        @Override public long position() { return route.position(); }
+        @Override public byte kind() { return LEARNED_ROUTE; }
+
+        @Override public byte[] encode() throws IOException {
+            return LearnedTrialJournal.encodeSingleReturn(execution, route);
         }
     }
 
@@ -1354,6 +1377,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if (event instanceof NativeStepEvent step) {
                 return learnedOperations.getOrDefault(run, Map.of()).get(step.position());
             }
+            if (event instanceof NativeRouteEvent) {
+                var state = learnedProgress.get(run);
+                return state == null ? null : state.singleReturnRoute()
+                    .map(route -> new NativeRouteEvent(state.execution(), route)).orElse(null);
+            }
             if (event instanceof CallEvent call) {
                 var saved = calls.getOrDefault(run, List.of());
                 return call.call().number() <= saved.size() ? saved.get(call.call().number() - 1) : null;
@@ -1452,6 +1480,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             };
         }
 
+        private boolean allowsNativeRoute(NativeRouteEvent event) {
+            var state = learnedProgress.get(event.request().run());
+            return learningOpen(event.request()) && state != null && state.execution().equals(event.execution())
+                && state.permits(event.route());
+        }
+
         private NativeStepEvent decodeNative(byte[] frame) throws IOException {
             var run = LearnedTrialJournal.run(frame);
             var state = learnedProgress.get(run);
@@ -1488,6 +1522,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if (record instanceof ModelResultEvent result) return allowsModelResult(result);
             if (record instanceof TrialEvent trial) return allowsTrial(trial);
             if (record instanceof NativeStepEvent step) return allowsNativeStep(step);
+            if (record instanceof NativeRouteEvent route) return allowsNativeRoute(route);
             if (record instanceof ArtifactEvent artifact) return checkedArtifact(artifact).isPresent();
             var event = (LearningEvent) record;
             var attempt = event.attempt();
@@ -1606,6 +1641,18 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 UUID run = opening.request().run();
                 learnedWork.put(run, opening);
                 learnedProgress.put(run, new LearnedTrial(opening.work(), program));
+                var digest = MessageDigest.getInstance("SHA-256");
+                advance(event, digest, digest.digest(event.payload()));
+                return;
+            }
+            if (event.kind() == LEARNED_ROUTE) {
+                var run = LearnedTrialJournal.singleReturnRun(event.payload());
+                var state = learnedProgress.get(run);
+                if (state == null) throw new IOException("ordered route before confirmed trial");
+                var route = LearnedTrialJournal.decodeSingleReturn(event.payload(), state.execution());
+                var declaration = new NativeRouteEvent(state.execution(), route);
+                if (!allowsNativeRoute(declaration)) throw new IOException("unverified ordered route");
+                state.bind(route);
                 var digest = MessageDigest.getInstance("SHA-256");
                 advance(event, digest, digest.digest(event.payload()));
                 return;
@@ -2121,6 +2168,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                                 case MODEL_RESULT -> ModelResultEvent.decode(change.payload()).attempt().run();
                                 case LEARNED_TRIAL -> TrialEvent.decode(change.payload()).attempt().run();
                                 case LEARNED_OPERATION -> LearnedTrialJournal.run(change.payload());
+                                case LEARNED_ROUTE -> LearnedTrialJournal.singleReturnRun(change.payload());
                                 case LEARNED_ARTIFACT -> ArtifactEvent.origin(change.payload());
                                 case LEARNED_WORK -> WorkEvent.origin(change.payload());
                                 default -> throw new IOException("unrecognized progress record");
@@ -2756,6 +2804,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return learning(new NativeStepEvent(execution, new LearnedTrialJournal.BindPair(pair)), readOnly);
     }
 
+    public CompletionStage<Ack> learnedRoute(LearnedExecution execution, BatchRoute.SingleReturn route, boolean readOnly) {
+        return learning(new NativeRouteEvent(execution, route), readOnly);
+    }
+
     public CompletionStage<Ack> learnedAction(Learning.Trial trial, LearnedTrial.Action action, boolean readOnly) {
         return learnedAction((LearnedExecution) trial, action, readOnly);
     }
@@ -2790,7 +2842,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
 
         boolean trainingEffect = event instanceof TrialEvent || event instanceof ArtifactEvent
             || event instanceof LearningEvent stage && stage.prepared().stage() == Learning.Stage.DELIVER
-            || event instanceof NativeStepEvent step && step.execution() instanceof Learning.Trial;
+            || event instanceof NativeStepEvent step && step.execution() instanceof Learning.Trial
+            || event instanceof NativeRouteEvent;
         if (!trainingEffect) return format == Format.SEQUENTIAL || permitsLearningTrial(request, format);
         var results = book.modelResults.getOrDefault(request.run(), List.of());
         return !results.isEmpty() && results.getLast().result().call().format() == format

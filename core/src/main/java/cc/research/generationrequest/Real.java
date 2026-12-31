@@ -22,6 +22,7 @@ public final class Real implements Contract {
 
     public byte[] encode(int quantity, Optional<Failure> failure, Format format) {
         if (format == Format.SEQUENTIAL) return encode(quantity, failure);
+        if (format == Format.SINGLE_RETURN) return encodeSingleReturn(quantity, failure);
         requireQuantity(quantity);
         String operations = Arrays.stream(Operation.values())
             .map(op -> op.code() + ": " + op.description()).collect(Collectors.joining("\n"));
@@ -46,6 +47,31 @@ public final class Real implements Contract {
               "body":{"type":"array","minItems":1,"maxItems":1,"items":{
                 "type":"object","additionalProperties":false,"required":["repeat","do"],
                 "properties":{"repeat":{"type":"string","enum":["trip"]},"do":{"type":"array","minItems":1}}}}}}
+            """;
+        return packet(prompt, schema);
+    }
+
+    private static byte[] encodeSingleReturn(int quantity, Optional<Failure> failure) {
+        requireQuantity(quantity);
+        String operations = SEQUENTIAL_OPERATIONS.stream()
+            .map(op -> op.code() + ": " + op.description()).collect(Collectors.joining("\n"));
+        String prompt = """
+            Create a reusable ordered procedure to deliver %d fresh wheat using authorized source visits and one return.
+            Use version 3, trip "single-return" and a body with two sections.
+            The first section repeats "visit", walks to the bound source and repeats "source-in-visit".
+            The second section tests "credited-stock-on-route", walks to the destination and repeats "held-on-route".
+            A repeat uses repeat and do. A condition uses if and then.
+            Use current "mature" and "pickup-contact-confirmed" observations for each source.
+            Count only newly attributed wheat. Use "holding" after checking inventory at the destination.
+            Use only bound sources, receipt identities and destination. Do not specify your own coordinates or routes.
+            Keep at most 256 expanded instructions, 32 action attempts and 32 blocks of travel.
+            Operations and prerequisites:
+            %s%s
+            """.formatted(quantity, operations, feedback(failure));
+        String schema = """
+            {"type":"object","additionalProperties":false,"required":["version","trip","body"],
+             "properties":{"version":{"type":"integer","enum":[3]},"trip":{"type":"string","enum":["single-return"]},
+              "body":{"type":"array","minItems":2,"maxItems":2}}}
             """;
         return packet(prompt, schema);
     }
@@ -201,7 +227,9 @@ public final class Real implements Contract {
         requireQuantity(quantity);
         final List<Instruction> body;
         try {
-            body = new cc.research.irvalidation.Real().validateSharedTrip(response);
+            var validator = new cc.research.irvalidation.Real();
+            body = format == Format.SINGLE_RETURN ? validator.validateSingleReturn(response)
+                : validator.validateSharedTrip(response);
         } catch (IllegalArgumentException rejected) {
             return new Failure(rejected.getMessage(), Optional.empty(), quantity, 0);
         }
@@ -268,17 +296,20 @@ public final class Real implements Contract {
 
     private static final class Trial {
         private final Fixture fixture;
-        private final boolean shared;
+        private final Format format;
+        private final boolean shared, singleReturn;
         private int harvested, dropped, collected, delivered, effects, travel;
         private int observed;
-        private boolean mature, confirmedStock, contactRequired;
+        private boolean mature, confirmedStock, contactRequired, confirmedContact;
         private Location location = Location.START;
         private Stop stop = Stop.END;
         private Operation last;
 
         private Trial(Fixture fixture, Format format) {
             this.fixture = fixture;
+            this.format = format;
             shared = format == Format.SHARED_TRIP;
+            singleReturn = format == Format.SINGLE_RETURN;
         }
 
         boolean conserves() {
@@ -289,10 +320,19 @@ public final class Real implements Contract {
                 && delivered <= fixture.capacity();
         }
 
+        private List<Integer> visits() {
+            var sizes = new ArrayList<Integer>();
+            int width = fixture.actorPrefill() == 6 ? 1 : 2;
+            for (int left = fixture.quantity(); left > 0; left -= width) sizes.add(Math.min(width, left));
+            return sizes;
+        }
+
         void execute(List<Instruction> body) {
-            var cursor = shared
-                ? new OrderedCursor(body, fixture.quantity(), () -> collected - delivered)
-                : new OrderedCursor(body, fixture.quantity());
+            var cursor = switch (format) {
+                case SHARED_TRIP -> new OrderedCursor(body, fixture.quantity(), () -> collected - delivered);
+                case SINGLE_RETURN -> new OrderedCursor(body, fixture.quantity(), visits(), () -> collected - delivered);
+                case SEQUENTIAL -> new OrderedCursor(body, fixture.quantity());
+            };
             while (stop == Stop.END) {
                 switch (cursor.next()) {
                     case OrderedCursor.Command command -> {
@@ -304,12 +344,16 @@ public final class Real implements Contract {
                         case HOLDING -> confirmedStock;
                         case SPACE -> delivered < fixture.capacity();
                         case SOURCE_APPROACH_REQUIRED -> location != Location.SOURCE;
-                        case PICKUP_APPROACH_REQUIRED -> contactRequired;
+                        case PICKUP_APPROACH_REQUIRED -> {
+                            if (!condition.guard().pickupContactConfirmed()) yield contactRequired;
+                            confirmedContact = singleReturn && dropped == 1;
+                            yield confirmedContact;
+                        }
                         case CREDITED_STOCK_ON_TRIP -> collected > delivered;
                     });
                     case OrderedCursor.Finished finished -> {
                         if (finished == OrderedCursor.Finished.INSTRUCTION_LIMIT) stop = Stop.INSTRUCTIONS;
-                        else if (shared && observed >= fixture.quantity() && delivered == fixture.crops()
+                        else if ((shared || singleReturn) && observed >= fixture.quantity() && delivered == fixture.crops()
                             && delivered < fixture.quantity()) stop = Stop.IMMATURE;
                         return;
                     }
@@ -326,7 +370,9 @@ public final class Real implements Contract {
             switch (operation) {
                 case WALK_SOURCE, WALK_DESTINATION -> {
                     if (shared && operation == Operation.WALK_SOURCE && !mature) stop = Stop.OBSERVATION;
-                    else if (shared && operation == Operation.WALK_DESTINATION && collected == delivered) stop = Stop.STOCK;
+                    else if ((shared || singleReturn) && operation == Operation.WALK_DESTINATION && collected == delivered) {
+                        stop = Stop.STOCK;
+                    }
                     else {
                         location = operation == Operation.WALK_SOURCE ? Location.SOURCE : Location.DESTINATION;
                         if (++travel > MAX_TRAVEL) stop = Stop.TRAVEL;
@@ -340,14 +386,15 @@ public final class Real implements Contract {
                     }
                 }
                 case OBSERVE -> {
-                    mature = shared ? observed++ < fixture.crops() : harvested < fixture.crops();
-                    if (!shared && !mature) stop = Stop.IMMATURE;
+                    mature = shared || singleReturn ? observed++ < fixture.crops() : harvested < fixture.crops();
+                    if (!shared && !singleReturn && !mature) stop = Stop.IMMATURE;
                 }
                 case HARVEST -> {
                     if (location != Location.SOURCE) stop = Stop.SOURCE;
                     else if (!mature) stop = Stop.OBSERVATION;
                     else {
                         mature = false;
+                        confirmedContact = false;
                         harvested++;
                         dropped++;
                         // The positive prefill control also proves that a missing contact walk is detectable.
@@ -356,9 +403,10 @@ public final class Real implements Contract {
                 }
                 case PICKUP -> {
                     if (location != Location.SOURCE) stop = Stop.SOURCE;
-                    else if (dropped == 0 || contactRequired) stop = Stop.DROP;
+                    else if (dropped == 0 || contactRequired || singleReturn && !confirmedContact) stop = Stop.DROP;
                     else {
                         dropped--;
+                        confirmedContact = false;
                         collected++;
                         confirmedStock = false;
                     }
