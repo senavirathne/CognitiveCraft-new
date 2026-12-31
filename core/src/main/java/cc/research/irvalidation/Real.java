@@ -33,10 +33,19 @@ public final class Real implements Contract {
     }
 
     public List<Instruction> validateLearned(String response) {
-        if (response.getBytes(StandardCharsets.UTF_8).length > 4_096
-            || !(LocalModel.json(response) instanceof Map<?,?> shape)
-            || !shape.keySet().equals(Set.of("version", "body")) || !BigInteger.ONE.equals(shape.get("version"))) {
-            throw new IllegalArgumentException("model program schema");
+        if (response.getBytes(StandardCharsets.UTF_8).length > 4_096) {
+            throw new IllegalArgumentException("at most 4,096 UTF-8 response bytes");
+        }
+        if (!(LocalModel.json(response) instanceof Map<?,?> shape)) {
+            throw new IllegalArgumentException("one JSON program object");
+        }
+        if (!shape.keySet().equals(Set.of("version", "body"))) {
+            throw new IllegalArgumentException(shape.containsKey("instructions")
+                ? "the body field instead of instructions, with only version and body at the root"
+                : "exactly version and body at the root");
+        }
+        if (!BigInteger.ONE.equals(shape.get("version"))) {
+            throw new IllegalArgumentException("integer version 1");
         }
         var body = learned(shape.get("body"), 1);
         if (instructionCount(body) > 256) throw new IllegalArgumentException("instruction bound");
@@ -62,7 +71,7 @@ public final class Real implements Contract {
                     .findFirst().orElseThrow(() -> new IllegalArgumentException("unbound model predicate"));
                 result.add(new Guard(fact, learned(block.get("then"), depth + 1)));
             } else {
-                throw new IllegalArgumentException("model instruction schema");
+                throw new IllegalArgumentException("registered operation names as strings and supported instruction blocks");
             }
         }
         return List.copyOf(result);

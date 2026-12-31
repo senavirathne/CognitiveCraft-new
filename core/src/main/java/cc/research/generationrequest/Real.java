@@ -2,9 +2,14 @@ package cc.research.generationrequest;
 
 import cc.research.providers.LocalModel;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /** Prompt and conserving checks for the bounded, portable wheat vocabulary. */
@@ -12,6 +17,7 @@ public final class Real implements Contract {
     private static final int MAX_INSTRUCTIONS = 256;
     private static final int MAX_EFFECTS = 32;
     private static final int MAX_TRAVEL = 32;
+    private static final List<List<Operation>> UNIT_CHOICES = choices();
 
     @Override
     public byte[] encode(int quantity, Optional<Failure> failure) {
@@ -26,20 +32,113 @@ public final class Real implements Contract {
             Create a reusable ordered procedure to harvest mature wheat and deposit the requested quantity.
             The current request is for %d. Actor, source, destination and quantity are bindings at use.
             Credit only new attributed wheat. An unavailable prerequisite stops the work.
-            Return one JSON object with integer version 1 and an instruction array body.
-            Use an operation name, {"repeat":"quantity","do":[...]}, or {"if":"mature|holding|space","then":[...]}.
-            Choose one predicate, or use a repeat to work through the currently bound quantity.
-            Preserve at most 4 nesting levels, 256 expanded instructions, 32 action attempts and 32 blocks of travel.
+            Return exactly version and body. Use only registered operation names as strings.
+            Choose a repeat with quantity and do for one unit, or a fully expanded array.
+            The response schema lists compatible choices for each compact position.
+            Choose their order to satisfy the actual prerequisites. Bind the quantity at use.
+            Keep at most 256 expanded instructions, 32 action attempts and 32 blocks of travel.
             Operations and prerequisites:
             %s%s
             """.formatted(quantity, operations, feedback);
         String packet = """
-            {"model":%s,"stream":false,"format":"json","keep_alive":"20m",
+            {"model":%s,"stream":false,"format":%s,"keep_alive":"20m",
              "options":{"temperature":0,"seed":17,"num_thread":2,"num_predict":1024},
              "messages":[{"role":"user","content":%s}]}
-            """.formatted(quote(LocalModel.TAG), quote(prompt));
+            """.formatted(quote(LocalModel.TAG), format(quantity), quote(prompt));
         return packet.getBytes(StandardCharsets.UTF_8);
     }
+
+    private static String format(int quantity) {
+        String positions = UNIT_CHOICES.stream().map(Real::operationSchema).collect(Collectors.joining(","));
+        int width = UNIT_CHOICES.size();
+        int bound = width * Math.max(quantity, comparisonQuantity(quantity));
+        return String.format(Locale.ROOT, """
+            {"type":"object","additionalProperties":false,"required":["version","body"],
+             "properties":{"version":{"type":"integer","enum":[1]},"body":{"anyOf":[
+               {"type":"array","minItems":1,"maxItems":1,"items":{
+                 "type":"object","additionalProperties":false,"required":["repeat","do"],
+                 "properties":{"repeat":{"type":"string","enum":["quantity"]},
+                    "do":{"type":"array","minItems":%d,"maxItems":%d,"prefixItems":[%s]}}}},
+               {"type":"array","minItems":%d,"maxItems":256,"items":%s}
+             ]}}}
+            """, width, width, positions, bound, operationSchema(Arrays.asList(Operation.values())));
+    }
+
+    private static String operationSchema(List<Operation> operations) {
+        return operations.stream().map(operation -> quote(operation.code()))
+            .collect(Collectors.joining(",", "{\"type\":\"string\",\"enum\":[", "]}"));
+    }
+
+    private enum Prerequisite { SOURCE, DESTINATION, RIPE, DROP, FRESH, STOCK, CREDIT }
+
+    private record Effect(Set<Prerequisite> needs, Prerequisite adds, Set<Prerequisite> clears) {
+        Set<Prerequisite> after(Set<Prerequisite> current) {
+            var next = EnumSet.noneOf(Prerequisite.class);
+            next.addAll(current);
+            next.removeAll(clears);
+            next.add(adds);
+            return next;
+        }
+    }
+
+    private static Effect effect(Operation operation) {
+        return switch (operation) {
+            case WALK_SOURCE -> new Effect(Set.of(), Prerequisite.SOURCE, Set.of(Prerequisite.DESTINATION));
+            case WALK_DESTINATION -> new Effect(Set.of(), Prerequisite.DESTINATION, Set.of(Prerequisite.SOURCE));
+            case OBSERVE -> new Effect(Set.of(), Prerequisite.RIPE, Set.of());
+            case HARVEST -> new Effect(Set.of(Prerequisite.SOURCE, Prerequisite.RIPE), Prerequisite.DROP,
+                Set.of(Prerequisite.RIPE));
+            case PICKUP -> new Effect(Set.of(Prerequisite.SOURCE, Prerequisite.DROP), Prerequisite.FRESH,
+                Set.of(Prerequisite.DROP, Prerequisite.STOCK));
+            case INVENTORY -> new Effect(Set.of(Prerequisite.FRESH), Prerequisite.STOCK, Set.of());
+            case TRANSFER -> new Effect(Set.of(Prerequisite.DESTINATION, Prerequisite.FRESH, Prerequisite.STOCK),
+                Prerequisite.CREDIT, Set.of(Prerequisite.FRESH, Prerequisite.STOCK));
+        };
+    }
+
+    private record Edge(Set<Prerequisite> before, Operation operation, Set<Prerequisite> after) {}
+
+    private static List<List<Operation>> choices() {
+        Set<Set<Prerequisite>> frontier = Set.of(Set.of());
+        var seen = new HashSet<>(frontier);
+        var layers = new ArrayList<List<Edge>>();
+        while (!frontier.isEmpty()) {
+            var edges = new ArrayList<Edge>();
+            var next = new HashSet<Set<Prerequisite>>();
+            for (var state : frontier) {
+                for (var operation : Operation.values()) {
+                    var effect = effect(operation);
+                    if (!state.containsAll(effect.needs())) continue;
+                    var changed = effect.after(state);
+                    if (seen.contains(changed)) continue;
+                    edges.add(new Edge(state, operation, changed));
+                    next.add(changed);
+                }
+            }
+            layers.add(edges);
+            var viable = next.stream().filter(state -> state.contains(Prerequisite.CREDIT)).collect(Collectors.toSet());
+            if (!viable.isEmpty()) {
+                var slots = new ArrayList<List<Operation>>();
+                for (var layer : layers.reversed()) {
+                    var before = new HashSet<Set<Prerequisite>>();
+                    var operations = EnumSet.noneOf(Operation.class);
+                    for (var edge : layer) {
+                        if (!viable.contains(edge.after())) continue;
+                        before.add(edge.before());
+                        operations.add(edge.operation());
+                    }
+                    slots.add(List.copyOf(operations));
+                    viable = before;
+                }
+                return List.copyOf(slots.reversed());
+            }
+            seen.addAll(next);
+            frontier = next;
+        }
+        throw new IllegalStateException("no reachable delivery from the registered prerequisites");
+    }
+
+    private static int comparisonQuantity(int quantity) { return quantity == 2 ? 3 : 2; }
 
     private static String quote(String text) {
         var value = new StringBuilder("\"");
@@ -66,9 +165,9 @@ public final class Real implements Contract {
         try {
             body = new cc.research.irvalidation.Real().validateLearned(response);
         } catch (IllegalArgumentException rejected) {
-            return new Failure("a finite version 1 instruction body", Optional.empty(), quantity, 0);
+            return new Failure(rejected.getMessage(), Optional.empty(), quantity, 0);
         }
-        int other = quantity == 2 ? 3 : 2;
+        int other = comparisonQuantity(quantity);
         var cases = List.of(new Fixture(quantity, quantity, 0, 0, quantity + 1, Stop.COMPLETE),
             new Fixture(other, other, 6, 11, other + 2, Stop.COMPLETE),
             new Fixture(quantity, quantity - 1, 5, 8, quantity + 1, Stop.IMMATURE),
