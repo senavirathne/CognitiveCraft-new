@@ -8,6 +8,7 @@ import cc.contract.Types.Scope;
 import cc.execution.deposit.Contract.TransferReport;
 import cc.execution.deposit.Contract.TransferTicket;
 import cc.execution.harvest.Contract.Ticket;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -110,4 +111,18 @@ public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Op
                 throw new IllegalArgumentException("unbound later custody");
         }
     }
+
+    /** Private terminal facts derived by the store from an interrupted or completed prefix. */
+    public record Recovered(UUID actor, long deadline, int requested, int confirmed, List<UUID> receipts) {
+        public Recovered {
+            Objects.requireNonNull(actor);
+            receipts = List.copyOf(receipts);
+            if (deadline < 400 || requested < 2 || requested > 8 || confirmed < 0 || confirmed > requested ||
+                receipts.size() < confirmed || new HashSet<>(receipts).size() != receipts.size())
+                throw new IllegalArgumentException("invalid recovered delivery");
+        }
+
+        public int remaining(){return requested-confirmed;}
+    }
+
 }

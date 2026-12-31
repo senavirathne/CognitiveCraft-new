@@ -133,7 +133,16 @@ public final class Types {
                          Optional<cc.execution.movement.Contract.Report> motion,
                          Optional<cc.execution.harvest.Contract.Report> harvest,
                          Optional<cc.execution.pickup.Contract.Report> pickup,
-                         Optional<cc.execution.deposit.Contract.TransferReport> deposit) {
+                         Optional<cc.execution.deposit.Contract.TransferReport> deposit,
+                         Optional<DeliveryProgress.Recovered> delivery) {
+        public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
+                      Optional<Terminal> terminal,String message,Optional<CommandReply> reply,
+                      Optional<cc.execution.movement.Contract.Report> motion,
+                      Optional<cc.execution.harvest.Contract.Report> harvest,
+                      Optional<cc.execution.pickup.Contract.Report> pickup,
+                      Optional<cc.execution.deposit.Contract.TransferReport> deposit){
+            this(run,trace,phase,stages,remaining,terminal,message,reply,motion,harvest,pickup,deposit,Optional.empty());
+        }
         public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
                       Optional<Terminal> terminal,String message,Optional<CommandReply> reply,
                       Optional<cc.execution.movement.Contract.Report> motion,
@@ -163,6 +172,11 @@ public final class Types {
             if(deposit.isPresent() && !pickup.equals(Optional.of(deposit.get().ticket().pickup())))
                 throw new IllegalArgumentException("unrelated deposit");
             Objects.requireNonNull(harvest);stages=List.copyOf(stages);Objects.requireNonNull(reply);
+            Objects.requireNonNull(delivery);
+            if(delivery.isPresent() && (phase!=Phase.CLOSED && phase!=Phase.FENCED ||
+                    terminal.isEmpty() || remaining!=0 || !stages.isEmpty() || reply.isPresent() ||
+                    motion.isPresent() || harvest.isPresent() || pickup.isPresent() || deposit.isPresent()))
+                throw new IllegalArgumentException("mixed recovered delivery");
         }
         public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
                       Optional<Terminal> terminal,String message){
