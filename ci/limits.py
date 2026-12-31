@@ -20,6 +20,7 @@ def source(path,text):
             raise ValueError('sibling dependency')
 
 LEARNING_PARENT = "4b0709ba4cbd1908e1ad808ca2f929928c34bbb0"
+LEARNED_EXECUTION_PARENT = "87cbaa18bc010f2c29aaeb2e8f5916153ea543b3"
 LEARNING_ADAPTER = "fabric/src/main/java/cc/FabricModelTransport.java"
 LEARNING_ADAPTER_SHA256 = "0d516a77cc5c316b0e571727b8037b6ab1abd9c5291fd727cda865fafc960378"
 LEARNING_ADAPTER_IMPORTS = (
@@ -556,6 +557,10 @@ def task_registry(root):
         'core/src/main/java/cc/research/providers/LocalModel.java',
         LEARNING_ADAPTER,
     ))
+    if inventory != json.loads(subprocess.check_output(
+            ['git','show',LEARNED_EXECUTION_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong learned execution predecessor source inventory')
+    inventory['implementation'].append('core/src/main/java/cc/research/generationrequest/OrderedCursor.java')
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')

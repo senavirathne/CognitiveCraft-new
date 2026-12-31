@@ -127,7 +127,8 @@
     "core/src/main/java/cc/research/generationrequest/Contract.java",
     "core/src/main/java/cc/research/generationrequest/Real.java",
     "core/src/main/java/cc/research/providers/LocalModel.java",
-    "fabric/src/main/java/cc/FabricModelTransport.java"
+    "fabric/src/main/java/cc/FabricModelTransport.java",
+    "core/src/main/java/cc/research/generationrequest/OrderedCursor.java"
   ],
   "setup": [
     "AGENTS.md",

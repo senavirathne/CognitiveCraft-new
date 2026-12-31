@@ -14,7 +14,6 @@ import java.util.stream.Collectors;
 
 /** Prompt and conserving checks for the bounded, portable wheat vocabulary. */
 public final class Real implements Contract {
-    private static final int MAX_INSTRUCTIONS = 256;
     private static final int MAX_EFFECTS = 32;
     private static final int MAX_TRAVEL = 32;
     private static final List<List<Operation>> UNIT_CHOICES = choices();
@@ -210,7 +209,7 @@ public final class Real implements Contract {
 
     private static final class Trial {
         private final Fixture fixture;
-        private int harvested, dropped, collected, delivered, effects, travel, instructions;
+        private int harvested, dropped, collected, delivered, effects, travel;
         private boolean mature, confirmedStock;
         private Location location = Location.START;
         private Stop stop = Stop.END;
@@ -227,24 +226,21 @@ public final class Real implements Contract {
         }
 
         void execute(List<Instruction> body) {
-            for (var instruction : body) {
-                if (stop != Stop.END) return;
-                if (++instructions > MAX_INSTRUCTIONS) {
-                    stop = Stop.INSTRUCTIONS;
-                    return;
-                }
-                switch (instruction) {
-                    case Operation operation -> apply(operation);
-                    case Repeat repeat -> {
-                        for (int i = 0; i < fixture.quantity() && stop == Stop.END; i++) execute(repeat.body());
+            var cursor = new OrderedCursor(body, fixture.quantity());
+            while (stop == Stop.END) {
+                switch (cursor.next()) {
+                    case OrderedCursor.Command command -> {
+                        apply(command.operation());
+                        if (stop == Stop.END) cursor.complete(command);
                     }
-                    case Guard guard -> {
-                        boolean matches = switch (guard.condition()) {
-                            case MATURE -> mature;
-                            case HOLDING -> confirmedStock;
-                            case SPACE -> delivered < fixture.capacity();
-                        };
-                        if (matches) execute(guard.body());
+                    case OrderedCursor.Condition condition -> cursor.observe(condition, switch (condition.guard().condition()) {
+                        case MATURE -> mature;
+                        case HOLDING -> confirmedStock;
+                        case SPACE -> delivered < fixture.capacity();
+                    });
+                    case OrderedCursor.Finished finished -> {
+                        if (finished == OrderedCursor.Finished.INSTRUCTION_LIMIT) stop = Stop.INSTRUCTIONS;
+                        return;
                     }
                 }
             }
