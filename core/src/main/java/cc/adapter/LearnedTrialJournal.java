@@ -64,7 +64,12 @@ final class LearnedTrialJournal {
             uuid(out, execution.lease());
             switch (step) {
                 case Arm arm -> {
-                    out.writeByte(arm.value().motion().filter(Learned.Intent::effectReach).isPresent() ? 4 : 1);
+                    var move = arm.value().motion().orElse(null);
+                    int part = 1;
+                    if (move != null && move.effectReach()) {
+                        part = move.target().purpose() == Learned.Purpose.SOURCE ? 5 : 4;
+                    }
+                    out.writeByte(part);
                     writeAction(out, arm.value());
                 }
                 case Report report -> {
@@ -91,7 +96,7 @@ final class LearnedTrialJournal {
             }
             int part = in.readUnsignedByte();
             var result = switch (part) {
-                case 1, 4 -> new Arm(readAction(in, execution, part == 4));
+                case 1, 4, 5 -> new Arm(readAction(in, execution, part));
                 case 2 -> {
                     var pending = state.pending().orElseThrow(() -> new IOException("unarmed learned report"));
                     if (!uuid(in).equals(pending.identity())) throw new IOException("unrelated learned report");
@@ -124,23 +129,27 @@ final class LearnedTrialJournal {
         out.writeDouble(move.previousTravel());
     }
 
-    private static LearnedTrial.Action readAction(DataInputStream in, LearnedExecution execution, boolean effectReach)
+    private static LearnedTrial.Action readAction(DataInputStream in, LearnedExecution execution, int part)
             throws IOException {
         int ordinal = in.readInt();
         var operation = Operation.valueOf(in.readUTF());
         var identity = uuid(in);
         long observed = in.readLong();
         Optional<Learned.Intent> move = Optional.empty();
+        boolean effectReach = part != 1;
         if (in.readBoolean()) {
             var read = readRead(in, execution, observed);
             var purpose = Learned.Purpose.valueOf(in.readUTF());
+            if (effectReach && purpose != (part == 4 ? Learned.Purpose.DESTINATION : Learned.Purpose.SOURCE)) {
+                throw new IOException("mismatched learned reach target");
+            }
             var approach = point(in);
             long revision = in.readLong();
             var crop = purpose == Learned.Purpose.SOURCE ? Optional.of(state(in)) : Optional.<Cells.State>empty();
             var target = new Learned.Target(purpose, approach, revision, crop);
             move = Optional.of(new Learned.Intent(execution.executionWindow(), read, target, identity, ordinal,
                 in.readInt(), in.readDouble(), effectReach));
-        } else if (effectReach) throw new IOException("missing destination reach intent");
+        } else if (effectReach) throw new IOException("missing effect reach intent");
         return new LearnedTrial.Action(ordinal, operation, identity, observed, move);
     }
 

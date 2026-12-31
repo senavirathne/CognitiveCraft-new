@@ -19,6 +19,8 @@ import static cc.execution.movement.Contract.*;
 
 /** Navigation in a confirmed learning delivery phase uses explicitly bound source and chest approaches. */
 public final class Learned {
+    private static final double PICKUP_APPROACH = .20;
+
     public enum Purpose { SOURCE, DESTINATION }
 
     public record Target(Purpose purpose, Point approach, long revision, Optional<Cells.State> crop) {
@@ -64,7 +66,7 @@ public final class Learned {
                 || context.epoch() != attempt.epoch() || context.generation() != attempt.generation()
                 || context.budget().start() != executionWindow.entry() || context.deadline() != executionWindow.cutoff()
                 || context.budget().reserve() != Learning.SETTLEMENT_RESERVE
-                || !target.belongsTo(attempt.grant()) || effectReach && target.purpose() != Purpose.DESTINATION
+                || !target.belongsTo(attempt.grant())
                 || ordinal < 1 || ordinal > 256
                 || precedingAttempts < 0 || precedingAttempts >= 32
                 || !(previousTravel >= 0 && previousTravel <= 32)
@@ -76,11 +78,15 @@ public final class Learned {
 
         private boolean alreadyInReach(Position at) {
             if (!at.reached(target.approach())) return false;
-            if (target.purpose() == Purpose.SOURCE) return true;
+            if (target.purpose() == Purpose.SOURCE) {
+                var source = target.approach();
+                return !effectReach || Math.hypot(at.x() - (source.x() + .5), at.z() - (source.z() + .5))
+                    <= PICKUP_APPROACH;
+            }
             return LearnedDeposit.inReach(read.grant().target(), at.x(), at.y(), at.z());
         }
 
-        private boolean reached(Position at) {
+        public boolean reached(Position at) {
             return effectReach ? alreadyInReach(at) : at.reached(target.approach());
         }
 
