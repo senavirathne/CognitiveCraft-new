@@ -1425,7 +1425,7 @@ final class Root implements App {
                 var support=Lookup.Support.DIRECT;
                 if(configured.proposal().filter(Cells.Program::repeatsDelivery).isPresent())
                     support=bounded!=null && bounded.demand.grant().equals(query.grant()) && query.quantity()==2 &&
-                        bounded.files.supportsTwoCellDelivery(query.grant())?Lookup.Support.BROAD:Lookup.Support.ABSENT;
+                        bounded.files.supportsTwoCellDelivery(query.grant())?Lookup.Support.DIRECT:Lookup.Support.ABSENT;
                 return new Lookup.Input(view,stages.getLast(),catalog.revision(),true,support,
                     Optional.of(new Tasks.Clearance(query,configured)));
             }

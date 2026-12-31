@@ -27,8 +27,9 @@ public final class Real implements Contract {
             case REACH -> Reason.TARGET_INVALID;
         };
         if(observed instanceof Tasks.Clearance clearance){
-            if(input.support()==Support.DIRECT && read.quantity()==1)return Reason.NONE;
-            if(input.support()==Support.BROAD && read.quantity()==2 && "teach".equals(read.intent().operation()) &&
+            if(input.support()!=Support.DIRECT)return Reason.UNSUPPORTED_PRIMITIVE;
+            if(read.quantity()==1)return Reason.NONE;
+            if(read.quantity()==2 && "teach".equals(read.intent().operation()) &&
                 clearance.policy().proposal().filter(program->program.repeatsDelivery() &&
                     program.acceptsQuantity(read)).isPresent())return Reason.NONE;
             return Reason.UNSUPPORTED_PRIMITIVE;
