@@ -134,11 +134,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             boolean inventory=status.reply().flatMap(CommandReply::inventory).isPresent();
             boolean collection=status.harvest().map(h->h.ticket().collecting()).orElse(false);
             boolean deposit=status.deposit().isPresent();
-            boolean recovered=status.delivery().isPresent();
+            boolean delivery=status.delivery().isPresent();
+            boolean live=status.delivery().filter(result->result.live().isPresent()).isPresent();
             if(status.harvest().isPresent())out.writeInt(deposit?DEPOSIT_VERSION:collection?11:10);
             if(status.motion().isPresent())out.writeInt(status.motion().get().workSamples()<0?8:9);
-            out.writeInt(recovered?DELIVERY_RECOVERY_VERSION:inventory?INVENTORY_RESULT_VERSION:
-                observation?7:commandResult(status)?6:
+            out.writeInt(live?DELIVERY_LIVE_VERSION:delivery?DELIVERY_RECOVERY_VERSION:
+                inventory?INVENTORY_RESULT_VERSION:observation?7:commandResult(status)?6:
                 Lifecycle.refused(status)?(s.revision()<=1?5:4):intent?3:extended?2:1);
             uuid(out,scope.world());uuid(out,scope.principal());uuid(out,scope.domain());out.writeUTF(scope.mode().name());
             out.writeLong(s.epoch());out.writeLong(s.generation());out.writeLong(s.revision());
@@ -147,17 +148,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if(collection)PickupCodec.write(out,status);
             if(deposit)DepositCodec.write(out,status.deposit().orElseThrow());
             if(status.motion().isPresent())MotionCodec.write(out,status.motion().get());
-            out.writeInt(status.stages().size());
-            for(var stage:status.stages()){
-                out.writeUTF(stage.owner().name());out.writeUTF(stage.binding().name());out.writeLong(stage.sequence());
-                out.writeUTF(stage.code());uuid(out,stage.evidence());uuid(out,stage.predecessor());uuid(out,stage.output());
-                out.writeInt(stage.version());out.writeLong(stage.ticks());out.writeBoolean(stage.previewOnly());
-            }
+            writeStages(out,status.stages());
             out.writeBoolean(status.terminal().isPresent());
             if(status.terminal().isPresent()){
                 var end=status.terminal().get();
                 out.writeUTF(end.shell().name());out.writeUTF(end.reason().name());
-                if(recovered)DeliveryJournal.writeRecovered(out,status.delivery().orElseThrow());
+                if(delivery)DeliveryJournal.writeRecovered(out,status.delivery().orElseThrow());
                 else if(commandResult(status)){
                     out.writeBoolean(status.reply().isPresent());
                     if(status.reply().isPresent()){
@@ -183,6 +179,22 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         }
         return buf.toByteArray();
     }
+    static void writeStages(DataOutputStream out,List<Stage> stages)throws IOException{
+        out.writeInt(stages.size());
+        for(var stage:stages){
+            out.writeUTF(stage.owner().name());out.writeUTF(stage.binding().name());out.writeLong(stage.sequence());
+            out.writeUTF(stage.code());uuid(out,stage.evidence());uuid(out,stage.predecessor());uuid(out,stage.output());
+            out.writeInt(stage.version());out.writeLong(stage.ticks());out.writeBoolean(stage.previewOnly());
+        }
+    }
+    static List<Stage> readStages(DataInputStream in)throws IOException{
+        int count=in.readInt();
+        if(count<0 || count>7)throw new IOException("stage count");
+        var stages=new ArrayList<Stage>(count);
+        for(int i=0;i<count;i++)stages.add(new Stage(Component.valueOf(in.readUTF()),Binding.valueOf(in.readUTF()),
+            in.readLong(),in.readUTF(),uuid(in),uuid(in),uuid(in),in.readInt(),in.readLong(),in.readBoolean()));
+        return stages;
+    }
     private static byte[] sealed(Path path)throws Exception{return sealed(path,MAX_BYTES);}
     private static byte[] sealed(Path path,int limit)throws Exception{
         byte[] all;
@@ -205,9 +217,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private static void validate(Snapshot row)throws IOException{
         if(row.status().delivery().isPresent()){
             var status=row.status();
-            if(!canonical(row.scope()) || row.revision()!=2 || row.epoch()<1 || row.generation()<2 ||
-                !status.equals(Lifecycle.recoveredDelivery(status.run(),status.trace(),status.delivery().orElseThrow())))
-                throw new IOException("invalid recovered delivery projection");
+            var result=status.delivery().orElseThrow();
+            boolean live=result.live().isPresent();
+            var expected=live?Lifecycle.liveDelivery(status.run(),status.trace(),status.stages(),result,
+                status.terminal().orElseThrow().reason()):Lifecycle.recoveredDelivery(status.run(),status.trace(),result);
+            if(!canonical(row.scope()) || row.revision()!=2 || row.epoch()<(live?0:1) || row.generation()<(live?1:2) ||
+                !status.equals(expected))throw new IOException("invalid delivery settlement projection");
             return;
         }
         MotionCodec.validate(row);
@@ -311,14 +326,15 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         try(var in=new DataInputStream(new ByteArrayInputStream(data))){
             int version=in.readInt();
             boolean inventory=version==INVENTORY_RESULT_VERSION;
-            boolean recovered=version==DELIVERY_RECOVERY_VERSION;
+            boolean live=version==DELIVERY_LIVE_VERSION;
+            boolean delivery=live || version==DELIVERY_RECOVERY_VERSION;
             boolean deposit=version==DEPOSIT_VERSION;
             boolean collection=version==11 || deposit;
             boolean harvest=version==10 || collection;
             boolean bounded=version==9;
             boolean motion=version==8 || bounded;
             if(motion || harvest)version=in.readInt();
-            if(inventory || recovered)version=6;
+            if(inventory || delivery)version=6;
             if(version<1 || version>7)throw new UnsupportedOperationException();
             var scope=new Scope(uuid(in),uuid(in),uuid(in),Mode.valueOf(in.readUTF()));
             long epoch=in.readLong(), generation=in.readLong(),revision=in.readLong();
@@ -329,11 +345,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var transfer=deposit?DepositCodec.read(in,pickup):null;
             var report=motion?MotionCodec.read(in,scope,id,trace,bounded):null;
             if(path!=null && !path.getFileName().toString().equals(id+".run"))throw new IOException();
-            int count=in.readInt();
-            if(count<0 || count>7)throw new IOException();
-            var stages=new ArrayList<Stage>();
-            for(int i=0;i<count;i++)stages.add(new Stage(Component.valueOf(in.readUTF()),Binding.valueOf(in.readUTF()),
-                in.readLong(),in.readUTF(),uuid(in),uuid(in),uuid(in),in.readInt(),in.readLong(),in.readBoolean()));
+            var stages=readStages(in);
             var terminal=in.readBoolean()?Lifecycle.end(Shell.valueOf(in.readUTF()),Reason.valueOf(in.readUTF()),stages):null;
             if(version==3 && (!stages.isEmpty() || terminal!=null && terminal.shell()!=Shell.INTERRUPTED))
                 throw new IOException("invalid intent");
@@ -358,12 +370,15 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             }
             var open=version>=4?Phase.RECONCILING:version==3?Phase.PENDING:Phase.ACTIVE;
             var status=Lifecycle.transition(id,trace,terminal==null?open:Phase.CLOSED,stages,left,terminal);
-            if(recovered){
-                status=Lifecycle.recoveredDelivery(id,trace,DeliveryJournal.readRecovered(in));
+            if(delivery){
+                if(terminal==null)throw new IOException("absent delivery terminal");
+                var saved=DeliveryJournal.readRecovered(in,live);
+                status=live?Lifecycle.liveDelivery(id,trace,stages,saved,terminal.reason()):
+                    Lifecycle.recoveredDelivery(id,trace,saved);
                 var result=status.terminal().orElseThrow();
-                if(terminal==null || left!=0 || !stages.isEmpty() ||
+                if(left!=status.remaining() || !stages.equals(status.stages()) ||
                     terminal.shell()!=result.shell() || terminal.reason()!=result.reason())
-                    throw new IOException("invalid recovered delivery terminal");
+                    throw new IOException("invalid delivery settlement terminal");
             }else if(version>=6 && in.readBoolean()){
                 var answer=Answer.valueOf(in.readUTF());
                 int total=in.readInt(),n=in.readInt();
@@ -375,7 +390,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     inventory?Optional.of(InventoryCodec.read(in)):Optional.empty()));
                 if(!status.terminal().orElseThrow().equals(terminal))throw new IOException("command terminal");
             }
-            if(in.available()!=0 || !recovered && (version>=6)!=commandResult(status) ||
+            if(in.available()!=0 || !delivery && (version>=6)!=commandResult(status) ||
                 (version==7)!=status.reply().flatMap(CommandReply::observation).isPresent() ||
                 inventory!=status.reply().flatMap(CommandReply::inventory).isPresent())throw new IOException();
             if(version==5){
@@ -391,7 +406,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if(motion)status=Lifecycle.attach(status,report);
             var row=new Snapshot(scope,epoch,generation,revision,status);
             validate(row);
-            if((motion || harvest || version==7 || inventory || recovered) && !Arrays.equals(data,encode(row)))
+            if((motion || harvest || version==7 || inventory || delivery) && !Arrays.equals(data,encode(row)))
                 throw new IOException("noncanonical observation");
             return row;
         }
@@ -429,7 +444,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
     private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9, PICKUP=10, DEPOSIT=11;
     private static final byte DELIVERY_PROGRESS = 12, RECOVERY_WITH_CUSTODY = 13, DELIVERY_RECOVERY = 14;
-    private static final int DELIVERY_RECOVERY_VERSION = 14;
+    private static final byte DELIVERY_LIVE_SETTLEMENT = 15;
+    private static final int DELIVERY_RECOVERY_VERSION = 14, DELIVERY_LIVE_VERSION = 15;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,
@@ -559,8 +575,9 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 || !head.scope().equals(scope) || !head.trace().equals(status.trace()))return null;
         return head.answer()==null?status:head.answer();
     }
+    private record DeliveryOpening(Head head,DeliveryProgress progress){}
     /** Read only the verified view associated with this exact original opening. */
-    public Optional<Snapshot> recoveredDelivery(Snapshot original){
+    private Optional<DeliveryOpening> deliveryOpening(Snapshot original){
         var view=published;
         if(view==null)return Optional.empty();
         var run=original.status().run();
@@ -571,7 +588,14 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             head.epoch()!=original.epoch() || head.generation()!=original.generation() ||
             !head.scope().equals(original.scope()) || !head.trace().equals(original.status().trace()))
             return Optional.empty();
-        return Optional.of(Book.recoveryRow(head,progress));
+        return Optional.of(new DeliveryOpening(head,progress));
+    }
+    public Optional<Snapshot> recoveredDelivery(Snapshot original){
+        return deliveryOpening(original).map(open->Book.recoveryRow(open.head(),open.progress()));
+    }
+    public Optional<Snapshot> liveDelivery(Snapshot original,long observedTick,long settledTick,Reason reason){
+        return deliveryOpening(original).flatMap(open->
+            Book.liveRow(open.head(),open.progress(),observedTick,settledTick,reason));
     }
     private record Change(byte kind,byte[] payload,Snapshot row){}
     private static final class Book {
@@ -771,9 +795,48 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var expected=historical?historicalRecovery(before,progress):confirmedRecovery(progress);
             return row.equals(recoveryRow(before,progress,expected));
         }
+        private static long latestObservation(Head head,DeliveryProgress progress){
+            var later=progress.later().orElse(null);
+            if(later!=null){
+                var received=later.receipt().orElse(null);
+                if(received!=null)return received.change().orElseThrow().tick();
+                var armed=later.deposit().orElse(null);
+                if(armed!=null)return armed.pickup().change().orElseThrow().tick();
+                return later.pickup().origin().change().orElseThrow().tick();
+            }
+            var first=progress.first().orElse(null);
+            if(first!=null)return first.change().orElseThrow().tick();
+            if(head.deposit()!=null)return head.deposit().pickup().change().orElseThrow().tick();
+            if(head.pickup()!=null)return head.pickup().origin().change().orElseThrow().tick();
+            return -1;
+        }
+        static Optional<Snapshot> liveRow(Head head,DeliveryProgress progress,long observed,long settled,Reason reason){
+            var demand=progress.demand();
+            long deadline=demand.deadline();
+            if(progress.route().isEmpty() || reason==null || (reason==Reason.NONE)!=(progress.remaining()==0) ||
+                observed<deadline-400 || observed>=deadline-120 || observed!=latestObservation(head,progress) ||
+                observed-(deadline-400)<progress.route().getLast().ticks() || settled<observed || settled>deadline)
+                return Optional.empty();
+            var confirmed=confirmedRecovery(progress);
+            var result=new DeliveryProgress.Recovered(confirmed.actor(),deadline,confirmed.requested(),confirmed.confirmed(),
+                confirmed.receipts(),Optional.of(new DeliveryProgress.LiveBoundary(observed,settled)));
+            return Optional.of(new Snapshot(head.scope(),head.epoch(),head.generation(),head.revision()+1,
+                Lifecycle.liveDelivery(demand.run(),demand.trace(),progress.route(),result,reason)));
+        }
+        boolean liveMatches(Snapshot row){
+            var status=row.status();
+            var before=heads.get(status.run());
+            var progress=deliveries.get(status.run());
+            var time=status.delivery().flatMap(DeliveryProgress.Recovered::live);
+            if(before==null || before.phase()!=Phase.PENDING || before.revision()!=1 || progress==null || time.isEmpty())
+                return false;
+            var clock=time.get();
+            return liveRow(before,progress,clock.observedTick(),clock.settledTick(),
+                status.terminal().orElseThrow().reason()).filter(row::equals).isPresent();
+        }
         Snapshot deliveryReadback(Snapshot row)throws IOException{
             var status=row.status();
-            if(status.delivery().isEmpty())return row;
+            if(status.delivery().isEmpty() || status.delivery().orElseThrow().live().isPresent())return row;
             var progress=deliveries.get(status.run());
             if(!published || progress==null)throw new IOException("unverified recovered delivery");
             var confirmed=confirmedRecovery(progress);
@@ -811,9 +874,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var row=event.row();
             var status=row.status();
             var before=heads.get(status.run());
-            if(event.kind()==DELIVERY_RECOVERY || event.kind()==RECOVERY_WITH_CUSTODY){
-                if(!recoveryMatches(row,event.kind()==RECOVERY_WITH_CUSTODY))
-                    throw new IOException("unbound recovered delivery");
+            if(event.kind()==DELIVERY_RECOVERY || event.kind()==RECOVERY_WITH_CUSTODY ||
+                    event.kind()==DELIVERY_LIVE_SETTLEMENT){
+                boolean matches=event.kind()==DELIVERY_LIVE_SETTLEMENT?liveMatches(row):
+                    recoveryMatches(row,event.kind()==RECOVERY_WITH_CUSTODY);
+                if(!matches)throw new IOException("unbound delivery settlement");
                 projectHead(event);
                 return;
             }
@@ -880,7 +945,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 else held.remove(status.run());
                 if(status.phase()==Phase.CLOSED && !Lifecycle.refused(status)
                         && watched.ids().contains(status.run()))
-                    answer=status.delivery().isPresent()?
+                    answer=status.delivery().filter(result->result.live().isEmpty()).isPresent()?
                         Lifecycle.recoveredDelivery(status.run(),status.trace(),confirmedRecovery(deliveries.get(status.run()))):
                         status;
             }
@@ -1620,7 +1685,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             boolean refusing=expected==1 && phase==Phase.RECONCILING && Lifecycle.refused(s.status());
             boolean closing=abort || phase==Phase.CLOSED && (expected==1 || expected==2 && Lifecycle.refused(s.status()));
             boolean arming=request.armKind()!=0;
-            boolean recovered=s.status().delivery().isPresent();
+            boolean delivery=s.status().delivery().isPresent();
+            boolean live=s.status().delivery().filter(result->result.live().isPresent()).isPresent();
             if(!scope.equals(s.scope()) || (arming?expected!=1 || s.revision()!=1:expected+1!=s.revision()) ||
                     !(opening || start || closing || refusing || arming) || deciding && !start ||
                     s.status().terminal().isPresent()!=closing)return conflict;
@@ -1628,8 +1694,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // file still describes the preceding publication. Check both in order.
             var head=book.heads.get(id);
             if(opening ? head!=null : head==null || head.revision()!=expected)return conflict;
-            if(recovered){
-                if(!closing || !book.recoveryMatches(s,false))return conflict;
+            if(delivery){
+                if(!closing || !(live?book.liveMatches(s):book.recoveryMatches(s,false)))return conflict;
             }else{
                 if(!Book.pickupTransition(head,s,request.armKind()) || !Book.depositTransition(head,s,request.armKind()))
                     return conflict;
@@ -1646,7 +1712,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     return conflict;
                 if(closing && !Objects.equals(head.intent(),MotionCodec.ticket(s.status())) ||
                     s.status().motion().isPresent() && !closing && !deciding)return conflict;
-                if(!recovered && closing && !Objects.equals(head.crop(),HarvestCodec.ticket(s.status())) ||
+                if(!delivery && closing && !Objects.equals(head.crop(),HarvestCodec.ticket(s.status())) ||
                     s.status().harvest().isPresent() && !closing && !deciding && !arming)return conflict;
                 if(commandResult(s.status())){
                     if(head==null || head.phase()!=Phase.ACTIVE && head.intent()==null && head.crop()==null)return conflict;
@@ -1657,7 +1723,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 }
                 data=encode(s);
                 if(data.length+32>MAX_BYTES)return ack(s,expected,WriteState.FAILED);
-                if(!recovered && Book.claims(s).stream().anyMatch(book::reserved))return conflict;
+                if(!delivery && Book.claims(s).stream().anyMatch(book::reserved))return conflict;
                 if(!opening){
                     var old=checked(target);
                     if(old.revision()!=expected || !old.scope().equals(scope) || old.status().terminal().isPresent()
@@ -1693,7 +1759,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // A scoped continuation keeps its original ordered membership across
             // unrelated local publications. Same-scope and global views go stale.
             cursors.values().removeIf(c->c.scope().isEmpty() || c.scope().get().equals(scope));
-            byte kind=recovered?DELIVERY_RECOVERY:arming?request.armKind():preparing?PREPARE:
+            byte kind=live?DELIVERY_LIVE_SETTLEMENT:delivery?DELIVERY_RECOVERY:
+                arming?request.armKind():preparing?PREPARE:
                 deciding?ACCEPT:refusing?REFUSE:closing?SETTLE:phase==Phase.PENDING?ARM:START;
             var event=new Change(kind,data,s);
             book.fold(event);
@@ -1770,7 +1837,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             .thenApply(ack->new cc.execution.deposit.Contract.TransferConfirmation(transfer,ack));
     }
     public CompletionStage<Ack> declareDelivery(Demand demand){
-        return writeDelivery(demand,1,()->DeliveryJournal.declare(demand));
+        return declareDelivery(demand,List.of());
+    }
+    public CompletionStage<Ack> declareDelivery(Demand demand,List<Stage> route){
+        var ordered=List.copyOf(route);
+        return writeDelivery(demand,1,()->DeliveryJournal.declare(demand,ordered));
     }
     public CompletionStage<Ack> recordDelivery(Demand demand,TransferReport report){
         return writeDelivery(demand,2,()->{

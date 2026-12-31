@@ -90,6 +90,9 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         delivery_recovery_contracts(git, frozen)
         pin = DELIVERY_RECOVERY_HANDOFF
         git('merge-base','--is-ancestor',pin,head)
+        delivery_live_contracts(git, frozen)
+        pin = DELIVERY_LIVE_HANDOFF
+        git('merge-base','--is-ancestor',pin,head)
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -443,6 +446,21 @@ def delivery_recovery_contracts(git, base):
     changed = set(git('diff','--name-only',DELIVERY_RECOVERY_PARENT,DELIVERY_RECOVERY_HANDOFF).decode().splitlines())
     if changed != {DELIVERY_PREFIX_CONTRACT,'core/src/main/java/cc/contract/Types.java'} or not changed <= base:
         raise ValueError('unexpected recovered delivery contract change')
+
+DELIVERY_LIVE_PARENT = 'deff8daa79db261931e2ef5549f9b5d8a21fbab5'
+DELIVERY_LIVE_HANDOFF = 'bf58aaf5822e2cbfd25f971e42fdbe21e87de409'
+
+def delivery_live_contracts(git, base):
+    parent = git('show', '-s', '--format=%P', DELIVERY_LIVE_HANDOFF).decode().strip()
+    if parent != DELIVERY_LIVE_PARENT:
+        raise ValueError('wrong live delivery contract parent')
+    git('merge-base', '--is-ancestor', DELIVERY_RECOVERY_HANDOFF, DELIVERY_LIVE_PARENT)
+    if git('diff', '--name-only', DELIVERY_RECOVERY_HANDOFF, DELIVERY_LIVE_PARENT, '--', *sorted(base)):
+        raise ValueError('previous recovery contract changed')
+    approved = {DELIVERY_PREFIX_CONTRACT, 'core/src/main/java/cc/contract/Types.java'}
+    changed = set(git('diff', '--name-only', DELIVERY_LIVE_PARENT, DELIVERY_LIVE_HANDOFF).decode().splitlines())
+    if changed != approved or not changed <= base:
+        raise ValueError('unexpected live delivery contract change')
 
 def task_registry(root):
     def prior(path):

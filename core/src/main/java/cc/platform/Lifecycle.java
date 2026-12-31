@@ -244,14 +244,24 @@ public final class Lifecycle {
     }
     /** A durable interrupted snapshot can still have unresolved effects. */
     public static Status recoveredDelivery(UUID run,UUID trace,Recovered result){
+        if(result.live().isPresent())throw new IllegalArgumentException("expected cold delivery");
+        return deliveryResult(run,trace,List.of(),0,result,
+            result.remaining()==0?Reason.NONE:Reason.INTERRUPTED);
+    }
+    public static Status liveDelivery(UUID run,UUID trace,List<Stage> route,Recovered result,Reason reason){
+        var boundary=result.live().orElseThrow();
+        return deliveryResult(run,trace,route,result.deadline()-boundary.settledTick(),result,reason);
+    }
+    private static Status deliveryResult(UUID run,UUID trace,List<Stage> stages,long left,Recovered result,Reason reason){
         boolean complete=result.remaining()==0;
+        if((reason==Reason.NONE)!=complete)throw new IllegalArgumentException("unbound delivery result reason");
         var effects=new Effects(complete?Certainty.PARTIAL:Certainty.UNCERTAIN,
             result.confirmed(),result.remaining(),result.receipts());
         var terminal=new Terminal(complete?Shell.ANSWERED:Shell.INTERRUPTED,Optional.empty(),
-            complete?Reason.NONE:Reason.INTERRUPTED,Optional.of(Component.Execution),Binding.REAL,effects);
+            reason,Optional.of(Component.Execution),Binding.REAL,effects);
         String answer=complete?"Delivered "+result.confirmed()+" items":
             "Delivered "+result.confirmed()+" of "+result.requested()+" items, unresolved delivery";
-        var closed=status(answer,run,trace,Phase.CLOSED,List.of(),0,terminal);
+        var closed=status(answer,run,trace,Phase.CLOSED,stages,left,terminal);
         return new Status(run,trace,closed.phase(),closed.stages(),closed.remaining(),closed.terminal(),closed.message(),
             Optional.empty(),Optional.empty(),Optional.empty(),Optional.empty(),Optional.empty(),Optional.of(result));
     }

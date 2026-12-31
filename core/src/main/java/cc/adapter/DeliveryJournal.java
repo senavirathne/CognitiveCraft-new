@@ -4,8 +4,10 @@ import cc.contract.DeliveryProgress;
 import cc.contract.DeliveryProgress.Continuation;
 import cc.contract.DeliveryProgress.Demand;
 import cc.contract.DeliveryProgress.Later;
+import cc.contract.DeliveryProgress.LiveBoundary;
 import cc.contract.DeliveryProgress.Recovered;
 import cc.contract.Types.Phase;
+import cc.contract.Types.Stage;
 import cc.contract.Tasks.Grant;
 import cc.contract.Tasks.Point;
 import cc.contract.Types.Mode;
@@ -30,14 +32,16 @@ import java.util.UUID;
 
 /** Framed by FileStore. Each entry holds only its own new fact. */
 final class DeliveryJournal {
-    private static final int VERSION = 1, LATER_VERSION = 2;
+    private static final int VERSION = 1, LATER_VERSION = 2, LIVE_VERSION = 3;
     private static final byte DECLARE = 1, FIRST = 2, FOLLOWING = 3;
     static final byte LATER_PICKUP = 4, LATER_DEPOSIT = 5, LATER_RECEIPT = 6;
+    private static final byte LIVE_DECLARE = 7;
 
     private DeliveryJournal(){}
 
-    static byte[] declare(Demand demand) throws IOException {
-        return write(demand.run(), DECLARE, out -> {
+    static byte[] declare(Demand demand,List<Stage> route) throws IOException {
+        byte kind=route.isEmpty()?DECLARE:LIVE_DECLARE;
+        return write(demand.run(), kind, out -> {
             var scope = demand.scope();
             FileStore.uuid(out, scope.world());
             FileStore.uuid(out, scope.principal());
@@ -49,6 +53,7 @@ final class DeliveryJournal {
             writeGrant(out, demand.grant());
             out.writeUTF(demand.pin());
             out.writeInt(demand.quantity());
+            if (kind==LIVE_DECLARE) FileStore.writeStages(out,route);
         });
     }
 
@@ -94,16 +99,22 @@ final class DeliveryJournal {
         out.writeInt(result.confirmed());
         out.writeInt(result.receipts().size());
         for(var item:result.receipts())FileStore.uuid(out,item);
+        if(result.live().isPresent()){
+            var time=result.live().get();
+            out.writeLong(time.observedTick());
+            out.writeLong(time.settledTick());
+        }
     }
 
-    static Recovered readRecovered(DataInputStream in)throws IOException{
+    static Recovered readRecovered(DataInputStream in,boolean live)throws IOException{
         var actor=FileStore.uuid(in);
         long deadline=in.readLong();
         int requested=in.readInt(),confirmed=in.readInt(),length=in.readInt();
         if(length<0 || length>in.available()/16)throw new IOException("recovered delivery receipts");
         var items=new ArrayList<UUID>(length);
         for(int i=0;i<length;i++)items.add(FileStore.uuid(in));
-        return new Recovered(actor,deadline,requested,confirmed,items);
+        var boundary=live?Optional.of(new LiveBoundary(in.readLong(),in.readLong())):Optional.<LiveBoundary>empty();
+        return new Recovered(actor,deadline,requested,confirmed,items,boundary);
     }
 
     static UUID run(byte[] payload) throws IOException {
@@ -117,24 +128,28 @@ final class DeliveryJournal {
         try (var in = stream(payload)) {
             var event = header(in);
             var next = switch (event.kind()) {
-                case DECLARE -> {
+                case DECLARE, LIVE_DECLARE -> {
                     if (previous != null) throw new IOException("delivery already declared");
                     var demand = demand(in, event.run());
                     if (!demand.firstTicket().equals(crop)) throw new IOException("unbound delivery declaration");
-                    yield new DeliveryProgress(demand, Optional.empty(), Optional.empty());
+                    var route=event.kind()==LIVE_DECLARE?FileStore.readStages(in):List.<Stage>of();
+                    if (event.kind()==LIVE_DECLARE && route.isEmpty()) throw new IOException("empty live route");
+                    yield new DeliveryProgress(demand, Optional.empty(), Optional.empty(), Optional.empty(), route);
                 }
                 case FIRST -> {
                     if (previous == null || previous.sequence() != 1 || armed == null)
                         throw new IOException("missing earlier delivery intent");
                     var report = DepositCodec.read(in, armed.pickup());
                     if (!report.ticket().equals(armed)) throw new IOException("wrong transfer receipt");
-                    yield new DeliveryProgress(previous.demand(), Optional.of(report), Optional.empty());
+                    yield new DeliveryProgress(previous.demand(), Optional.of(report), Optional.empty(),
+                        Optional.empty(), previous.route());
                 }
                 case FOLLOWING -> {
                     if (previous == null || previous.sequence() != 2)
                         throw new IOException("missing verified first receipt");
                     var reservation = new Continuation(previous.demand(), point(in), FileStore.uuid(in));
-                    yield new DeliveryProgress(previous.demand(), previous.first(), Optional.of(reservation));
+                    yield new DeliveryProgress(previous.demand(), previous.first(), Optional.of(reservation),
+                        Optional.empty(), previous.route());
                 }
                 case LATER_PICKUP, LATER_DEPOSIT, LATER_RECEIPT -> advanceLater(in, event.kind(), previous);
                 default -> throw new IOException("unknown delivery event");
@@ -171,12 +186,12 @@ final class DeliveryJournal {
                 next = new Later(reservation, active.pickup(), active.deposit(), Optional.of(report));
             }
         }
-        return new DeliveryProgress(demand, previous.first(), previous.following(), Optional.of(next));
+        return new DeliveryProgress(demand, previous.first(), previous.following(), Optional.of(next), previous.route());
     }
 
     static boolean matches(byte[] payload, DeliveryProgress saved, int position) throws IOException {
         byte[] original = switch (position) {
-            case DECLARE -> declare(saved.demand());
+            case DECLARE -> declare(saved.demand(),saved.route());
             case FIRST -> receipt(saved.demand().run(), saved.first().orElseThrow());
             case FOLLOWING -> reserve(saved.following().orElseThrow());
             case LATER_PICKUP -> laterPickup(saved.demand().run(), saved.later().orElseThrow().pickup());
@@ -196,7 +211,10 @@ final class DeliveryJournal {
         return new Header(kind, FileStore.uuid(in));
     }
 
-    private static int version(byte kind){return kind >= LATER_PICKUP ? LATER_VERSION : VERSION;}
+    private static int version(byte kind){
+        if(kind==LIVE_DECLARE)return LIVE_VERSION;
+        return kind>=LATER_PICKUP?LATER_VERSION:VERSION;
+    }
 
     private static Demand demand(DataInputStream in, UUID run) throws IOException {
         var scope = new Scope(FileStore.uuid(in), FileStore.uuid(in), FileStore.uuid(in), Mode.PRODUCTION);
