@@ -164,7 +164,8 @@ public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Op
             if (live.filter(time -> time.observedTick() < deadline - 400 || time.observedTick() >= deadline - 120 ||
                     time.settledTick() > deadline).isPresent())
                 throw new IllegalArgumentException("live settlement outside the original window");
-            if (deadline < 400 || requested < 2 || requested > 8 || confirmed < 0 || confirmed > requested ||
+            int minimumRequested = live.isPresent() ? 1 : 2;
+            if (deadline < 400 || requested < minimumRequested || requested > 8 || confirmed < 0 || confirmed > requested ||
                 receipts.size() < confirmed || new HashSet<>(receipts).size() != receipts.size())
                 throw new IllegalArgumentException("invalid recovered delivery");
         }
