@@ -13,6 +13,7 @@ import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.level.pathfinder.Path;
+import net.minecraft.world.phys.Vec3;
 
 /** Host-thread handle for one exact navigation. Never commandeer an unrelated path. */
 final class FabricMovement implements Learned.ManagedNavigator {
@@ -85,7 +86,9 @@ final class FabricMovement implements Learned.ManagedNavigator {
         if (actor == null) return Optional.empty();
         BooleanSupplier current;
         if (target.purpose() == Learned.Purpose.SOURCE) {
-            current = () -> sourceCurrent(player, read, target.approach(), target.crop().orElseThrow());
+            current = target.adjacentCrop().isPresent()
+                ? () -> pairedSourceCurrent(player, actor, read, target)
+                : () -> sourceCurrent(player, read, target.approach(), target.crop().orElseThrow());
         } else {
             var chest = block(read.grant().target());
             var destination = FabricInventoryRead.loadedChest(player, chest).orElse(null);
@@ -105,6 +108,39 @@ final class FabricMovement implements Learned.ManagedNavigator {
     private static boolean sourceCurrent(ServerPlayer player, Tasks.Read read, Tasks.Point point, Cells.State expected) {
         return FabricWorld.sources(player, read, true)
             .filter(scan -> Optional.of(expected).equals(scan.cells().get(point))).isPresent();
+    }
+
+    private static boolean pairedSourceCurrent(ServerPlayer player, Villager actor, Tasks.Read read,
+                                               Learned.Target target) {
+        var second = target.adjacentCrop().orElseThrow();
+        var scan = FabricWorld.sources(player, read, true).orElse(null);
+        if (scan == null || !target.crop().equals(scan.cells().get(target.approach()))
+            || !Optional.of(second.state()).equals(scan.cells().get(second.point()))) return false;
+        var firstHeight = footingHeight(player, actor, block(target.approach()));
+        var secondHeight = footingHeight(player, actor, block(second.point()));
+        if (firstHeight.isEmpty() || !firstHeight.equals(secondHeight)) return false;
+        var stance = actor.getBoundingBox().move(target.standingX() - actor.getX(),
+            firstHeight.orElseThrow() - actor.getY(), target.standingZ() - actor.getZ());
+        var level = player.level();
+        return level.getWorldBorder().isWithinBounds(stance) && level.noCollision(actor, stance);
+    }
+
+    private static Optional<Double> footingHeight(ServerPlayer player, Villager actor, BlockPos crop) {
+        var level = player.level();
+        var support = crop.below();
+        var head = crop.above();
+        for (var point : List.of(crop, support, head)) {
+            if (!FabricWorld.loaded(player, point) || !player.mayInteract(level, point)
+                || !actor.mayInteract(level, point) || !level.mayInteract(actor, point)) return Optional.empty();
+        }
+        if (!level.getFluidState(crop).isEmpty() || !level.getFluidState(head).isEmpty()) return Optional.empty();
+        var faces = level.getBlockState(support).getCollisionShape(level, support).toAabbs();
+        if (faces.size() != 1) return Optional.empty();
+        var shape = faces.getFirst();
+        if (shape.minX != 0 || shape.minZ != 0 || shape.maxX != 1 || shape.maxZ != 1) {
+            return Optional.empty();
+        }
+        return Optional.of(support.getY() + shape.maxY);
     }
 
     private static Optional<Villager> nativeActor(ServerPlayer player, Tasks.Read read, BooleanSupplier connected) {
@@ -176,15 +212,25 @@ final class FabricMovement implements Learned.ManagedNavigator {
             reservation = path;
         }
         owned=path;
-        effectArrival.ifPresent(intent -> FabricPathArrival.of(path).cc$requireArrival(() -> {
-            if (!holdsNativePath() || !connected.getAsBoolean()) return true;
-            boolean reached = intent.reached(new Position(actor.level().getGameTime(),
-                actor.getX(), actor.getY(), actor.getZ()));
-            if (!reached && intent.sourceBraking() && navigation.getPath() == path) {
-                navigation.setSpeedModifier(SOURCE_FINAL_SPEED);
+        effectArrival.ifPresent(intent -> {
+            var finalPath = FabricPathArrival.of(path);
+            finalPath.cc$requireArrival(() -> {
+                if (!holdsNativePath() || !connected.getAsBoolean()) return true;
+                boolean reached = intent.reached(new Position(actor.level().getGameTime(),
+                    actor.getX(), actor.getY(), actor.getZ()));
+                if (!reached && intent.sourceBraking() && navigation.getPath() == path) {
+                    navigation.setSpeedModifier(SOURCE_FINAL_SPEED);
+                }
+                return reached;
+            });
+            var landing = intent.target();
+            if (landing.adjacentCrop().isPresent()) {
+                var offset = new Vec3(landing.standingX() - (target.getX() + .5), 0,
+                    landing.standingZ() - (target.getZ() + .5));
+                finalPath.cc$offsetFinalWaypoint(actor, offset, () -> navigation.getPath() == path
+                    && holdsNativePath() && connected.getAsBoolean());
             }
-            return reached;
-        }));
+        });
         if(navigation.moveTo(path,.65) && navigation.getPath()==owned && allowed(owned))return true;
         // Once submitted, even a failed acknowledgement needs a single owned stop and a fence.
         throw new IllegalStateException("unconfirmed navigation");

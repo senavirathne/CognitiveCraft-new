@@ -193,7 +193,8 @@ public final class LearnedTrial {
 
     private boolean permitsMotion(Action action) {
         var intent = action.motion().orElseThrow();
-        return intent.executionWindow().equals(execution.executionWindow()) && intent.precedingAttempts() == attempts
+        return intent.target().adjacentCrop().isEmpty()
+            && intent.executionWindow().equals(execution.executionWindow()) && intent.precedingAttempts() == attempts
             && Double.compare(intent.previousTravel(), travel) == 0
             && (execution instanceof Learning.Trial || boundWork(intent.read()));
     }

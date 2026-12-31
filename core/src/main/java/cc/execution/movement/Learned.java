@@ -24,22 +24,50 @@ public final class Learned {
 
     public enum Purpose { SOURCE, DESTINATION }
 
-    public record Target(Purpose purpose, Point approach, long revision, Optional<Cells.State> crop) {
+    public record AdjacentCrop(Point point, Cells.State state) {
+        public AdjacentCrop {
+            Objects.requireNonNull(point);
+            Objects.requireNonNull(state);
+        }
+    }
+
+    public record Target(Purpose purpose, Point approach, long revision, Optional<Cells.State> crop,
+                         Optional<AdjacentCrop> adjacentCrop) {
+        public Target(Purpose purpose, Point approach, long revision, Optional<Cells.State> crop) {
+            this(purpose, approach, revision, crop, Optional.empty());
+        }
+
         public Target {
             Objects.requireNonNull(purpose);
             Objects.requireNonNull(approach);
             Objects.requireNonNull(crop);
-            if (revision < 0 || crop.isPresent() != (purpose == Purpose.SOURCE)) {
+            Objects.requireNonNull(adjacentCrop);
+            if (revision < 0 || crop.isPresent() != (purpose == Purpose.SOURCE)
+                || adjacentCrop.filter(other -> purpose != Purpose.SOURCE || !adjacent(approach, other.point())).isPresent()) {
                 throw new IllegalArgumentException("movement target evidence");
             }
         }
 
+        private static boolean adjacent(Point first, Point second) {
+            return first.y() == second.y() && Math.abs((long) first.x() - second.x())
+                + Math.abs((long) first.z() - second.z()) == 1;
+        }
+
+        public double standingX() {
+            return approach.x() + .5 + adjacentCrop.map(other -> (other.point().x() - approach.x()) * .5).orElse(0.0);
+        }
+
+        public double standingZ() {
+            return approach.z() + .5 + adjacentCrop.map(other -> (other.point().z() - approach.z()) * .5).orElse(0.0);
+        }
+
         boolean belongsTo(Tasks.Grant grant) {
-            return purpose == Purpose.SOURCE
-                ? Cells.inside(grant, approach) && crop.orElseThrow().block().equals(grant.crop())
-                : approach.y() == grant.target().y()
-                    && Math.abs((long) approach.x() - grant.target().x())
-                    + Math.abs((long) approach.z() - grant.target().z()) == 1;
+            if (purpose == Purpose.SOURCE) {
+                return Cells.inside(grant, approach) && crop.orElseThrow().block().equals(grant.crop())
+                    && adjacentCrop.filter(other -> !Cells.inside(grant, other.point())
+                        || !other.state().block().equals(grant.crop())).isEmpty();
+            }
+            return adjacent(approach, grant.target());
         }
     }
 
@@ -74,6 +102,7 @@ public final class Learned {
                 || context.budget().start() != executionWindow.entry() || context.deadline() != executionWindow.cutoff()
                 || context.budget().reserve() != Learning.SETTLEMENT_RESERVE
                 || !target.belongsTo(attempt.grant()) || sourceBraking && (!effectReach || target.purpose() != Purpose.SOURCE)
+                || target.adjacentCrop().isPresent() && !sourceBraking
                 || ordinal < 1 || ordinal > 256
                 || precedingAttempts < 0 || precedingAttempts >= 32
                 || !(previousTravel >= 0 && previousTravel <= 32)
@@ -100,8 +129,7 @@ public final class Learned {
         }
 
         private double sourceOffset(Position at) {
-            var source = target.approach();
-            return Math.hypot(at.x() - (source.x() + .5), at.z() - (source.z() + .5));
+            return Math.hypot(at.x() - target.standingX(), at.z() - target.standingZ());
         }
 
         public long sequence() { return 10L + 2L * ordinal; }

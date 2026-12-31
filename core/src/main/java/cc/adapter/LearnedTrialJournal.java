@@ -120,8 +120,9 @@ final class LearnedTrialJournal {
         out.writeBoolean(action.motion().isPresent());
         if (action.motion().isEmpty()) return;
         var move = action.motion().orElseThrow();
-        writeRead(out, move.read());
         var target = move.target();
+        if (target.adjacentCrop().isPresent()) throw new IOException("paired source requires a versioned batch arm");
+        writeRead(out, move.read());
         out.writeUTF(target.purpose().name());
         point(out, target.approach());
         out.writeLong(target.revision());
