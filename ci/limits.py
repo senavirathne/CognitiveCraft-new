@@ -605,6 +605,10 @@ def task_registry(root):
         'fabric/src/main/java/cc/mixin/PathArrivalMixin.java',
         'fabric/src/main/resources/cognitivecraft.mixins.json',
     ))
+    if inventory != json.loads(subprocess.check_output(
+            ['git','show','dec93be0980fbd82c6000996b3b61e0f07183feb:ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong paired source predecessor inventory')
+    inventory['implementation'].append('core/src/main/java/cc/execution/deposit/BatchDeposit.java')
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')

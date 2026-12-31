@@ -11,6 +11,7 @@ import cc.execution.inventoryread.Contract.Stock;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 /** A learned transfer conserves the verified unit and observes the complete current stock. */
 public final class LearnedDeposit {
@@ -49,8 +50,11 @@ public final class LearnedDeposit {
     public static boolean preservesCredit(cc.execution.pickup.Contract.Report pickup, Stock stock) {
         if (pickup.held() != 1) return false;
         var saved = pickup.change().orElseThrow().after();
+        return sameItemStock(saved, stock, pickup.ticket().source().item());
+    }
+
+    static boolean sameItemStock(Stock saved, Stock stock, String item) {
         if (!saved.actor().equals(stock.actor()) || saved.slots().size() != stock.slots().size()) return false;
-        var item = pickup.ticket().source().item();
         for (int i = 0; i < saved.slots().size(); i++) {
             var before = saved.slots().get(i);
             var now = stock.slots().get(i);
@@ -59,8 +63,8 @@ public final class LearnedDeposit {
         return true;
     }
 
-    private static int creditedSlot(Ticket ticket) {
-        var pickup = ticket.transfer().pickup().change().orElseThrow();
+    private static int creditedSlot(TransferTicket ticket) {
+        var pickup = ticket.pickup().change().orElseThrow();
         for (int i = 0; i < pickup.before().slots().size(); i++) {
             if (!pickup.before().slots().get(i).equals(pickup.after().slots().get(i))) return i;
         }
@@ -75,7 +79,8 @@ public final class LearnedDeposit {
             if (outcome == TransferOutcome.ARMED || change.filter(measured ->
                 outcome == TransferOutcome.DENIED || !ticket.transfer().equals(measured.ticket())
                     || !ticket.live(measured.tick()) || measured.revision() < ticket.witness().revision()).isPresent()
-                || outcome == TransferOutcome.TRANSFERRED && change.filter(measured -> balanced(ticket, measured)).isEmpty()) {
+                || outcome == TransferOutcome.TRANSFERRED && change.filter(measured ->
+                    balanced(ticket.transfer(), measured, ticket::keepsCredit)).isEmpty()) {
                 throw new IllegalArgumentException("unverified learned transfer");
             }
         }
@@ -83,10 +88,10 @@ public final class LearnedDeposit {
         public Report(Ticket ticket, TransferOutcome outcome) { this(ticket, outcome, Optional.empty()); }
     }
 
-    private static boolean balanced(Ticket ticket, TransferChange change) {
+    static boolean balanced(TransferTicket ticket, TransferChange change, Predicate<Stock> keepsCredit) {
         var before = change.actorBefore();
         var after = change.actorAfter();
-        if (!ticket.keepsCredit(before) || !after.actor().equals(before.actor())
+        if (!keepsCredit.test(before) || !after.actor().equals(before.actor())
             || after.slots().size() != before.slots().size()) return false;
         int credited = creditedSlot(ticket);
         for (int i = 0; i < before.slots().size(); i++) {
@@ -95,7 +100,7 @@ public final class LearnedDeposit {
             if (i == credited) expected = start.count() == 1 ? new Slot("", 0) : new Slot(start.item(), start.count() - 1);
             if (!expected.equals(after.slots().get(i))) return false;
         }
-        return insertsOne(change.chestBefore(), change.chestAfter(), ticket.transfer().pickup().ticket().source().item());
+        return insertsOne(change.chestBefore(), change.chestAfter(), ticket.pickup().ticket().source().item());
     }
 
     private static boolean insertsOne(Slots before, Slots after, String item) {

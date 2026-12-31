@@ -2,6 +2,7 @@ package cc;
 
 import cc.contract.LearnedTrial;
 import cc.execution.movement.Learned;
+import cc.execution.deposit.BatchDeposit;
 import cc.execution.deposit.LearnedDeposit;
 import cc.contract.Ports.Player;
 import cc.contract.Tasks;
@@ -185,6 +186,12 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
             LearnedDeposit.Ticket ticket, PrincipalSource subject) {
         return bindNativeDeposit(ticket.transfer(), subject, (player, current) ->
             FabricDeposit.bindLearned(player, ticket, current));
+    }
+
+    @Override public Optional<BatchDeposit.Destination> bindBatchDeposit(
+            BatchDeposit.Ticket ticket, PrincipalSource subject) {
+        return bindNativeDeposit(ticket.transfer(), subject, (player, current) ->
+            FabricDeposit.bindBatch(player, ticket, current));
     }
 
     private <T> Optional<T> bindNativeDeposit(cc.execution.deposit.Contract.TransferTicket ticket,

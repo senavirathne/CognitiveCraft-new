@@ -9,6 +9,7 @@ import cc.execution.inventoryread.Contract.Slots;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
+import cc.execution.deposit.BatchDeposit;
 import cc.execution.deposit.LearnedDeposit;
 import cc.execution.inventoryread.Contract.Stock;
 import net.minecraft.core.BlockPos;
@@ -55,6 +56,13 @@ final class FabricDeposit implements Destination {
         return locate(player, ticket.transfer(), connected).map(handle -> (wanted, tick, current) ->
             ticket.equals(wanted) ? handle.performLearned(ticket, tick, current)
                 : new LearnedDeposit.Report(wanted, TransferOutcome.DENIED));
+    }
+
+    static Optional<BatchDeposit.Destination> bindBatch(ServerPlayer player, BatchDeposit.Ticket ticket,
+                                                        BooleanSupplier connected) {
+        return locate(player, ticket.transfer(), connected).map(handle -> (wanted, tick, current) ->
+            ticket.equals(wanted) ? handle.performBatch(ticket, tick, current)
+                : new BatchDeposit.Report(wanted, TransferOutcome.DENIED));
     }
 
     private static Optional<FabricDeposit> locate(ServerPlayer player, TransferTicket ticket, BooleanSupplier connected) {
@@ -137,6 +145,18 @@ final class FabricDeposit implements Destination {
             return new LearnedDeposit.Report(expected, measured.outcome(), measured.change());
         } catch (IllegalArgumentException unproven) {
             return new LearnedDeposit.Report(expected, TransferOutcome.UNCERTAIN);
+        }
+    }
+
+    private BatchDeposit.Report performBatch(BatchDeposit.Ticket expected, long tick, BooleanSupplier current) {
+        if (!expected.live(tick) || level.getLevelData().getGameTime() < expected.revision()) {
+            return new BatchDeposit.Report(expected, TransferOutcome.DENIED);
+        }
+        var measured = measure(expected.transfer(), tick, current, expected::keepsCredit);
+        try {
+            return new BatchDeposit.Report(expected, measured.outcome(), measured.change());
+        } catch (IllegalArgumentException unproven) {
+            return new BatchDeposit.Report(expected, TransferOutcome.UNCERTAIN, measured.change());
         }
     }
 

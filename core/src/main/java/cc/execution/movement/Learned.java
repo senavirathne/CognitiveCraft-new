@@ -8,6 +8,7 @@ import cc.contract.Tasks;
 import cc.contract.Tasks.Point;
 import cc.contract.Types.Ack;
 import cc.contract.Types.PrincipalSource;
+import cc.execution.deposit.BatchDeposit;
 import cc.execution.deposit.LearnedDeposit;
 import java.util.List;
 import java.util.Objects;
@@ -159,6 +160,10 @@ public final class Learned {
         Optional<LearnedTrial.Inventory> learnedInventory(Tasks.Read read, BooleanSupplier current);
         default Optional<LearnedDeposit.Destination> bindLearnedDeposit(
                 LearnedDeposit.Ticket ticket, PrincipalSource source) {
+            return Optional.empty();
+        }
+        default Optional<BatchDeposit.Destination> bindBatchDeposit(
+                BatchDeposit.Ticket ticket, PrincipalSource source) {
             return Optional.empty();
         }
     }
