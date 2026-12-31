@@ -81,6 +81,9 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         frozen = bounded_program_contracts(git, frozen)
         pin = BOUNDED_PROGRAM_HANDOFF
         git('merge-base','--is-ancestor',pin,head)
+        frozen = delivery_prefix_contracts(git, frozen)
+        pin = DELIVERY_PREFIX_HANDOFF
+        git('merge-base','--is-ancestor',pin,head)
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -393,6 +396,22 @@ def bounded_program_contracts(git, base):
         raise ValueError('unexpected bounded program contract change')
     return base
 
+DELIVERY_PREFIX_PARENT = '4501548e6412afd4ed000a296e619622130c4db5'
+DELIVERY_PREFIX_HANDOFF = '31cdddaaf95b046ee119c6873a86521e3190afd4'
+DELIVERY_PREFIX_CONTRACT = 'core/src/main/java/cc/contract/DeliveryProgress.java'
+DELIVERY_PREFIX_CODEC = 'core/src/main/java/cc/adapter/DeliveryJournal.java'
+
+def delivery_prefix_contracts(git, base):
+    if git('show','-s','--format=%P',DELIVERY_PREFIX_HANDOFF).decode().strip() != DELIVERY_PREFIX_PARENT:
+        raise ValueError('wrong delivery prefix contract parent')
+    git('merge-base','--is-ancestor',BOUNDED_PROGRAM_HANDOFF,DELIVERY_PREFIX_PARENT)
+    if git('diff','--name-only',BOUNDED_PROGRAM_HANDOFF,DELIVERY_PREFIX_PARENT,'--',*sorted(base)):
+        raise ValueError('previous bounded delivery contract changed')
+    changed = set(git('diff','--name-only',DELIVERY_PREFIX_PARENT,DELIVERY_PREFIX_HANDOFF).decode().splitlines())
+    if changed != {DELIVERY_PREFIX_CONTRACT} or changed & base:
+        raise ValueError('unexpected delivery prefix contract change')
+    return base|changed
+
 def task_registry(root):
     def prior(path):
         return json.loads(subprocess.check_output(['git','show',TASK_PARENT+':'+path],cwd=root))
@@ -430,6 +449,11 @@ def task_registry(root):
         raise ValueError('wrong deposit predecessor source inventory')
     inventory['contracts'].append(DEPOSIT_CONTRACT)
     inventory['implementation'].extend(DEPOSIT_SOURCES)
+    if inventory!=json.loads(subprocess.check_output(
+            ['git','show',DELIVERY_PREFIX_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong delivery prefix predecessor source inventory')
+    inventory['contracts'].append(DELIVERY_PREFIX_CONTRACT)
+    inventory['implementation'].append(DELIVERY_PREFIX_CODEC)
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')

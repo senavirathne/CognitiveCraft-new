@@ -4,6 +4,10 @@ import cc.platform.Lifecycle.AdmissionStore;
 import cc.platform.Recorder;
 import cc.contract.Types.*;
 import cc.contract.Cells;
+import cc.contract.DeliveryProgress;
+import cc.contract.DeliveryProgress.Continuation;
+import cc.contract.DeliveryProgress.Demand;
+import cc.execution.deposit.Contract.TransferReport;
 import cc.contract.Tasks;
 import cc.contract.Outcomes.*;
 import cc.platform.Lifecycle;
@@ -406,6 +410,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     }
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
     private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9, PICKUP=10, DEPOSIT=11;
+    private static final byte DELIVERY_PROGRESS = 12;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,
@@ -547,6 +552,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         final LinkedHashMap<UUID,Head> heads=new LinkedHashMap<>();
         final Set<Receipt> used=new HashSet<>();
         final Set<Receipt> uncertainDrops=new HashSet<>();
+        final Map<UUID,DeliveryProgress> deliveries=new HashMap<>();
         boolean reserved(Receipt key){return used.contains(key) || uncertainDrops.contains(key);}
         int format=1;
         final Map<Actor,Registration> members=new HashMap<>();
@@ -643,7 +649,37 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             return end.effects().receipts().stream()
                 .map(id->new Receipt(row.scope().world(),row.scope().mode(),id)).toList();
         }
+        DeliveryProgress verifyDelivery(byte[] payload)throws IOException{
+            var run=DeliveryJournal.run(payload);
+            var head=heads.get(run);
+            if(head==null || head.revision()!=1 || head.phase()!=Phase.PENDING || head.refused())
+                throw new IOException("delivery parent unavailable");
+            var previous=deliveries.get(run);
+            if(previous==null && (head.pickup()!=null || head.deposit()!=null))
+                throw new IOException("delivery declared after an effect intent");
+            var next=DeliveryJournal.advance(payload,previous,head.crop(),head.deposit());
+            var demand=next.demand();
+            if(!demand.run().equals(run) || !demand.scope().equals(head.scope()) ||
+                    !demand.trace().equals(head.trace()) || demand.epoch()!=head.epoch() ||
+                    demand.generation()!=head.generation())
+                throw new IOException("delivery parent changed");
+            if(next.following().isPresent() && reserved(nextReceipt(next)))
+                throw new IOException("later operation already reserved");
+            return next;
+        }
+        private static Receipt nextReceipt(DeliveryProgress progress){
+            var scope=progress.demand().scope();
+            return new Receipt(scope.world(),scope.mode(),progress.following().orElseThrow().operation());
+        }
         void fold(Change event)throws Exception{
+            if(event.kind()==DELIVERY_PROGRESS){
+                var progress=verifyDelivery(event.payload());
+                if(progress.following().isPresent())used.add(nextReceipt(progress));
+                deliveries.put(progress.demand().run(),progress);
+                var digest=MessageDigest.getInstance("SHA-256");
+                advance(event,digest,digest.digest(event.payload()));
+                return;
+            }
             if(event.kind()==METHOD){
                 // A compacted trial retains its checked body, witness and decision, never a loose file.
                 var result=event.row().status().reply().flatMap(CommandReply::observation).orElseThrow();
@@ -664,6 +700,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var row=event.row();
             var status=row.status();
             var before=heads.get(status.run());
+            if(deliveries.containsKey(status.run()) && (event.kind()==SETTLE || event.kind()==REFUSE))
+                throw new IOException("bounded delivery requires its own settlement");
             if(!pickupTransition(before,row,event.kind()) || !depositTransition(before,row,event.kind()) ||
                 event.kind()==LEGACY && status.harvest().filter(h->h.ticket().collecting()).isPresent())
                 throw new IOException("pickup lineage");
@@ -781,7 +819,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         in.readFully(data);
         // Decoding only sees bytes already read. A transport error above must
         // remain retryable even when file metadata has not changed.
-        if(kind==MEMBER)return new Change(kind,data,null);
+        if(kind==MEMBER || kind==DELIVERY_PROGRESS)return new Change(kind,data,null);
         try{return new Change(kind,data,decode(null,data));}
         catch(IOException invalid){throw new IllegalArgumentException("event data",invalid);}
     }
@@ -809,7 +847,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         // Let the filesystem schedule consecutive writes together. Keep every
         // data barrier and install in order under the existing pending marker.
         try(var batch=new Staging()){
-            for(var event:changes)if(event.kind()!=LEGACY){
+            for(var event:changes)if(event.kind()!=LEGACY && event.kind()!=DELIVERY_PROGRESS){
                 stage(batch,run(event.row().status().run()),event.payload());
                 if(batch.files.size()==64)install(batch);
             }
@@ -923,7 +961,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             // A paced read can encounter an unfinished projection. Check every
             // destination before rewriting any file while another is blocked.
             checkProjectionTarget(root.resolve("retained"));
-            for(var change:pending)checkProjectionTarget(run(change.row().status().run()));
+            for(var change:pending)
+                if(change.kind()!=DELIVERY_PROGRESS)checkProjectionTarget(run(change.row().status().run()));
             for(var id:expired)checkProjectionTarget(run(id));
             project(pending,expired);
         }
@@ -1042,7 +1081,9 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     while(check.size<book.size){
                         var change=next(in);
                         check.fold(change);
-                        if(change.kind()!=MEMBER && change.kind()!=METHOD && expired.contains(change.row().status().run())){
+                        if(change.kind()==DELIVERY_PROGRESS){
+                            if(expired.contains(DeliveryJournal.run(change.payload())))continue;
+                        }else if(change.kind()!=MEMBER && change.kind()!=METHOD && expired.contains(change.row().status().run())){
                             var record=Registration.enrollment(change.row());
                             if(record!=null && record.equals(book.members.get(record.actor())))change=record.checkpoint();
                             else if(change.row().status().reply().flatMap(CommandReply::observation)
@@ -1085,6 +1126,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         checkpoint(prior,List.of());
         var view=published.heads();
         for(var event:changes){
+            if(event.kind()==DELIVERY_PROGRESS)continue;
             var id=event.row().status().run();
             view.put(id,book.heads.get(id));
         }
@@ -1460,6 +1502,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if(opening ? head!=null : head==null || head.revision()!=expected)return conflict;
             if(!Book.pickupTransition(head,s,request.armKind()) || !Book.depositTransition(head,s,request.armKind()))return conflict;
             if(head!=null && head.refused() && !deciding && !Lifecycle.refused(s.status()))return conflict;
+            if((closing || refusing) && book.deliveries.containsKey(id))return conflict;
             if(deciding && (head.epoch()!=s.epoch() || head.generation()!=s.generation()
                     || !s.status().stages().isEmpty() || s.status().remaining()!=400))return conflict;
             byte[] data;
@@ -1591,6 +1634,95 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         var transfer=row.status().deposit().orElseThrow().ticket();
         return offer(row.scope(),row,1,null,null,null,DEPOSIT)
             .thenApply(ack->new cc.execution.deposit.Contract.TransferConfirmation(transfer,ack));
+    }
+    public CompletionStage<Ack> declareDelivery(Demand demand){
+        return writeDelivery(demand,1,()->DeliveryJournal.declare(demand));
+    }
+    public CompletionStage<Ack> recordDelivery(Demand demand,TransferReport report){
+        return writeDelivery(demand,2,()->{
+            var armed=book.heads.get(demand.run()).deposit();
+            if(!report.ticket().equals(armed) || report.delivered()!=1)
+                throw new IllegalArgumentException("receipt does not match the armed deposit");
+            return DeliveryJournal.receipt(demand.run(),report);
+        });
+    }
+    public CompletionStage<Ack> reserveDelivery(Continuation next){
+        return writeDelivery(next.demand(),3,()->DeliveryJournal.reserve(next));
+    }
+    public synchronized CompletionStage<Optional<DeliveryProgress>> deliveryProgress(Scope scope,UUID id){
+        pending=null;
+        return submit(()->{
+            try(var owner=claimDirectory();
+                var channel=FileChannel.open(root.resolve(".lock"),READ,WRITE,LinkOption.NOFOLLOW_LINKS);
+                var lock=channel.lock()){
+                synchronizeView(channel,null);
+                var progress=book.deliveries.get(id);
+                if(progress==null || !progress.demand().scope().equals(scope))return Optional.empty();
+                checked(run(id));
+                return Optional.of(progress);
+            }
+        });
+    }
+    private boolean declaredAuthority(Demand demand){
+        return eligible(demand.scope(),demand.grant().actor()) && tasks.policy(demand.grant())
+            .filter(policy->policy.pin().equals(demand.pin()))
+            .flatMap(Cells.Policy::proposal).filter(Cells.Program::repeatsDelivery).isPresent();
+    }
+    private static Ack deliveryAck(Demand demand,int position,WriteState state){
+        return new Ack(demand.run(),demand.scope(),demand.epoch(),demand.generation(),1,1,position,state);
+    }
+    private synchronized CompletionStage<Ack> writeDelivery(Demand demand,int position,Callable<byte[]> encode){
+        pending=null;
+        return submit(()->{
+            boolean publishing=false;
+            try(var owner=claimDirectory();
+                var channel=FileChannel.open(root.resolve(".lock"),READ,WRITE,LinkOption.NOFOLLOW_LINKS);
+                var lock=channel.lock()){
+                synchronizeView(channel,null);
+                var conflict=deliveryAck(demand,position,WriteState.CONFLICT);
+                var head=book.heads.get(demand.run());
+                if(head==null || !head.scope().equals(demand.scope()) || head.revision()!=1 || head.phase()!=Phase.PENDING)
+                    return conflict;
+                checked(run(demand.run()));
+                if(!book.published)return conflict;
+                var prior=book.deliveries.get(demand.run());
+                if(prior!=null && !prior.demand().equals(demand))return conflict;
+                byte[] data;
+                try{data=encode.call();}
+                catch(IllegalArgumentException refused){return conflict;}
+                if(prior!=null && position<=prior.sequence())
+                    return DeliveryJournal.matches(data,prior,position)
+                        ?deliveryAck(demand,position,WriteState.COMMITTED):conflict;
+                if((position==1 || position==3) && !declaredAuthority(demand))return conflict;
+                if(data.length+32>MAX_BYTES || book.size+5L+data.length>LOG_LIMIT)
+                    return deliveryAck(demand,position,WriteState.FAILED);
+                try{
+                    var next=book.verifyDelivery(data);
+                    if(!next.demand().equals(demand) || next.sequence()!=position)return conflict;
+                }catch(IOException|IllegalArgumentException refused){
+                    return conflict;
+                }
+                var change=new Change(DELIVERY_PROGRESS,data,null);
+                long original=book.size;
+                invalidate(channel);
+                publishing=true;
+                book.fold(change);
+                commit(List.of(change),original);
+                book.streamVersion=streamVersion();
+                generation=revision(channel);
+                cursors.values().removeIf(cursor->cursor.scope().isEmpty() || cursor.scope().get().equals(demand.scope()));
+                return deliveryAck(demand,position,WriteState.COMMITTED);
+            }catch(java.nio.channels.OverlappingFileLockException busy){
+                return deliveryAck(demand,position,WriteState.CONFLICT);
+            }catch(Exception error){
+                if(publishing){
+                    book=null;
+                    cursors.clear();
+                }
+                if(!publicationAccess())denied=true;
+                return deliveryAck(demand,position,publishing?WriteState.UNCERTAIN:WriteState.FAILED);
+            }
+        });
     }
     private CompletionStage<Ack> offer(Scope scope,Snapshot s,long expected,
             AtomicBoolean withdrawn,AtomicBoolean readDenied,Lifecycle.AdmissionOffer decision){
