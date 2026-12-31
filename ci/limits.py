@@ -632,6 +632,13 @@ def task_registry(root):
             ['git','show','3a61203087ae0b570e11312dfc32c3b81deb22d6:ci/boundaries.json'],cwd=root)):
         raise ValueError('wrong batch custody predecessor inventory')
     inventory['implementation'].append('core/src/main/java/cc/execution/movement/BatchRoute.java')
+    if inventory != json.loads(subprocess.check_output(
+            ['git','show','57a9ee5833928a7492613cfc7cd316dbdb55b75a:ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong native pickup reservation predecessor inventory')
+    inventory['implementation'].extend((
+        'fabric/src/main/java/cc/FabricPickupReservation.java',
+        'fabric/src/main/java/cc/mixin/VillagerPickupMixin.java',
+    ))
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')
