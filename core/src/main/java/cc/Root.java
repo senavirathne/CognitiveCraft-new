@@ -1468,8 +1468,7 @@ final class Root implements App {
             private cc.execution.pickup.Contract.Ticket collection;
             private cc.execution.pickup.Real pickup;
             private TransferTicket transfer;
-            private cc.execution.deposit.Contract.Destination destination;
-            private cc.execution.deposit.Real deposit;
+            private TransferConfirmation transferProof;
             private boolean touched;
             private Reason stop;
             private long waitForProof;
@@ -1510,8 +1509,9 @@ final class Root implements App {
             void advance(){
                 if(stop!=null){finishAfterStop();return;}
                 if(tick>=deadline-120){
-                    expired(TimeoutLimit.EXECUTION_WINDOW,pending==null?TimeoutActivity.DISPATCH:
-                        TimeoutActivity.COMPONENT_WAIT,deadline-120);
+                    var activity=pending!=null || step==DeliveryStep.DEPOSIT?
+                        TimeoutActivity.COMPONENT_WAIT:TimeoutActivity.DISPATCH;
+                    expired(TimeoutLimit.EXECUTION_WINDOW,activity,deadline-120);
                     stop(Reason.BUDGET_EXHAUSTED);
                     return;
                 }
@@ -1526,7 +1526,7 @@ final class Root implements App {
                 switch(step){
                     case HARVEST -> harvest();
                     case PICKUP -> pickup.advance(tick).ifPresent(this::picked);
-                    case DEPOSIT -> deposited(deposit.execute(tick));
+                    case DEPOSIT -> advanceDeposit();
                     default -> stop(Reason.STORAGE_UNAVAILABLE);
                 }
             }
@@ -1565,7 +1565,7 @@ final class Root implements App {
                     case DEPOSIT_ARMED -> {
                         var proof=new TransferConfirmation(transfer,answer);
                         if(!proof.confirms(transfer)){stop(Reason.STORAGE_UNAVAILABLE);return;}
-                        deposit=new cc.execution.deposit.Real(transfer,proof,destination,this::authorized);
+                        transferProof=proof;
                         step=DeliveryStep.DEPOSIT;
                     }
                     case RECEIPT -> {
@@ -1628,13 +1628,19 @@ final class Root implements App {
             private void picked(cc.execution.pickup.Contract.Report result){
                 if(result.held()!=1){stop(Reason.INTERRUPTED);return;}
                 transfer=new TransferTicket(result,operation(),following==null?1:4);
-                destination=((World)player).bindDeposit(transfer,source).orElse(null);
-                if(destination==null){stop(Reason.TARGET_UNAVAILABLE);return;}
                 if(following==null){
                     var intent=attach(pendingStatus(),new TransferReport(transfer,TransferOutcome.ARMED));
                     await(DeliveryStep.DEPOSIT_ARMED,Composition.armDeposit(files,armed(intent))
                         .thenApply(TransferConfirmation::ack));
                 }else await(DeliveryStep.DEPOSIT_ARMED,files.armFollowingDeposit(following,transfer));
+            }
+
+            private void advanceDeposit(){
+                // The pickup is already durable at this point. Binding reads current native readiness.
+                var destination=((World)player).bindDeposit(transfer,source).orElse(null);
+                if(destination==null)return;
+                var attempt=new cc.execution.deposit.Real(transfer,transferProof,destination,this::authorized);
+                deposited(attempt.execute(tick));
             }
 
             private void deposited(TransferReport result){
