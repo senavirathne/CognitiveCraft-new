@@ -93,6 +93,9 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         delivery_live_contracts(git, frozen)
         pin = DELIVERY_LIVE_HANDOFF
         git('merge-base','--is-ancestor',pin,head)
+        delivery_live_clock_contract(git, frozen)
+        pin = DELIVERY_CLOCK_HANDOFF
+        git('merge-base','--is-ancestor',pin,head)
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -461,6 +464,21 @@ def delivery_live_contracts(git, base):
     changed = set(git('diff', '--name-only', DELIVERY_LIVE_PARENT, DELIVERY_LIVE_HANDOFF).decode().splitlines())
     if changed != approved or not changed <= base:
         raise ValueError('unexpected live delivery contract change')
+
+DELIVERY_CLOCK_PARENT = 'e7a77fcb960bfc860a65fe8ecc205f6cee1128f3'
+DELIVERY_CLOCK_HANDOFF = 'b9cdcc6dbd8940a0e5dfe0dac225dac04a207cb5'
+
+def delivery_live_clock_contract(git, base):
+    parent = git('show', '-s', '--format=%P', DELIVERY_CLOCK_HANDOFF).decode().strip()
+    if parent != DELIVERY_CLOCK_PARENT:
+        raise ValueError('wrong live clock contract parent')
+    git('merge-base', '--is-ancestor', DELIVERY_LIVE_HANDOFF, DELIVERY_CLOCK_PARENT)
+    if git('diff', '--name-only', DELIVERY_LIVE_HANDOFF, DELIVERY_CLOCK_PARENT, '--', *sorted(base)):
+        raise ValueError('previous live delivery contract changed')
+    approved = {'core/src/main/java/cc/contract/Types.java'}
+    changed = set(git('diff', '--name-only', DELIVERY_CLOCK_PARENT, DELIVERY_CLOCK_HANDOFF).decode().splitlines())
+    if changed != approved or not changed <= base:
+        raise ValueError('unexpected live clock contract change')
 
 def task_registry(root):
     def prior(path):
