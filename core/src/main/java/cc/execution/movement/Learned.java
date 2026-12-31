@@ -113,6 +113,8 @@ public final class Learned {
     }
 
     public interface ManagedNavigator extends Presence {
+        boolean retainArrival();
+        boolean arrivalHeld();
         void release();
     }
 
@@ -241,12 +243,24 @@ public final class Learned {
         try {
             return motion.cancel(tick);
         } finally {
-            if (managed != null) managed.release();
+            releaseReservation();
         }
     }
 
+    public boolean retainArrival() {
+        return managed == null || managed.retainArrival();
+    }
+
+    public boolean arrivalHeld() {
+        return managed == null || managed.arrivalHeld();
+    }
+
+    public void releaseReservation() {
+        if (managed != null) managed.release();
+    }
+
     private Optional<Report> settled(Optional<Report> result) {
-        if (result.isPresent() && managed != null) managed.release();
+        if (result.filter(report -> report.outcome() != Outcome.ARRIVED).isPresent()) releaseReservation();
         return result;
     }
 }

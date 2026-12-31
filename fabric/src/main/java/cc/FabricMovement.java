@@ -24,6 +24,7 @@ final class FabricMovement implements Learned.ManagedNavigator {
     private final BlockPos target;
     private final boolean coordinateNativePath;
     private Path owned;
+    private Path reservation;
     private boolean stopped;
 
     private FabricMovement(ServerPlayer player, Villager actor, BlockPos target,
@@ -159,7 +160,10 @@ final class FabricMovement implements Learned.ManagedNavigator {
             if(!FabricWorld.loaded(player,here.offset(x,0,z)))return false;
         var path=navigation.createPath(target,0,8);
         if(path==null || !allowed(path) || !permitted())return false;
-        if (coordinateNativePath && !claimNativePath(brain, path)) return false;
+        if (coordinateNativePath) {
+            if (!claimNativePath(brain, path)) return false;
+            reservation = path;
+        }
         owned=path;
         if(navigation.moveTo(path,.65) && navigation.getPath()==owned && allowed(owned))return true;
         // Once submitted, even a failed acknowledgement needs a single owned stop and a fence.
@@ -185,7 +189,8 @@ final class FabricMovement implements Learned.ManagedNavigator {
     }
 
     private boolean holdsNativePath() {
-        return !coordinateNativePath || actor.getBrain().getMemory(MemoryModuleType.PATH).orElse(null) == owned;
+        return !coordinateNativePath || reservation != null
+            && actor.getBrain().getMemory(MemoryModuleType.PATH).orElse(null) == reservation;
     }
 
     // Native MoveToTargetSink starts only while this slot is empty.
@@ -199,7 +204,26 @@ final class FabricMovement implements Learned.ManagedNavigator {
         if (brain.getMemory(MemoryModuleType.PATH).orElse(null) == path) brain.eraseMemory(MemoryModuleType.PATH);
     }
 
+    @Override public boolean retainArrival() {
+        if (!coordinateNativePath) return true;
+        if (owned != null) return isolated();
+        if (!still()) return false;
+        // Reserve the native owner at rest without sending a path to navigation.
+        var atRest = new Path(List.of(), target, true);
+        if (!claimNativePath(actor.getBrain(), atRest)) return false;
+        reservation = atRest;
+        return true;
+    }
+
+    @Override public boolean arrivalHeld() {
+        return actor.level() == player.level() && !actor.isRemoved() && actor.isAlive()
+            && actor.getNavigation().isDone() && holdsNativePath();
+    }
+
     @Override public void release() {
-        if (coordinateNativePath && owned != null) releaseNativePath(actor.getBrain(), owned);
+        if (reservation != null) {
+            releaseNativePath(actor.getBrain(), reservation);
+            reservation = null;
+        }
     }
 }

@@ -1820,6 +1820,7 @@ final class Root implements App {
                 private LearnedTrial.Result outcome;
                 private LearnedTrial.Condition condition;
                 private Learned moving;
+                private Learned arrived;
                 private cc.execution.pickup.Contract.Carrier carrier;
                 private cc.execution.pickup.Real picking;
                 private Ack transferAck;
@@ -1873,13 +1874,27 @@ final class Root implements App {
                         && catalog.revision(lookup.request()) == lookup.revision() && catalog.learned(lookup.request()).isEmpty();
                 }
 
-                private boolean working() { return current() && stopping == null && tick < claim.workEnd(); }
+                private boolean arrivalHeld() { return arrived == null || arrived.arrivalHeld(); }
+
+                private boolean working() {
+                    return current() && arrivalHeld() && stopping == null && tick < claim.workEnd();
+                }
+
+                private void releaseArrival() {
+                    var previous = arrived;
+                    arrived = null;
+                    if (previous != null) previous.releaseReservation();
+                }
 
                 void stop(Reason reason) {
-                    if (stopping == null) stopping = reason;
+                    if (stopping == null) {
+                        stopping = reason;
+                        releaseArrival();
+                    }
                 }
 
                 void release() {
+                    releaseArrival();
                     if (moving != null || order.pending().isPresent() && offered == null
                         || order.stopped().filter(LearnedTrial.Stopped::uncertain).isPresent()) {
                         uncertainMotion.add(attempt.grant().actor());
@@ -1905,6 +1920,7 @@ final class Root implements App {
                         return;
                     }
                     if (!current()) stop(Reason.AUTHORITY_DENIED);
+                    if (!arrivalHeld()) stop(Reason.ACTION_FAILED);
                     if (tick >= claim.workEnd()) stop(Reason.BUDGET_EXHAUSTED);
                     if (offered != null) {
                         var confirmation = confirmed();
@@ -1913,10 +1929,7 @@ final class Root implements App {
                     }
                     if (moving != null) {
                         var report = stopping == null ? moving.advance(tick, working()) : moving.requestStop(tick);
-                        if (report.isPresent()) {
-                            moving = null;
-                            store(new LearnedTrial.Motion(report.orElseThrow()));
-                        }
+                        report.ifPresent(this::recordMotion);
                         return;
                     }
                     if (picking != null) {
@@ -2056,6 +2069,7 @@ final class Root implements App {
                             .<LearnedTrial.Evidence>map(LearnedTrial.Crop::new)
                             .ifPresentOrElse(this::store, this::refuse);
                         case WALK_SOURCE, WALK_DESTINATION -> {
+                            releaseArrival();
                             var intent = action.motion().orElseThrow();
                             var proof = new Learned.Confirmation(intent, confirmation);
                             var navigator = nativeWorld.learnedNavigation(proof, tick, this::working);
@@ -2063,10 +2077,7 @@ final class Root implements App {
                             else {
                                 moving = new Learned(intent, proof, tick, navigator.orElseThrow());
                                 var report = moving.advance(tick, working());
-                                if (report.isPresent()) {
-                                    moving = null;
-                                    store(new LearnedTrial.Motion(report.orElseThrow()));
-                                }
+                                report.ifPresent(this::recordMotion);
                             }
                         }
                         case HARVEST -> harvest();
@@ -2075,6 +2086,19 @@ final class Root implements App {
                             .<LearnedTrial.Evidence>map(value -> value).ifPresentOrElse(this::store, this::refuse);
                         case TRANSFER -> transferAck = confirmation;
                     }
+                }
+
+                private void recordMotion(Learned.Report report) {
+                    var motion = moving;
+                    moving = null;
+                    if (report.outcome() == cc.execution.movement.Contract.Outcome.ARRIVED) {
+                        if (motion.retainArrival()) arrived = motion;
+                        else {
+                            motion.releaseReservation();
+                            stop(Reason.ACTION_FAILED);
+                        }
+                    }
+                    store(new LearnedTrial.Motion(report));
                 }
 
                 private void harvest() {
