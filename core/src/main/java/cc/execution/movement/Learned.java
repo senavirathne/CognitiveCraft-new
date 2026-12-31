@@ -243,6 +243,8 @@ public final class Learned {
 
     public interface ManagedNavigator extends Presence {
         default boolean waitingForNativeOwner() { return false; }
+        /** Update the owned native approach and report whether its current motion permits stopping. */
+        default boolean prepareLanding(Position at) { return true; }
         boolean retainArrival();
         boolean arrivalHeld();
         default long remainingArrivalTicks() { return 0; }
@@ -381,7 +383,8 @@ public final class Learned {
         motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
             navigator, intent.precedingAttempts(), intent.previousTravel(), intent::reached, intent::settled,
             observer == null ? position -> false : intent::alreadyInReach, observer == null ? () -> false : observer::still,
-            managed == null ? () -> false : managed::waitingForNativeOwner, intent.effectReach(), this::report);
+            managed == null ? () -> false : managed::waitingForNativeOwner,
+            managed == null ? position -> true : managed::prepareLanding, intent.effectReach(), this::report);
     }
 
     private Report report(Outcome outcome, List<Position> samples, int work, boolean stopped) {

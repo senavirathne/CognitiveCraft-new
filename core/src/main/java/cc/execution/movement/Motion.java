@@ -22,7 +22,7 @@ final class Motion<R> {
     private final long entry, workEnd, cleanupLimit;
     private final Receipt<R> receipt;
     private final Navigator navigator;
-    private final Predicate<Position> reached, settledReach;
+    private final Predicate<Position> reached, settledReach, prepareLanding;
     private final Predicate<Position> present;
     private final BooleanSupplier still, nativeOwnerBusy;
     private final boolean allowBrakingArrival;
@@ -40,17 +40,19 @@ final class Motion<R> {
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
            int attempts, double spent, Receipt<R> receipt) {
         this(target, entry, workEnd, cleanupLimit, navigator, attempts, spent, position -> position.reached(target),
-            position -> position.reached(target), position -> false, () -> false, () -> false, false, receipt);
+            position -> position.reached(target), position -> false, () -> false, () -> false,
+            position -> true, false, receipt);
     }
 
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
            int attempts, double spent, Predicate<Position> reached, Predicate<Position> settledReach,
-           Predicate<Position> present, BooleanSupplier still, BooleanSupplier nativeOwnerBusy, boolean allowBrakingArrival,
-           Receipt<R> receipt) {
+           Predicate<Position> present, BooleanSupplier still, BooleanSupplier nativeOwnerBusy,
+           Predicate<Position> prepareLanding, boolean allowBrakingArrival, Receipt<R> receipt) {
         this.target = Objects.requireNonNull(target);
         this.navigator = Objects.requireNonNull(navigator);
         this.reached = Objects.requireNonNull(reached);
         this.settledReach = Objects.requireNonNull(settledReach);
+        this.prepareLanding = Objects.requireNonNull(prepareLanding);
         this.present = Objects.requireNonNull(present);
         this.still = Objects.requireNonNull(still);
         this.nativeOwnerBusy = Objects.requireNonNull(nativeOwnerBusy);
@@ -193,7 +195,8 @@ final class Motion<R> {
             if(charged>remaining || previous.distance(at)>1)return stop(Outcome.UNCERTAIN);
             if(cancelled)return stop(Outcome.CANCELLED);
             if(!authorized || !navigator.permitted())return stop(Outcome.REVOKED);
-            if(reached.test(at))return stop(Outcome.ARRIVED);
+            boolean readyToStop = prepareLanding.test(at);
+            if(reached.test(at) && readyToStop)return stop(Outcome.ARRIVED);
             if(tick>=cutoff)return stop(Outcome.TIMEOUT);
             // Keep room for the next bounded segment and one further block to brake.
             if(remaining-charged<2)return stop(Outcome.BLOCKED);

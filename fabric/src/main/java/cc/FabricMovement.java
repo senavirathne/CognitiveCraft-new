@@ -25,7 +25,11 @@ final class FabricMovement implements Learned.ManagedNavigator {
     private static final long PATH_MEMORY_TICKS = 40 + 20;
     private static final double SOURCE_FINAL_SPEED = .35;
     private static final double PICKUP_STANCE_BRAKING_DISTANCE = .32;
-    private static final double PICKUP_STANCE_FINAL_SPEED = .16;
+    private static final double PICKUP_STANCE_BRAKING_SPEED = .16;
+    private static final double PICKUP_STANCE_FINAL_DISTANCE = .09;
+    private static final double PICKUP_STANCE_FINAL_SPEED = .11;
+    private static final double PICKUP_STANCE_STOP_SPEED = .05;
+    private static final double PICKUP_STANCE_BRAKING_ALLOWANCE = 2.4;
     private static final int MAX_ROUTE_TARGETS = 8 * (1 + 4);
     private final ServerPlayer player;
     private final Villager actor;
@@ -391,7 +395,7 @@ final class FabricMovement implements Learned.ManagedNavigator {
             finalPath.cc$requireArrival(() -> {
                 if (!holdsNativePath() || !connected.getAsBoolean()) return true;
                 boolean reached = intent.reached(new Position(actor.level().getGameTime(),
-                    actor.getX(), actor.getY(), actor.getZ()));
+                    actor.getX(), actor.getY(), actor.getZ())) && readyToStopAtStance();
                 if (!reached && intent.sourceBraking() && intent.target().pickupStance().isEmpty()
                     && navigation.getPath() == path) {
                     navigation.setSpeedModifier(SOURCE_FINAL_SPEED);
@@ -402,16 +406,8 @@ final class FabricMovement implements Learned.ManagedNavigator {
             if (landing.adjacentCrop().isPresent()) {
                 var offset = new Vec3(landing.standingX() - (target.getX() + .5), 0,
                     landing.standingZ() - (target.getZ() + .5));
-                finalPath.cc$offsetFinalWaypoint(actor, offset, () -> {
-                    if (navigation.getPath() != path || !holdsNativePath() || !connected.getAsBoolean()) return false;
-                    if (landing.pickupStance().isPresent()) {
-                        // The controller uses this waypoint before applying speed, outside the anchor's advance band.
-                        double remaining = Math.hypot(actor.getX() - landing.standingX(), actor.getZ() - landing.standingZ());
-                        if (remaining < PICKUP_STANCE_BRAKING_DISTANCE)
-                            navigation.setSpeedModifier(PICKUP_STANCE_FINAL_SPEED);
-                    }
-                    return true;
-                });
+                finalPath.cc$offsetFinalWaypoint(actor, offset, () -> navigation.getPath() == path
+                    && holdsNativePath() && connected.getAsBoolean());
             }
         });
         if(navigation.moveTo(path,.65) && navigation.getPath()==owned && allowed(owned))return true;
@@ -424,6 +420,36 @@ final class FabricMovement implements Learned.ManagedNavigator {
             && actor.getDeltaMovement().horizontalDistanceSqr() == 0;
     }
     public boolean following(){return owned!=null && !stopped && !actor.getNavigation().isDone();}
+
+    private boolean checkedStance() {
+        return effectArrival.map(Learned.Intent::target).flatMap(Learned.Target::pickupStance).isPresent();
+    }
+
+    private boolean readyToStopAtStance() {
+        if (!checkedStance()) return true;
+        var delta = actor.getDeltaMovement();
+        if (!actor.onGround() || delta.horizontalDistanceSqr() > PICKUP_STANCE_STOP_SPEED * PICKUP_STANCE_STOP_SPEED)
+            return false;
+        var endpoint = actor.position().add(delta.x * PICKUP_STANCE_BRAKING_ALLOWANCE, 0,
+            delta.z * PICKUP_STANCE_BRAKING_ALLOWANCE);
+        // The movement result still requires observed rest inside the native stance.
+        return effectArrival.orElseThrow().settled(new Position(actor.level().getGameTime(),
+            endpoint.x, endpoint.y, endpoint.z));
+    }
+
+    @Override public boolean prepareLanding(Position at) {
+        if (!checkedStance()) return true;
+        var navigation = actor.getNavigation();
+        if (stopped || owned == null || navigation.getPath() != owned || !holdsNativePath()) return false;
+        var target = effectArrival.orElseThrow().target();
+        double remaining = Math.hypot(at.x() - target.standingX(), at.z() - target.standingZ());
+        if (remaining < PICKUP_STANCE_FINAL_DISTANCE) {
+            navigation.setSpeedModifier(PICKUP_STANCE_FINAL_SPEED);
+        } else if (remaining < PICKUP_STANCE_BRAKING_DISTANCE) {
+            navigation.setSpeedModifier(PICKUP_STANCE_BRAKING_SPEED);
+        }
+        return readyToStopAtStance();
+    }
     public boolean stop(){
         var navigation=actor.getNavigation();
         if(!stopped && owned!=null && navigation.getPath()==owned)navigation.stop();
