@@ -12,6 +12,7 @@ import cc.contract.Tasks;
 import cc.contract.Lookup;
 import cc.contract.Cells;
 import cc.contract.DeliveryProgress;
+import cc.contract.LearnedArtifact;
 import cc.contract.LearnedTrial;
 import cc.contract.Learning;
 import cc.execution.movement.Learned;
@@ -1106,7 +1107,10 @@ final class Root implements App {
             seal(new Terminal(shell,Optional.empty(),stopReason,Optional.of(waiting.owner()),Binding.SIMULATED,effects));
         }
         void publish(Status status){
-            if (learning != null) learning.releaseNative();
+            if (learning != null) {
+                learning.admitNative(status);
+                learning.releaseNative();
+            }
             if(claim!=null && ((ticket==null && crop==null) || !uncertainMotion.contains(claim.plan().request().key().actor()))){
                 graph.leases.release(claim);claim=null;
             }
@@ -1468,10 +1472,10 @@ final class Root implements App {
         Lookup.Input current(Context context,Lookup.View view){
             var request=view.request();
             var original=request.authorized();
-            var catalog=((cc.adapter.FileStore)store).catalog();
+            var catalog=((cc.adapter.FileStore)store).learnedCatalog();
             if(!catalog.authorized(request) || view.fault()==Reason.AUTHORITY_DENIED)
                 return new Lookup.Input(view,stages.getLast(),view.revision(),false,graph.support(),Optional.empty());
-            long revision=catalog.revision();
+            long revision=catalog.revision(request);
             if(view.fault()!=Reason.NONE || revision!=view.revision())
                 return new Lookup.Input(view,stages.getLast(),revision,true,graph.support(),Optional.empty());
             // Renew the Domain read in its original scope. The enclosing resolver
@@ -1488,14 +1492,14 @@ final class Root implements App {
                 if(configured.proposal().filter(Cells.Program::repeatsDelivery).isPresent())
                     support=bounded!=null && bounded.demand.grant().equals(query.grant()) && query.quantity()==2 &&
                         bounded.files.supportsTwoCellDelivery(query.grant())?Lookup.Support.DIRECT:Lookup.Support.ABSENT;
-                return new Lookup.Input(view,stages.getLast(),catalog.revision(),true,support,
+                return new Lookup.Input(view,stages.getLast(),catalog.revision(request),true,support,
                     Optional.of(new Tasks.Clearance(query,configured)));
             }
             var observation=((World)player).observe(query);
             if(observation.request()!=query || !valid(source) || context.tick()!=tick ||
                 !catalog.authorized(request))throw new IllegalStateException("stale renewed observation");
             var support = permitsLearning(files, query.grant()) ? Lookup.Support.DIRECT : graph.support();
-            return new Lookup.Input(view, stages.getLast(), catalog.revision(), true, support, Optional.of(observation));
+            return new Lookup.Input(view, stages.getLast(), catalog.revision(request), true, support, Optional.of(observation));
         }
         CommandReply resolved(Lookup.Decision decision){
             return new CommandReply(switch(decision.route()){
@@ -1589,11 +1593,11 @@ final class Root implements App {
             }
 
             private Reason prerequisite() {
-                var catalog = files.catalog();
+                var catalog = files.learnedCatalog();
                 if (released || !valid(source) || generation != attempt.generation()
                     || !permitsLearning(files, attempt.grant()) || !files.eligible(scope, attempt.grant().actor())
                     || !catalog.authorized(lookup.request())) return Reason.AUTHORITY_DENIED;
-                return catalog.revision() == lookup.revision() && catalog.method(lookup.request()).isEmpty()
+                return catalog.revision(lookup.request()) == lookup.revision() && catalog.learned(lookup.request()).isEmpty()
                     ? Reason.NONE : Reason.STALE_OBSERVATION;
             }
 
@@ -1764,6 +1768,10 @@ final class Root implements App {
                 nativeRun = new NativeRun((World) player, (Learned.NativeWorld) player, owned, candidate);
             }
 
+            void admitNative(Status status) {
+                if (nativeRun != null) nativeRun.admit(status);
+            }
+
             void releaseNative() {
                 if (nativeRun != null) nativeRun.release();
             }
@@ -1857,11 +1865,11 @@ final class Root implements App {
                 }
 
                 private boolean current() {
-                    var catalog = files.catalog();
+                    var catalog = files.learnedCatalog();
                     return valid(source) && generation == attempt.generation() && graph.learnedLeases.held(claim)
                         && !uncertainMotion.contains(attempt.grant().actor()) && files.permitsLearning(attempt.grant())
                         && files.eligible(scope, attempt.grant().actor()) && catalog.authorized(lookup.request())
-                        && catalog.revision() == lookup.revision() && catalog.method(lookup.request()).isEmpty();
+                        && catalog.revision(lookup.request()) == lookup.revision() && catalog.learned(lookup.request()).isEmpty();
                 }
 
                 private boolean working() { return current() && stopping == null && tick < claim.workEnd(); }
@@ -2141,6 +2149,17 @@ final class Root implements App {
                     }
                     offer(Saving.RESULT, outcome.position(), files.learnedResult(claim, outcome, false),
                         () -> files.learnedResult(claim, outcome, true));
+                }
+
+                void admit(Status status) {
+                    if (tick > claim.activation().cutoff() || !order.delivered()
+                        || status.delivery().filter(value -> value.remaining() == 0).isEmpty()
+                        || !(answered.evaluation() instanceof cc.research.generationrequest.Contract.Candidate candidate)) {
+                        return;
+                    }
+                    var artifact = LearnedArtifact.from(claim, candidate);
+                    var offer = new LearnedArtifact.Offer(claim, artifact.pin(), tick);
+                    files.admitLearned(offer);
                 }
 
                 private void finish(Reason reason) {

@@ -132,7 +132,9 @@
     "core/src/main/java/cc/execution/movement/Motion.java",
     "core/src/main/java/cc/execution/movement/Learned.java",
     "core/src/main/java/cc/contract/LearnedTrial.java",
-    "core/src/main/java/cc/adapter/LearnedTrialJournal.java"
+    "core/src/main/java/cc/adapter/LearnedTrialJournal.java",
+    "core/src/main/java/cc/contract/LearnedArtifact.java",
+    "core/src/main/java/cc/knowledge/artifactstore/LearnedCatalog.java"
   ],
   "setup": [
     "AGENTS.md",

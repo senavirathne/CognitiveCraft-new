@@ -2,6 +2,7 @@ package cc.knowledge;
 import cc.contract.Types.*;
 import cc.contract.Lookup;
 import cc.contract.Cells;
+import cc.knowledge.artifactstore.LearnedCatalog;
 import java.util.List;
 import java.util.Optional;
 
@@ -16,8 +17,9 @@ public final class Real extends cc.Composition.Immediate implements Knowledge.V2
         if(source==null || !Lookup.sameRun(context,request.authorized().context(),2,request.domain().output()))
             throw new IllegalArgumentException("task lookup scope");
         var page=new cc.knowledge.exactlookup.Real().lookup(request,source);
-        long revision=page.fault()==cc.contract.Outcomes.Reason.AUTHORITY_DENIED?page.revision():source.revision();
-        return answer(context,new cc.knowledge.inventoryfence.Real().inspect(context,request,page,revision));
+        long revision=page.fault()==cc.contract.Outcomes.Reason.AUTHORITY_DENIED?page.revision():LearnedCatalog.revision(source,request);
+        return answer(context,new cc.knowledge.inventoryfence.Real().inspect(context,request,page,revision,
+            LearnedCatalog.runtime(source,request)));
     }
     public Step<Inventory> lookup(Context context,Scoped input){
         cc.Composition.requireReal(input);

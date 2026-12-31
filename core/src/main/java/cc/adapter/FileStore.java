@@ -4,6 +4,7 @@ import cc.platform.Lifecycle.AdmissionStore;
 import cc.platform.Recorder;
 import cc.contract.Types.*;
 import cc.contract.Cells;
+import cc.contract.LearnedArtifact;
 import cc.contract.LearnedTrial;
 import cc.contract.Learning;
 import cc.contract.DeliveryProgress;
@@ -32,8 +33,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import static java.nio.file.StandardOpenOption.*;
 
 public final class FileStore implements AdmissionStore,cc.contract.Ports.Membership,cc.contract.Tasks.Directory {
-    private volatile cc.knowledge.artifactstore.Contract catalog;
-    public cc.knowledge.artifactstore.Contract catalog(){return Objects.requireNonNull(catalog);}
+    private volatile cc.knowledge.artifactstore.LearnedCatalog catalog;
+    public cc.knowledge.artifactstore.Contract catalog(){return learnedCatalog();}
+    public cc.knowledge.artifactstore.LearnedCatalog learnedCatalog(){return Objects.requireNonNull(catalog);}
     private volatile TaskDirectory tasks=TaskDirectory.EMPTY;
     public Optional<Cells.Policy> policy(Tasks.Grant grant){return tasks.policy(grant);}
     public boolean supportsTwoCellDelivery(Tasks.Grant grant){return tasks.supportsTwoCellDelivery(grant);}
@@ -503,7 +505,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     // Two fixed-size, zero-stage records plus a terminal fit the original allowance.
     private static final byte START=1, ARM=2, SETTLE=3, LEGACY=4, REFUSE=5, PREPARE=6, ACCEPT=7, MEMBER=8, METHOD=9, PICKUP=10, DEPOSIT=11;
     private static final byte DELIVERY_PROGRESS = 12, RECOVERY_WITH_CUSTODY = 13, DELIVERY_RECOVERY = 14;
-    private static final byte DELIVERY_LIVE_SETTLEMENT = 15, LEARNING_PROGRESS = 16, MODEL_INTENT = 17, MODEL_RESULT = 18, LEARNING_SETTLEMENT = 19, LEARNED_TRIAL = 20, LEARNED_OPERATION = 21, LEARNED_DELIVERY = 22;
+    private static final byte DELIVERY_LIVE_SETTLEMENT = 15, LEARNING_PROGRESS = 16, MODEL_INTENT = 17, MODEL_RESULT = 18, LEARNING_SETTLEMENT = 19, LEARNED_TRIAL = 20, LEARNED_OPERATION = 21, LEARNED_DELIVERY = 22, LEARNED_ARTIFACT = 23;
     private static final int DELIVERY_RECOVERY_VERSION = 14, DELIVERY_LIVE_VERSION = 15, LEARNING_SETTLEMENT_VERSION = 16, LEARNED_DELIVERY_VERSION = 17;
     private static final long LOG_LIMIT=2L*MAX_RUNS*MAX_BYTES;
     private record Receipt(UUID world,Mode mode,UUID id){}
@@ -568,7 +570,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return known==null?members.size()<MAX_RUNS:known.scope().equals(scope);
     }
     private record Published(ConcurrentMap<UUID,Head> heads,Window window,
-            int count,Set<UUID> held,Roster roster,Cells.Index methods,Map<UUID,DeliveryProgress> deliveries)
+            int count,Set<UUID> held,Roster roster,Cells.Index methods,Map<UUID,DeliveryProgress> deliveries,
+            Map<cc.contract.Lookup.Key, LearnedArtifact> learnedMethods)
             implements Lifecycle.Reservations {
         public boolean includes(UUID run){return held.contains(run);}
         public boolean reserved(Status status){
@@ -591,7 +594,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         // the count alone is decisive, even for a private handoff.
         var held=book.held;
         published=new Published(heads,book.watched,held.size(),held.size()>64?Set.of():Set.copyOf(held),
-            book.roster(),book.index(),book.deliveryView());
+            book.roster(),book.index(),book.deliveryView(),book.learnedMethods());
     }
     // A Driver may forward prepare and delay or lose its acknowledgement.
     // Pair the binding with the actual writer before it can retire any rows.
@@ -664,10 +667,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
 
     private static boolean progress(byte kind) {
         return kind == DELIVERY_PROGRESS || kind == LEARNING_PROGRESS || kind == MODEL_INTENT
-            || kind == MODEL_RESULT || kind == LEARNED_TRIAL || kind == LEARNED_OPERATION;
+            || kind == MODEL_RESULT || kind == LEARNED_TRIAL || kind == LEARNED_OPERATION || kind == LEARNED_ARTIFACT;
     }
 
-    private sealed interface LearningRecord permits LearningEvent, CallEvent, ModelResultEvent, TrialEvent, NativeStepEvent {
+    private sealed interface LearningRecord permits LearningEvent, CallEvent, ModelResultEvent, TrialEvent, NativeStepEvent, ArtifactEvent {
         Learning.Attempt attempt();
         long position();
         byte kind();
@@ -918,6 +921,44 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         }
     }
 
+    private record ArtifactEvent(LearnedArtifact.Offer offer) implements LearningRecord {
+        @Override public Learning.Attempt attempt() { return offer.trial().attempt(); }
+        @Override public long position() { return 524; }
+        @Override public byte kind() { return LEARNED_ARTIFACT; }
+
+        @Override public byte[] encode() throws IOException {
+            var buffer = new ByteArrayOutputStream();
+            try (var out = new DataOutputStream(buffer)) {
+                out.writeInt(1);
+                uuid(out, attempt().run());
+                uuid(out, offer.trial().lease());
+                out.writeUTF(offer.pin());
+                out.writeLong(offer.observed());
+            }
+            return buffer.toByteArray();
+        }
+
+        static UUID origin(byte[] bytes) throws IOException {
+            try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+                if (in.readInt() != 1) throw new UnsupportedOperationException("learned artifact version");
+                return uuid(in);
+            }
+        }
+
+        static ArtifactEvent decode(byte[] bytes, Map<UUID,TrialEvent> trials) throws IOException {
+            try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+                if (in.readInt() != 1) throw new UnsupportedOperationException("learned artifact version");
+                var origin = trials.get(uuid(in));
+                if (origin == null || !origin.trial().lease().equals(uuid(in))) {
+                    throw new IOException("artifact without learned trial provenance");
+                }
+                var event = new ArtifactEvent(new LearnedArtifact.Offer(origin.trial(), in.readUTF(), in.readLong()));
+                if (in.read() != -1) throw new IOException("trailing learned artifact");
+                return event;
+            }
+        }
+    }
+
     private static final class Book {
         boolean published;
         final Window watched;
@@ -938,6 +979,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         final Map<UUID,TrialEvent> learnedTrials = new HashMap<>();
         final Map<UUID,LearnedTrial> learnedProgress = new HashMap<>();
         final Map<UUID,Map<Long,NativeStepEvent>> learnedOperations = new HashMap<>();
+        final Map<UUID,Long> completedTrials = new HashMap<>();
+        final Map<cc.contract.Lookup.Key,LearnedArtifact> learnedArtifacts = new HashMap<>();
+        final Map<cc.contract.Lookup.Key,ArtifactEvent> learnedOffers = new HashMap<>();
+        Map<cc.contract.Lookup.Key,LearnedArtifact> learnedView = Map.of();
+
         private Map<UUID,DeliveryProgress> deliveryView=Map.of();
         Map<UUID,DeliveryProgress> deliveryView(){
             if(deliveryView==null)deliveryView=Map.copyOf(deliveries);
@@ -1182,6 +1228,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         LearningRecord learningReadback(LearningRecord event) {
             UUID run = event.attempt().run();
             if (event instanceof TrialEvent) return learnedTrials.get(run);
+            if (event instanceof ArtifactEvent artifact) return learnedOffers.get(artifact.offer().key());
             if (event instanceof NativeStepEvent step) {
                 return learnedOperations.getOrDefault(run, Map.of()).get(step.position());
             }
@@ -1273,11 +1320,35 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             return new NativeStepEvent(state.trial(), LearnedTrialJournal.decode(frame, state));
         }
 
+        Map<cc.contract.Lookup.Key,LearnedArtifact> learnedMethods() {
+            if (learnedView == null) learnedView = Map.copyOf(learnedArtifacts);
+            return learnedView;
+        }
+
+        private Optional<LearnedArtifact> checkedArtifact(ArtifactEvent event) {
+            var offer = event.offer();
+            var attempt = event.attempt();
+            var origin = learnedTrials.get(attempt.run());
+            var progress = learnedProgress.get(attempt.run());
+            var settled = completedTrials.get(attempt.run());
+            if (origin == null || !origin.trial().equals(offer.trial()) || progress == null || !progress.delivered()
+                || settled == null || settled > offer.observed() || learnedArtifacts.containsKey(offer.key())) {
+                return Optional.empty();
+            }
+            var stored = modelResults.get(attempt.run()).getLast().result();
+            if (!offer.trial().binds(stored)) return Optional.empty();
+            var checked = new cc.research.generationrequest.Real().check(stored.response(), attempt.quantity());
+            if (!(checked instanceof cc.research.generationrequest.Contract.Candidate candidate)) return Optional.empty();
+            var artifact = LearnedArtifact.from(offer.trial(), candidate);
+            return artifact.pin().equals(offer.pin()) ? Optional.of(artifact) : Optional.empty();
+        }
+
         boolean allowsLearning(LearningRecord record) {
             if (record instanceof CallEvent call) return allowsCall(call);
             if (record instanceof ModelResultEvent result) return allowsModelResult(result);
             if (record instanceof TrialEvent trial) return allowsTrial(trial);
             if (record instanceof NativeStepEvent step) return allowsNativeStep(step);
+            if (record instanceof ArtifactEvent artifact) return checkedArtifact(artifact).isPresent();
             var event = (LearningEvent) record;
             var attempt = event.attempt();
             if (!learningOpen(attempt)) return false;
@@ -1371,6 +1442,16 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         }
 
         void fold(Change event)throws Exception{
+            if (event.kind() == LEARNED_ARTIFACT) {
+                var offer = ArtifactEvent.decode(event.payload(), learnedTrials);
+                var artifact = checkedArtifact(offer).orElseThrow(() -> new IOException("unverified learned artifact"));
+                learnedArtifacts.put(artifact.key(), artifact);
+                learnedOffers.put(artifact.key(), offer);
+                learnedView = null;
+                var digest = MessageDigest.getInstance("SHA-256");
+                advance(event, digest, digest.digest(event.payload()));
+                return;
+            }
             if (event.kind() == LEARNED_OPERATION) {
                 var nativeStep = decodeNative(event.payload());
                 if (!allowsNativeStep(nativeStep)) throw new IOException("unverified learned operation");
@@ -1466,6 +1547,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if (event.kind() == LEARNED_DELIVERY) {
                 if (!nativeLearningMatches(row)) throw new IOException("unbound learned delivery settlement");
                 projectHead(event);
+                var delivered = status.delivery().orElseThrow();
+                if (delivered.remaining() == 0) {
+                    completedTrials.put(status.run(), delivered.live().orElseThrow().settledTick());
+                }
                 return;
             }
             if (event.kind() == LEARNING_SETTLEMENT) {
@@ -1873,6 +1958,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                                 case MODEL_RESULT -> ModelResultEvent.decode(change.payload()).attempt().run();
                                 case LEARNED_TRIAL -> TrialEvent.decode(change.payload()).attempt().run();
                                 case LEARNED_OPERATION -> LearnedTrialJournal.run(change.payload());
+                                case LEARNED_ARTIFACT -> ArtifactEvent.origin(change.payload());
                                 default -> throw new IOException("unrecognized progress record");
                             };
                             if (expired.contains(id)) continue;
@@ -1888,7 +1974,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                         append(out,change);
                     }
                     if(check.size!=book.size || !Arrays.equals(check.chain,book.chain)
-                            || !replacement.methods.equals(book.methods) || !replacement.members.equals(book.members) || !replacement.lists.equals(book.lists))
+                            || !replacement.methods.equals(book.methods) || !replacement.learnedArtifacts.equals(book.learnedArtifacts)
+                            || !replacement.members.equals(book.members) || !replacement.lists.equals(book.lists))
                         throw new IOException("invalid pre-compaction stream");
                 }
                 out.flush();
@@ -2405,7 +2492,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 try(var in=new DataInputStream(new ByteArrayInputStream(data))){
                     var id=uuid(in);
                     tasks=TaskDirectory.load(root.resolve("tasks.v1"),id);
-                    catalog=new cc.knowledge.artifactstore.Real(root,id,tasks,this,this::methods);
+                    catalog=new cc.knowledge.artifactstore.Real(root,id,tasks,this,this::methods,
+                        this::permitsLearning,this::learnedMethods);
                     return id;
                 }
             }
@@ -2470,6 +2558,19 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return learning(new ModelResultEvent(result), false);
     }
 
+    public CompletionStage<Ack> admitLearned(LearnedArtifact.Offer offer) {
+        return learning(new ArtifactEvent(offer), false);
+    }
+
+    public CompletionStage<Ack> readLearnedAdmission(LearnedArtifact.Offer offer) {
+        return learning(new ArtifactEvent(offer), true);
+    }
+
+    private Map<cc.contract.Lookup.Key,LearnedArtifact> learnedMethods() {
+        var view = published;
+        return view == null ? Map.of() : view.learnedMethods();
+    }
+
     public CompletionStage<Ack> openLearnedTrial(Learning.Trial trial) {
         return learning(new TrialEvent(trial), false);
     }
@@ -2506,7 +2607,9 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 var head = book.heads.get(attempt.run());
                 if (head == null || !head.scope().equals(attempt.scope())) return learningAck(event, WriteState.CONFLICT);
                 checked(run(attempt.run()));
-                if (!readOnly && !book.learningOpen(attempt)) return learningAck(event, WriteState.CONFLICT);
+                if (!readOnly && !(event instanceof ArtifactEvent) && !book.learningOpen(attempt)) {
+                    return learningAck(event, WriteState.CONFLICT);
+                }
                 var saved = book.learningReadback(event);
                 if (saved != null) {
                     return learningAck(event, saved.equals(event) ? WriteState.COMMITTED : WriteState.CONFLICT);
