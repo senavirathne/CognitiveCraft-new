@@ -12,7 +12,12 @@ import cc.contract.Tasks;
 import cc.contract.Lookup;
 import cc.contract.Cells;
 import cc.contract.DeliveryProgress;
+import cc.contract.LearnedTrial;
 import cc.contract.Learning;
+import cc.execution.movement.Learned;
+import cc.research.generationrequest.Contract.Fact;
+import cc.research.generationrequest.Contract.Operation;
+import cc.research.generationrequest.OrderedCursor;
 import cc.research.providers.LocalModel;
 import cc.adapter.FileStore;
 import cc.execution.deposit.Contract.TransferConfirmation;
@@ -1101,6 +1106,7 @@ final class Root implements App {
             seal(new Terminal(shell,Optional.empty(),stopReason,Optional.of(waiting.owner()),Binding.SIMULATED,effects));
         }
         void publish(Status status){
+            if (learning != null) learning.releaseNative();
             if(claim!=null && ((ticket==null && crop==null) || !uncertainMotion.contains(claim.plan().request().key().actor()))){
                 graph.leases.release(claim);claim=null;
             }
@@ -1172,7 +1178,10 @@ final class Root implements App {
             if(phase==Phase.FENCED)return;
             scheduler.release(source.principal(),this);
             learners.remove(id, this);
-            if (learning != null) learning.release();
+            if (learning != null) {
+                learning.release();
+                learning.releaseNative();
+            }
             if(!accepted){
                 if(prepared!=null){stopDecision(Reason.STORAGE_UNAVAILABLE);return;}
                 // Withdraw a queued opening. Only readback can settle a write already underway.
@@ -1553,6 +1562,7 @@ final class Root implements App {
             private UUID lastProof;
             private byte[] packet;
             private boolean released;
+            private NativeRun nativeRun;
 
             LearningRun(FileStore files, Lookup.View lookup, LocalModel model, LocalModel.Slot slot) {
                 this.files = files;
@@ -1566,8 +1576,8 @@ final class Root implements App {
             }
 
             void prepare(Learning.Stage stage, UUID proof, long cutoff) {
-                prepared = new Learning.Preparation(attempt, stage, proof, tick, cutoff,
-                    new Learning.Charges(0, 0, 0, 4));
+                var charges = stage == Learning.Stage.DELIVER ? result.charges() : new Learning.Charges(0, 0, 0, 4);
+                prepared = new Learning.Preparation(attempt, stage, proof, tick, cutoff, charges);
                 beginSave(LearningStep.PREPARING, files.prepareLearning(prepared));
             }
 
@@ -1588,6 +1598,10 @@ final class Root implements App {
             }
 
             void advance() {
+                if (nativeRun != null) {
+                    nativeRun.advance();
+                    return;
+                }
                 var blocker = prerequisite();
                 if (blocker != Reason.NONE) {
                     stop(blocker);
@@ -1629,6 +1643,8 @@ final class Root implements App {
                             scheduler.release(source.principal(), Run.this);
                             learners.put(id, Run.this);
                             reply(source, currentStatus());
+                        } else if (live.preparation().stage() == Learning.Stage.DELIVER) {
+                            beginTrial(confirmed);
                         } else dispatchIntent(Optional.empty(), Optional.empty());
                     }
                     case QUEUED -> {
@@ -1725,7 +1741,31 @@ final class Root implements App {
                         Optional.of(new Learning.Rejection(call.id(), result.responseDigest(), result.responseBytes())));
                     return;
                 }
-                stop(Reason.UNSUPPORTED_PRIMITIVE);
+                if (attempt.quantity() == 2 && player instanceof World && player instanceof Learned.NativeWorld) {
+                    prepare(Learning.Stage.DELIVER, result.proof(), live.cutoff());
+                } else stop(Reason.UNSUPPORTED_PRIMITIVE);
+            }
+
+            private void beginTrial(Ack confirmation) {
+                var owned = graph.learnedLeases.claim(live, result, confirmation, tick).orElse(null);
+                if (owned == null) {
+                    stop(Reason.AUTHORITY_DENIED);
+                    return;
+                }
+                if (!scheduler.admit(source.principal(), Run.this)) {
+                    graph.learnedLeases.release(owned);
+                    stop(Reason.BUDGET_EXHAUSTED);
+                    return;
+                }
+                learners.remove(id, Run.this);
+                release();
+                closingDeadline = live.cutoff();
+                var candidate = (cc.research.generationrequest.Contract.Candidate) answered.evaluation();
+                nativeRun = new NativeRun((World) player, (Learned.NativeWorld) player, owned, candidate);
+            }
+
+            void releaseNative() {
+                if (nativeRun != null) nativeRun.release();
             }
 
             void release() {
@@ -1736,6 +1776,10 @@ final class Root implements App {
 
             void stop(Reason reason) {
                 if (phase != Phase.ACTIVE) return;
+                if (nativeRun != null) {
+                    nativeRun.stop(reason);
+                    return;
+                }
                 release();
                 if (lastProof == null) {
                     var shell = reason == Reason.CANCELLED ? Shell.CANCELLED
@@ -1751,6 +1795,368 @@ final class Root implements App {
                 value = null;
                 write(Lifecycle.learning(id, trace, stages, closingDeadline - tick, reason), 1);
             }
+            private final class NativeRun {
+                private enum Saving { CLAIM, ACTION, RESULT, CONDITION }
+
+                private final World world;
+                private final Learned.NativeWorld nativeWorld;
+                private final Learning.Trial claim;
+                private final LearnedTrial order;
+                private Saving saving;
+                private CompletableFuture<Ack> offered, checked;
+                private java.util.function.Supplier<CompletionStage<Ack>> read;
+                private long position, offeredAt, advancedAt = -1;
+                private boolean opened;
+                private LearnedTrial.Action action;
+                private LearnedTrial.Result outcome;
+                private LearnedTrial.Condition condition;
+                private Learned moving;
+                private cc.execution.pickup.Contract.Carrier carrier;
+                private cc.execution.pickup.Real picking;
+                private Ack transferAck;
+                private long pickupPosition;
+                private Reason stopping;
+
+                NativeRun(World world, Learned.NativeWorld nativeWorld, Learning.Trial claim,
+                          cc.research.generationrequest.Contract.Candidate candidate) {
+                    this.world = world;
+                    this.nativeWorld = nativeWorld;
+                    this.claim = claim;
+                    order = new LearnedTrial(claim, candidate);
+                    offer(Saving.CLAIM, claim.position(), files.openLearnedTrial(claim), () -> files.readLearnedTrial(claim));
+                }
+
+                private void offer(Saving mode, long sequence, CompletionStage<Ack> publication,
+                                   java.util.function.Supplier<CompletionStage<Ack>> readback) {
+                    saving = mode;
+                    position = sequence;
+                    offeredAt = tick;
+                    offered = publication.toCompletableFuture();
+                    read = readback;
+                    checked = null;
+                }
+
+                private Ack confirmed() {
+                    var result = completed(offered);
+                    if (claim.attempt().matches(result, position)) return result;
+                    if (checked == null && (offered.isDone() || tick >= offeredAt + READ_RETRY)) {
+                        checked = read.get().toCompletableFuture();
+                    }
+                    result = completed(checked);
+                    if (claim.attempt().matches(result, position)) return result;
+                    if (checked != null && checked.isDone() && tick >= offeredAt + READ_RETRY) {
+                        checked = null;
+                        offeredAt = tick;
+                    }
+                    return null;
+                }
+
+                private Ack completed(CompletableFuture<Ack> future) {
+                    return future != null && future.isDone() && !future.isCompletedExceptionally() && !future.isCancelled()
+                        ? future.join() : null;
+                }
+
+                private boolean current() {
+                    var catalog = files.catalog();
+                    return valid(source) && generation == attempt.generation() && graph.learnedLeases.held(claim)
+                        && !uncertainMotion.contains(attempt.grant().actor()) && files.permitsLearning(attempt.grant())
+                        && files.eligible(scope, attempt.grant().actor()) && catalog.authorized(lookup.request())
+                        && catalog.revision() == lookup.revision() && catalog.method(lookup.request()).isEmpty();
+                }
+
+                private boolean working() { return current() && stopping == null && tick < claim.workEnd(); }
+
+                void stop(Reason reason) {
+                    if (stopping == null) stopping = reason;
+                }
+
+                void release() {
+                    if (moving != null || order.pending().isPresent() && offered == null
+                        || order.stopped().filter(LearnedTrial.Stopped::uncertain).isPresent()) {
+                        uncertainMotion.add(attempt.grant().actor());
+                    }
+                    graph.learnedLeases.release(claim);
+                }
+
+                void advance() {
+                    if (advancedAt == tick) return;
+                    advancedAt = tick;
+                    if (tick > claim.activation().cutoff()) {
+                        if (moving != null) moving.cancel(tick);
+                        fail(Fence.UNCERTAIN);
+                        return;
+                    }
+                    if (!current()) stop(Reason.AUTHORITY_DENIED);
+                    if (tick >= claim.workEnd()) stop(Reason.BUDGET_EXHAUSTED);
+                    if (offered != null) {
+                        var confirmation = confirmed();
+                        if (confirmation != null) saved(confirmation);
+                        return;
+                    }
+                    if (moving != null) {
+                        var report = stopping == null ? moving.advance(tick, working()) : moving.requestStop(tick);
+                        if (report.isPresent()) {
+                            moving = null;
+                            store(new LearnedTrial.Motion(report.orElseThrow()));
+                        }
+                        return;
+                    }
+                    if (picking != null) {
+                        var measured = picking.advance(tick);
+                        if (measured.isPresent()) {
+                            picking = null;
+                            store(new LearnedTrial.Pickup(measured.orElseThrow()));
+                        }
+                        return;
+                    }
+                    if (transferAck != null) {
+                        deposit();
+                        return;
+                    }
+                    if (order.delivered()) {
+                        finish(Reason.NONE);
+                    } else if (stopping != null) {
+                        finish(stopping);
+                    } else {
+                        next();
+                    }
+                }
+
+                private void saved(Ack confirmation) {
+                    var step = saving;
+                    offered = null;
+                    switch (step) {
+                        case CLAIM -> {
+                            opened = true;
+                            var previous = stages.getLast();
+                            stages.add(new Stage(Research, Binding.REAL, 4, "LEARNED_CANDIDATE", result.proof(),
+                                previous.output(), UUID.randomUUID(), 2, tick - start, false));
+                        }
+                        case ACTION -> {
+                            order.arm(action);
+                            if (working()) dispatch(confirmation);
+                            else store(new LearnedTrial.Stopped(stopping == null ? Reason.BUDGET_EXHAUSTED : stopping, false));
+                        }
+                        case RESULT -> {
+                            order.accept(outcome);
+                            if (outcome.evidence() instanceof LearnedTrial.Pickup pickup && pickup.report().held() == 1) {
+                                pickupPosition = outcome.action().position();
+                            }
+                            order.stopped().ifPresent(stop -> stop(stop.reason()));
+                            outcome = null;
+                            action = null;
+                        }
+                        case CONDITION -> {
+                            order.observe(condition);
+                            condition = null;
+                        }
+                    }
+                }
+
+                private Tasks.Read read(Tasks.Grant grant, boolean leafClock) {
+                    long boundary = claim.activation().cutoff();
+                    long entry = leafClock ? boundary - Learning.ORDINARY_TICKS : claim.activation().entry();
+                    var predecessor = leafClock ? trace : claim.lease();
+                    var context = new Context(scope, source.epoch(), id, generation, boundary,
+                        new Budget(entry, boundary, Learning.SETTLEMENT_RESERVE), 1, predecessor, tick, false);
+                    return new Tasks.Read(context, source, lookup.request().authorized().intent(), grant);
+                }
+
+                private Optional<LearnedTrial.Source> crop(Tasks.Read request, Optional<Tasks.Point> exact) {
+                    var first = world.sources(request, false).orElse(null);
+                    var second = world.sources(request, true).orElse(null);
+                    if (first == null || second == null || first == second || first.request() != request
+                        || second.request() != request || !first.equals(second) || !working()) return Optional.empty();
+                    var cells = new HashMap<>(first.cells());
+                    var retired = order.harvestedCells();
+                    cells.replaceAll((point, state) -> retired.contains(point)
+                        || exact.filter(other -> !other.equals(point)).isPresent() ? Optional.empty() : state);
+                    var filtered = new cc.execution.targetlookup.Contract.Scan(request, first.revision(), first.x(),
+                        first.y(), first.z(), cells);
+                    return new cc.execution.targetlookup.Real().select(request, filtered)
+                        .map(sample -> new LearnedTrial.Source(sample.point(), sample.state(), sample.revision()));
+                }
+
+                private void next() {
+                    switch (order.next()) {
+                        case OrderedCursor.Command next -> arm(next);
+                        case OrderedCursor.Condition predicate -> {
+                            var request = read(attempt.grant(), false);
+                            Optional<Tasks.Facts> room = Optional.empty();
+                            if (predicate.guard().condition() == Fact.SPACE) {
+                                if (!(world.observe(request) instanceof Tasks.Facts facts) || facts.request() != request) {
+                                    stop(Reason.STALE_OBSERVATION);
+                                    return;
+                                }
+                                room = Optional.of(facts);
+                            }
+                            condition = new LearnedTrial.Condition(predicate.ordinal(), predicate.guard().condition(), tick, room);
+                            offer(Saving.CONDITION, condition.position(), files.learnedCondition(claim, condition, false),
+                                () -> files.learnedCondition(claim, condition, true));
+                        }
+                        case OrderedCursor.Finished finished -> stop(finished == OrderedCursor.Finished.INSTRUCTION_LIMIT
+                            ? Reason.BUDGET_EXHAUSTED : Reason.ARTIFACT_INVALID);
+                    }
+                }
+
+                private void arm(OrderedCursor.Command next) {
+                    var operation = UUID.randomUUID();
+                    Optional<Learned.Intent> movement = Optional.empty();
+                    if (next.operation() == Operation.WALK_SOURCE || next.operation() == Operation.WALK_DESTINATION) {
+                        if (order.attempts() >= 32) {
+                            stop(Reason.BUDGET_EXHAUSTED);
+                            return;
+                        }
+                        var request = read(attempt.grant(), false);
+                        Optional<Learned.Target> target;
+                        if (next.operation() == Operation.WALK_SOURCE) {
+                            target = crop(request, order.selected().map(LearnedTrial.Source::point)).map(cell ->
+                                new Learned.Target(Learned.Purpose.SOURCE, cell.point(), cell.revision(), Optional.of(cell.state())));
+                        } else {
+                            target = nativeWorld.destinationApproach(request);
+                        }
+                        if (target.isEmpty()) {
+                            stop(Reason.ACTION_FAILED);
+                            return;
+                        }
+                        movement = Optional.of(new Learned.Intent(claim.activation(), request, target.orElseThrow(),
+                            operation, next.ordinal(), order.attempts(), order.travel()));
+                    }
+                    action = new LearnedTrial.Action(next.ordinal(), next.operation(), operation, tick, movement);
+                    if (!order.permits(action)) {
+                        stop(order.attempts() >= 32 ? Reason.BUDGET_EXHAUSTED : Reason.ARTIFACT_INVALID);
+                        return;
+                    }
+                    offer(Saving.ACTION, action.position(), files.learnedAction(claim, action, false),
+                        () -> files.learnedAction(claim, action, true));
+                }
+
+                private void dispatch(Ack confirmation) {
+                    switch (action.operation()) {
+                        case OBSERVE -> crop(read(attempt.grant(), false), order.reachedSource())
+                            .<LearnedTrial.Evidence>map(LearnedTrial.Crop::new)
+                            .ifPresentOrElse(this::store, this::refuse);
+                        case WALK_SOURCE, WALK_DESTINATION -> {
+                            var intent = action.motion().orElseThrow();
+                            var proof = new Learned.Confirmation(intent, confirmation);
+                            var navigator = nativeWorld.learnedNavigation(proof, tick, this::working);
+                            if (navigator.isEmpty()) refuse();
+                            else {
+                                moving = new Learned(intent, proof, tick, navigator.orElseThrow());
+                                var report = moving.advance(tick, working());
+                                if (report.isPresent()) {
+                                    moving = null;
+                                    store(new LearnedTrial.Motion(report.orElseThrow()));
+                                }
+                            }
+                        }
+                        case HARVEST -> harvest();
+                        case PICKUP -> pickup(confirmation);
+                        case INVENTORY -> nativeWorld.learnedInventory(read(attempt.grant(), false), this::working)
+                            .<LearnedTrial.Evidence>map(value -> value).ifPresentOrElse(this::store, this::refuse);
+                        case TRANSFER -> transferAck = confirmation;
+                    }
+                }
+
+                private void harvest() {
+                    var selected = order.selected().orElseThrow();
+                    var original = attempt.grant();
+                    var cell = new Tasks.Grant(original.world(), original.principal(), original.actor(), original.dimension(),
+                        original.key(), original.crop(), original.item(), original.source(), selected.point(), 1, 1,
+                        original.destination(), original.target());
+                    var query = read(cell, true);
+                    var fresh = crop(query, Optional.of(selected.point())).orElse(null);
+                    if (fresh == null || !fresh.state().equals(selected.state())) {
+                        refuse();
+                        return;
+                    }
+                    var ticket = new cc.execution.harvest.Contract.Ticket(scope, id, trace, source.epoch(), generation,
+                        claim.activation().cutoff(), cell, Cells.Program.depositPin(cell.key()));
+                    var sample = new Cells.Sample(query, fresh.revision(), cell.dimension(), selected.point(), fresh.state(), true);
+                    carrier = null;
+                    var host = world.collectingHarvest(ticket, sample, seen -> carrier = seen);
+                    if (host.isEmpty() || !working()) {
+                        refuse();
+                        return;
+                    }
+                    try {
+                        var measurement = host.orElseThrow().perform();
+                        if (measurement == null || !measurement.ticket().equals(ticket)
+                            || measurement.outcome() == cc.execution.harvest.Contract.Outcome.ARMED
+                            || measurement.change().filter(change -> change.tick() != tick || change.revision() != fresh.revision()).isPresent()) {
+                            uncertain();
+                            return;
+                        }
+                        store(new LearnedTrial.Harvest(measurement));
+                    } catch (RuntimeException failure) {
+                        uncertain();
+                    }
+                }
+
+                private void pickup(Ack confirmation) {
+                    var harvest = order.harvest().orElseThrow();
+                    var drop = harvest.change().orElseThrow().drops().stream()
+                        .filter(item -> item.item().equals(attempt.grant().item())).findFirst();
+                    if (drop.isEmpty() || carrier == null) {
+                        refuse();
+                        return;
+                    }
+                    var ticket = new cc.execution.pickup.Contract.Ticket(harvest, action.identity(), drop.orElseThrow());
+                    var proof = new cc.execution.pickup.Contract.Confirmation(ticket, confirmation);
+                    picking = cc.execution.pickup.Real.learned(ticket, proof, carrier, this::working, action.position()).orElse(null);
+                    if (picking == null) refuse();
+                }
+
+                private void deposit() {
+                    if (!working()) {
+                        transferAck = null;
+                        refuse();
+                        return;
+                    }
+                    var ticket = new TransferTicket(order.held().orElseThrow(), action.identity(), pickupPosition);
+                    var destination = world.bindDeposit(ticket, source);
+                    if (destination.isEmpty()) return;
+                    var ack = transferAck;
+                    transferAck = null;
+                    // The verified operation position and the pickup custody sequence are distinct.
+                    var custody = new Ack(ack.run(), ack.scope(), ack.epoch(), ack.generation(), ack.revision(),
+                        ack.expectedRevision(), ticket.pickupSequence() + 1, ack.state());
+                    var proof = new TransferConfirmation(ticket, custody);
+                    var transfer = new cc.execution.deposit.Real(ticket, proof, destination.orElseThrow(), this::working);
+                    store(new LearnedTrial.Transfer(transfer.execute(tick)));
+                }
+
+                private void refuse() {
+                    store(new LearnedTrial.Stopped(stopping == null ? Reason.ACTION_FAILED : stopping, false));
+                }
+
+                private void uncertain() {
+                    store(new LearnedTrial.Stopped(Reason.ACTION_FAILED, true));
+                }
+
+                private void store(LearnedTrial.Evidence evidence) {
+                    outcome = new LearnedTrial.Result(action, tick, evidence);
+                    if (!order.permits(outcome)) {
+                        outcome = new LearnedTrial.Result(action, tick, new LearnedTrial.Stopped(Reason.ACTION_FAILED, true));
+                    }
+                    offer(Saving.RESULT, outcome.position(), files.learnedResult(claim, outcome, false),
+                        () -> files.learnedResult(claim, outcome, true));
+                }
+
+                private void finish(Reason reason) {
+                    if (!opened) {
+                        fail(Fence.STORAGE);
+                        return;
+                    }
+                    var last = stages.getLast();
+                    stages.add(new Stage(Execution, Binding.REAL, 5, "LEARNED_TRIAL", claim.lease(), last.output(),
+                        UUID.randomUUID(), 2, tick - start, false));
+                    phase = Phase.CLOSING;
+                    value = null;
+                    write(Lifecycle.liveDelivery(id, trace, stages, order.projection(tick, reason), reason), 1);
+                }
+            }
+
         }
 
         private record ModelAnswer(LocalModel.Reply reply, cc.research.generationrequest.Contract.Evaluation evaluation) {}

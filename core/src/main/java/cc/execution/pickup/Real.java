@@ -10,14 +10,14 @@ public final class Real implements Contract {
     private final Confirmation confirmed;
     private final Carrier carrier;
     private final BooleanSupplier current;
-    private final int sequence;
+    private final long sequence;
     private long previous=-1;
     private Report result;
 
     public Real(Ticket ticket,Confirmation confirmed,Carrier carrier,BooleanSupplier current){
         this(ticket,confirmed,carrier,current,1);
     }
-    private Real(Ticket ticket,Confirmation confirmed,Carrier carrier,BooleanSupplier current,int sequence){
+    private Real(Ticket ticket,Confirmation confirmed,Carrier carrier,BooleanSupplier current,long sequence){
         this.ticket=Objects.requireNonNull(ticket);
         this.confirmed=confirmed;this.carrier=carrier;this.current=current;this.sequence=sequence;
     }
@@ -27,11 +27,17 @@ public final class Real implements Contract {
             return Optional.empty();
         return Optional.of(new Real(ticket,confirmation,carrier,current,4));
     }
+    public static Optional<Real> learned(Ticket ticket, Confirmation confirmation, Carrier carrier,
+                                         BooleanSupplier current, long position) {
+        if (position < 12 || !authorized(ticket, confirmation, position)) return Optional.empty();
+        return Optional.of(new Real(ticket, confirmation, carrier, current, position));
+    }
+
     /** The first pickup retains its revision-one confirmation. */
     public static boolean authorized(Ticket ticket,Confirmation confirmation){
         return authorized(ticket,confirmation,1);
     }
-    private static boolean authorized(Ticket ticket,Confirmation confirmation,int sequence){
+    private static boolean authorized(Ticket ticket,Confirmation confirmation,long sequence){
         return confirmation!=null && confirmation.confirms(ticket) && confirmation.ack().sequence()==sequence;
     }
     public Optional<Report> advance(long tick){

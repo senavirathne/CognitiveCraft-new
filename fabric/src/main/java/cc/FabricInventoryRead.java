@@ -1,5 +1,7 @@
 package cc;
 
+import cc.contract.LearnedTrial;
+import cc.contract.Tasks;
 import cc.execution.inventoryread.Contract;
 import cc.execution.inventoryread.Contract.Reference;
 import cc.execution.inventoryread.Contract.Slot;
@@ -32,7 +34,7 @@ final class FabricInventoryRead {
 
     static Optional<Reference> bind(ServerPlayer player, Ticket ticket, BooleanSupplier connected) {
         var level = player.level();
-        var loaded = locate(player, ticket, connected);
+        var loaded = locate(player, ticket.read(), connected);
         if (loaded.isEmpty()) return Optional.empty();
 
         var id = Identifier.tryParse(ticket.read().grant().item());
@@ -48,14 +50,26 @@ final class FabricInventoryRead {
                 level.getServer().getTickCount() != tick ||
                 level.getLevelData().getGameTime() != revision)
                 return Optional.empty();
-            return locate(player, ticket, connected).filter(original::sameObjects)
+            return locate(player, ticket.read(), connected).filter(original::sameObjects)
                 .flatMap(current -> sample(ticket, current, requested, revision)).filter(before::equals);
         });
     }
 
-    private static Optional<Loaded> locate(ServerPlayer player, Ticket ticket, BooleanSupplier connected) {
+    static Optional<LearnedTrial.Inventory> learned(ServerPlayer player, Tasks.Read read, BooleanSupplier current) {
         var level = player.level();
-        var grant = ticket.read().grant();
+        var selected = locate(player, read, current).orElse(null);
+        if (selected == null) return Optional.empty();
+        long revision = level.getLevelData().getGameTime();
+        var before = FabricWorld.inventory(selected.actor());
+        return locate(player, read, current).filter(selected::sameObjects)
+            .filter(again -> revision == level.getLevelData().getGameTime()
+                && before.equals(FabricWorld.inventory(again.actor())))
+            .map(again -> new LearnedTrial.Inventory(before, revision));
+    }
+
+    private static Optional<Loaded> locate(ServerPlayer player, Tasks.Read read, BooleanSupplier connected) {
+        var level = player.level();
+        var grant = read.grant();
         if (!level.getServer().isSameThread() || !connected.getAsBoolean() ||
             !player.isAlive() || player.isRemoved() || player.isSpectator() ||
             !player.getUUID().equals(grant.principal()) ||

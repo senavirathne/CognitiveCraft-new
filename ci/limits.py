@@ -22,6 +22,7 @@ def source(path,text):
 LEARNING_PARENT = "4b0709ba4cbd1908e1ad808ca2f929928c34bbb0"
 LEARNED_EXECUTION_PARENT = "87cbaa18bc010f2c29aaeb2e8f5916153ea543b3"
 LEARNED_MOTION_PARENT = "a7d11dfccbeb134b61183234ce51911429d0f883"
+LEARNED_TRIAL_PARENT = "c8dac3e08b4a24c63eb61dc6496cd279ca27ebf8"
 LEARNING_ADAPTER = "fabric/src/main/java/cc/FabricModelTransport.java"
 LEARNING_ADAPTER_SHA256 = "0d516a77cc5c316b0e571727b8037b6ab1abd9c5291fd727cda865fafc960378"
 LEARNING_ADAPTER_IMPORTS = (
@@ -568,6 +569,13 @@ def task_registry(root):
     inventory['implementation'].extend((
         'core/src/main/java/cc/execution/movement/Motion.java',
         'core/src/main/java/cc/execution/movement/Learned.java',
+    ))
+    if inventory != json.loads(subprocess.check_output(
+            ['git','show',LEARNED_TRIAL_PARENT+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong learned trial predecessor source inventory')
+    inventory['implementation'].extend((
+        'core/src/main/java/cc/contract/LearnedTrial.java',
+        'core/src/main/java/cc/adapter/LearnedTrialJournal.java',
     ))
     if spec()!=inventory:
         raise ValueError('task source inventory changed')

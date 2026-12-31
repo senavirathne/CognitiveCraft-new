@@ -130,7 +130,9 @@
     "fabric/src/main/java/cc/FabricModelTransport.java",
     "core/src/main/java/cc/research/generationrequest/OrderedCursor.java",
     "core/src/main/java/cc/execution/movement/Motion.java",
-    "core/src/main/java/cc/execution/movement/Learned.java"
+    "core/src/main/java/cc/execution/movement/Learned.java",
+    "core/src/main/java/cc/contract/LearnedTrial.java",
+    "core/src/main/java/cc/adapter/LearnedTrialJournal.java"
   ],
   "setup": [
     "AGENTS.md",

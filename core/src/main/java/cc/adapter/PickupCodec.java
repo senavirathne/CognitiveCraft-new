@@ -21,11 +21,11 @@ final class PickupCodec {
     private static Drop drop(DataInputStream in)throws IOException{
         return new Drop(UUID.fromString(in.readUTF()),in.readUTF(),in.readInt());
     }
-    private static void stock(DataOutputStream out,Stock s)throws IOException{
+    static void stock(DataOutputStream out,Stock s)throws IOException{
         out.writeUTF(s.actor().toString());out.writeInt(s.slots().size());
         for(var slot:s.slots()){out.writeUTF(slot.item());out.writeInt(slot.count());}
     }
-    private static Stock stock(DataInputStream in)throws IOException{
+    static Stock stock(DataInputStream in)throws IOException{
         var actor=UUID.fromString(in.readUTF());int size=in.readInt();
         if(size<1 || size>64)throw new IOException("pickup inventory");
         var slots=new ArrayList<Slot>(size);
@@ -33,9 +33,12 @@ final class PickupCodec {
         return new Stock(actor,slots);
     }
     static void write(DataOutputStream out,Status status)throws IOException{
-        out.writeBoolean(status.pickup().isPresent());
-        if(status.pickup().isEmpty())return;
-        var r=status.pickup().get();
+        write(out, status.pickup().orElse(null));
+    }
+
+    static void write(DataOutputStream out, Report r) throws IOException {
+        out.writeBoolean(r != null);
+        if (r == null) return;
         out.writeUTF(r.ticket().operation().toString());drop(out,r.ticket().source());
         out.writeUTF(r.outcome().name());out.writeBoolean(r.change().isPresent());
         if(r.change().isEmpty())return;

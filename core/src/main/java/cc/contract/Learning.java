@@ -140,6 +140,43 @@ public final class Learning {
         }
     }
 
+    public interface Coordinator {
+        Optional<Trial> claim(Activation activation, Result result, Ack confirmation, long tick);
+        boolean held(Trial trial);
+        boolean release(Trial trial);
+    }
+
+    /** One live claim bound to the exact checked result and confirmed delivery activation. */
+    public record Trial(Activation activation, UUID lease, String responseDigest, long observed) {
+        public Trial {
+            Objects.requireNonNull(lease);
+            Objects.requireNonNull(responseDigest);
+            var attempt = activation.preparation().attempt();
+            if (activation.preparation().stage() != Stage.DELIVER || !responseDigest.matches("[0-9a-f]{64}")
+                || observed < activation.entry() || observed >= activation.cutoff() - SETTLEMENT_RESERVE
+                || lease.equals(attempt.run()) || lease.equals(attempt.trace())
+                || lease.equals(activation.preparation().proof())) {
+                throw new IllegalArgumentException("learned delivery claim");
+            }
+        }
+
+        public Attempt attempt() { return activation.preparation().attempt(); }
+        public long position() { return 11; }
+        public long workEnd() { return activation.cutoff() - SETTLEMENT_RESERVE; }
+
+        public boolean binds(Result checked) {
+            var prepared = activation.preparation();
+            return checked.checked() && checked.call().attempt().equals(attempt())
+                && prepared.previousCutoff() == checked.call().window().cutoff()
+                && prepared.observed() >= checked.observed() && prepared.charges().equals(checked.charges())
+                && prepared.proof().equals(checked.proof()) && responseDigest.equals(checked.responseDigest());
+        }
+
+        public boolean permits(Ack acknowledgement, long tick) {
+            return attempt().matches(acknowledgement, position()) && tick >= observed && tick < workEnd();
+        }
+    }
+
     public record Rejection(UUID firstCall, String digest, int bytes) {
         public Rejection {
             Objects.requireNonNull(firstCall);

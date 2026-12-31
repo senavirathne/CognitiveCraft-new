@@ -1,0 +1,310 @@
+package cc.adapter;
+
+import cc.contract.Cells;
+import cc.contract.LearnedTrial;
+import cc.contract.Learning;
+import cc.contract.Outcomes.Reason;
+import cc.contract.Tasks;
+import cc.contract.Types.*;
+import cc.execution.movement.Learned;
+import cc.execution.movement.Contract.Outcome;
+import cc.execution.movement.Contract.Position;
+import cc.research.generationrequest.Contract.Fact;
+import cc.research.generationrequest.Contract.Operation;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TreeMap;
+import java.util.UUID;
+
+/** New frames retain exact ordered evidence. Older receipt codecs retain their existing forms. */
+final class LearnedTrialJournal {
+    private static final int VERSION = 1;
+
+    private LearnedTrialJournal() {}
+
+    sealed interface Step permits Arm, Report, Condition {
+        long position();
+    }
+
+    record Arm(LearnedTrial.Action value) implements Step {
+        @Override public long position() { return value.position(); }
+    }
+
+    record Report(LearnedTrial.Result value) implements Step {
+        @Override public long position() { return value.position(); }
+    }
+
+    record Condition(LearnedTrial.Condition value) implements Step {
+        @Override public long position() { return value.position(); }
+    }
+
+    static UUID run(byte[] value) throws IOException {
+        try (var in = new DataInputStream(new ByteArrayInputStream(value))) {
+            return readRun(in);
+        }
+    }
+
+    private static UUID readRun(DataInputStream in) throws IOException {
+        if (in.readInt() != VERSION) throw new UnsupportedOperationException("learned operation version");
+        return uuid(in);
+    }
+
+    static byte[] encode(Learning.Trial trial, Step step) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(bytes)) {
+            out.writeInt(VERSION);
+            uuid(out, trial.attempt().run());
+            uuid(out, trial.lease());
+            switch (step) {
+                case Arm arm -> {
+                    out.writeByte(1);
+                    writeAction(out, arm.value());
+                }
+                case Report report -> {
+                    out.writeByte(2);
+                    var result = report.value();
+                    uuid(out, result.action().identity());
+                    out.writeLong(result.observed());
+                    writeEvidence(out, result.evidence());
+                }
+                case Condition condition -> {
+                    out.writeByte(3);
+                    writeCondition(out, condition.value());
+                }
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    static Step decode(byte[] bytes, LearnedTrial state) throws IOException {
+        var trial = state.trial();
+        try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            if (!readRun(in).equals(trial.attempt().run()) || !uuid(in).equals(trial.lease())) {
+                throw new IOException("foreign learned operation");
+            }
+            var result = switch (in.readUnsignedByte()) {
+                case 1 -> new Arm(readAction(in, trial));
+                case 2 -> {
+                    var pending = state.pending().orElseThrow(() -> new IOException("unarmed learned report"));
+                    if (!uuid(in).equals(pending.identity())) throw new IOException("unrelated learned report");
+                    long observed = in.readLong();
+                    yield new Report(new LearnedTrial.Result(pending, observed, readEvidence(in, state, pending)));
+                }
+                case 3 -> new Condition(readCondition(in, trial));
+                default -> throw new IOException("unknown learned operation");
+            };
+            if (in.read() != -1) throw new IOException("trailing learned operation");
+            return result;
+        }
+    }
+
+    private static void writeAction(DataOutputStream out, LearnedTrial.Action action) throws IOException {
+        out.writeInt(action.ordinal());
+        out.writeUTF(action.operation().name());
+        uuid(out, action.identity());
+        out.writeLong(action.observed());
+        out.writeBoolean(action.motion().isPresent());
+        if (action.motion().isEmpty()) return;
+        var move = action.motion().orElseThrow();
+        writeRead(out, move.read());
+        var target = move.target();
+        out.writeUTF(target.purpose().name());
+        point(out, target.approach());
+        out.writeLong(target.revision());
+        if (target.crop().isPresent()) state(out, target.crop().orElseThrow());
+        out.writeInt(move.precedingAttempts());
+        out.writeDouble(move.previousTravel());
+    }
+
+    private static LearnedTrial.Action readAction(DataInputStream in, Learning.Trial trial) throws IOException {
+        int ordinal = in.readInt();
+        var operation = Operation.valueOf(in.readUTF());
+        var identity = uuid(in);
+        long observed = in.readLong();
+        Optional<Learned.Intent> move = Optional.empty();
+        if (in.readBoolean()) {
+            var read = readRead(in, trial, observed);
+            var purpose = Learned.Purpose.valueOf(in.readUTF());
+            var approach = point(in);
+            long revision = in.readLong();
+            var crop = purpose == Learned.Purpose.SOURCE ? Optional.of(state(in)) : Optional.<Cells.State>empty();
+            var target = new Learned.Target(purpose, approach, revision, crop);
+            move = Optional.of(new Learned.Intent(trial.activation(), read, target, identity, ordinal,
+                in.readInt(), in.readDouble()));
+        }
+        return new LearnedTrial.Action(ordinal, operation, identity, observed, move);
+    }
+
+    private static void writeEvidence(DataOutputStream out, LearnedTrial.Evidence evidence) throws IOException {
+        switch (evidence) {
+            case LearnedTrial.Crop crop -> {
+                out.writeByte(1);
+                var source = crop.source();
+                point(out, source.point());
+                state(out, source.state());
+                out.writeLong(source.revision());
+            }
+            case LearnedTrial.Motion motion -> {
+                out.writeByte(2);
+                var report = motion.report();
+                out.writeUTF(report.outcome().name());
+                out.writeInt(report.workSamples());
+                out.writeBoolean(report.stopped());
+                out.writeInt(report.samples().size());
+                for (var sample : report.samples()) {
+                    out.writeLong(sample.tick());
+                    out.writeDouble(sample.x());
+                    out.writeDouble(sample.y());
+                    out.writeDouble(sample.z());
+                }
+            }
+            case LearnedTrial.Harvest harvest -> {
+                out.writeByte(3);
+                HarvestCodec.write(out, harvest.report());
+            }
+            case LearnedTrial.Pickup pickup -> {
+                out.writeByte(4);
+                PickupCodec.write(out, pickup.report());
+            }
+            case LearnedTrial.Inventory inventory -> {
+                out.writeByte(5);
+                out.writeLong(inventory.revision());
+                PickupCodec.stock(out, inventory.actor());
+            }
+            case LearnedTrial.Transfer transfer -> {
+                out.writeByte(6);
+                DepositCodec.write(out, transfer.report());
+            }
+            case LearnedTrial.Stopped stopped -> {
+                out.writeByte(7);
+                out.writeUTF(stopped.reason().name());
+                out.writeBoolean(stopped.uncertain());
+            }
+        }
+    }
+
+    private static LearnedTrial.Evidence readEvidence(DataInputStream in, LearnedTrial state, LearnedTrial.Action pending)
+            throws IOException {
+        var attempt = state.trial().attempt();
+        return switch (in.readUnsignedByte()) {
+            case 1 -> new LearnedTrial.Crop(new LearnedTrial.Source(point(in), state(in), in.readLong()));
+            case 2 -> {
+                var outcome = Outcome.valueOf(in.readUTF());
+                int work = in.readInt();
+                boolean stopped = in.readBoolean();
+                int count = in.readInt();
+                if (count < 0 || count > 61) throw new IOException("learned movement samples");
+                var path = new ArrayList<Position>(count);
+                for (int n = 0; n < count; n++) {
+                    path.add(new Position(in.readLong(), in.readDouble(), in.readDouble(), in.readDouble()));
+                }
+                var intent = pending.motion().orElseThrow(() -> new IOException("missing learned movement arm"));
+                yield new LearnedTrial.Motion(new Learned.Report(intent, outcome, path, work, stopped));
+            }
+            case 3 -> new LearnedTrial.Harvest(required(HarvestCodec.read(in, attempt.scope(), attempt.run(), attempt.trace())));
+            case 4 -> new LearnedTrial.Pickup(required(PickupCodec.read(in, state.harvest().orElseThrow())));
+            case 5 -> {
+                long revision = in.readLong();
+                yield new LearnedTrial.Inventory(PickupCodec.stock(in), revision);
+            }
+            case 6 -> new LearnedTrial.Transfer(required(DepositCodec.read(in, state.held().orElseThrow())));
+            case 7 -> new LearnedTrial.Stopped(Reason.valueOf(in.readUTF()), in.readBoolean());
+            default -> throw new IOException("unknown learned evidence");
+        };
+    }
+
+    private static <T> T required(T value) throws IOException {
+        if (value == null) throw new IOException("missing learned evidence");
+        return value;
+    }
+
+    private static void writeCondition(DataOutputStream out, LearnedTrial.Condition condition) throws IOException {
+        out.writeInt(condition.ordinal());
+        out.writeUTF(condition.fact().name());
+        out.writeLong(condition.observed());
+        if (condition.space().isEmpty()) return;
+        var space = condition.space().orElseThrow();
+        writeRead(out, space.request());
+        out.writeLong(space.revision());
+        out.writeInt(space.mature());
+        out.writeInt(space.space());
+        out.writeInt(space.carrying());
+        out.writeInt(space.nearestSquared());
+        out.writeInt(space.destinationSquared());
+    }
+
+    private static LearnedTrial.Condition readCondition(DataInputStream in, Learning.Trial trial) throws IOException {
+        int ordinal = in.readInt();
+        var fact = Fact.valueOf(in.readUTF());
+        long observed = in.readLong();
+        var space = fact == Fact.SPACE ? Optional.of(new Tasks.Facts(readRead(in, trial, observed), in.readLong(),
+            observed, in.readInt(), in.readInt(), in.readInt(), in.readInt(), in.readInt())) : Optional.<Tasks.Facts>empty();
+        return new LearnedTrial.Condition(ordinal, fact, observed, space);
+    }
+
+    private static void writeRead(DataOutputStream out, Tasks.Read read) throws IOException {
+        out.writeUTF(read.intent().operation());
+        uuid(out, read.context().predecessor());
+    }
+
+    private static Tasks.Read readRead(DataInputStream in, Learning.Trial trial, long tick) throws IOException {
+        String operation = in.readUTF();
+        UUID predecessor = uuid(in);
+        var attempt = trial.attempt();
+        var active = trial.activation();
+        var grant = attempt.grant();
+        var scope = attempt.scope();
+        var context = new Context(scope, attempt.epoch(), attempt.run(), attempt.generation(), active.cutoff(),
+            new Budget(active.entry(), active.cutoff(), Learning.SETTLEMENT_RESERVE), 1, predecessor, tick, false);
+        var subject = new PrincipalSource(scope.world(), scope.principal(), attempt.epoch(), Host.SERVER);
+        var request = new Intent(Form.COMMAND, operation, grant.key(),
+            Map.of("source", grant.source(), "destination", grant.destination(), "quantity", Integer.toString(attempt.quantity())),
+            false);
+        return new Tasks.Read(context, subject, request, grant);
+    }
+
+    private static void point(DataOutputStream out, Tasks.Point point) throws IOException {
+        out.writeInt(point.x());
+        out.writeInt(point.y());
+        out.writeInt(point.z());
+    }
+
+    private static Tasks.Point point(DataInputStream in) throws IOException {
+        return new Tasks.Point(in.readInt(), in.readInt(), in.readInt());
+    }
+
+    private static void state(DataOutputStream out, Cells.State state) throws IOException {
+        out.writeUTF(state.block());
+        out.writeInt(state.properties().size());
+        for (var property : new TreeMap<>(state.properties()).entrySet()) {
+            out.writeUTF(property.getKey());
+            out.writeUTF(property.getValue());
+        }
+    }
+
+    private static Cells.State state(DataInputStream in) throws IOException {
+        var block = in.readUTF();
+        int count = in.readInt();
+        if (count < 0 || count > 32) throw new IOException("learned cell properties");
+        var values = new TreeMap<String,String>();
+        for (int n = 0; n < count; n++) {
+            if (values.put(in.readUTF(), in.readUTF()) != null) throw new IOException("duplicate learned cell property");
+        }
+        return new Cells.State(block, values);
+    }
+
+    private static void uuid(DataOutputStream out, UUID id) throws IOException {
+        out.writeLong(id.getMostSignificantBits());
+        out.writeLong(id.getLeastSignificantBits());
+    }
+
+    private static UUID uuid(DataInputStream in) throws IOException {
+        return new UUID(in.readLong(), in.readLong());
+    }
+}

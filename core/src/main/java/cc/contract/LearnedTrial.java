@@ -1,0 +1,351 @@
+package cc.contract;
+
+import cc.contract.Tasks.Point;
+import cc.contract.Tasks.Read;
+import cc.contract.Types.Context;
+import cc.contract.Outcomes.Reason;
+import cc.execution.deposit.Contract.TransferReport;
+import cc.execution.inventoryread.Contract.Stock;
+import cc.execution.movement.Learned;
+import cc.research.generationrequest.Contract.Candidate;
+import cc.research.generationrequest.Contract.Fact;
+import cc.research.generationrequest.Contract.Operation;
+import cc.research.generationrequest.OrderedCursor;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
+/** Shared validation of a live or historically recorded prefix of one exact checked program. */
+public final class LearnedTrial {
+    private static final int MAX_ACTIONS = 32;
+
+    public record Source(Point point, Cells.State state, long revision) {
+        public Source {
+            Objects.requireNonNull(point);
+            Objects.requireNonNull(state);
+            if (revision < 0) throw new IllegalArgumentException("source revision");
+        }
+    }
+
+    public record Action(int ordinal, Operation operation, UUID identity, long observed,
+                         Optional<Learned.Intent> motion) {
+        public Action {
+            Objects.requireNonNull(operation);
+            Objects.requireNonNull(identity);
+            Objects.requireNonNull(motion);
+            if (ordinal < 1 || ordinal > 256 || observed < 0) throw new IllegalArgumentException("ordered action");
+            boolean moves = operation == Operation.WALK_SOURCE || operation == Operation.WALK_DESTINATION;
+            if (moves != motion.isPresent()) throw new IllegalArgumentException("unbound ordered movement");
+            if (moves) {
+                var intent = motion.orElseThrow();
+                var role = operation == Operation.WALK_SOURCE ? Learned.Purpose.SOURCE : Learned.Purpose.DESTINATION;
+                if (intent.ordinal() != ordinal || !intent.operation().equals(identity) || intent.target().purpose() != role
+                    || intent.read().context().tick() != observed) {
+                    throw new IllegalArgumentException("ordered movement identity");
+                }
+            }
+        }
+
+        public long position() { return 10L + 2L * ordinal; }
+    }
+
+    public sealed interface Evidence permits Crop, Motion, Harvest, Pickup, Inventory, Transfer, Stopped {}
+    public record Crop(Source source) implements Evidence {}
+    public record Motion(Learned.Report report) implements Evidence {}
+    public record Harvest(cc.execution.harvest.Contract.Report report) implements Evidence {}
+    public record Pickup(cc.execution.pickup.Contract.Report report) implements Evidence {}
+    public record Inventory(Stock actor, long revision) implements Evidence {
+        public Inventory {
+            Objects.requireNonNull(actor);
+            if (revision < 0) throw new IllegalArgumentException("inventory revision");
+        }
+    }
+    public record Transfer(TransferReport report) implements Evidence {}
+    public record Stopped(Reason reason, boolean uncertain) implements Evidence {
+        public Stopped {
+            if (reason == null || reason == Reason.NONE) throw new IllegalArgumentException("missing stop reason");
+        }
+    }
+
+    public record Result(Action action, long observed, Evidence evidence) {
+        public Result {
+            Objects.requireNonNull(evidence);
+            if (observed < action.observed()) throw new IllegalArgumentException("result before intent");
+        }
+
+        public long position() { return action.position() + 1; }
+    }
+
+    public record Condition(int ordinal, Fact fact, long observed, Optional<Tasks.Facts> space) {
+        public Condition {
+            Objects.requireNonNull(fact);
+            Objects.requireNonNull(space);
+            if (ordinal < 1 || ordinal > 256 || observed < 0 || space.isPresent() != (fact == Fact.SPACE)) {
+                throw new IllegalArgumentException("ordered condition");
+            }
+        }
+
+        public long position() { return 10L + 2L * ordinal; }
+    }
+
+    private final Learning.Trial trial;
+    private final OrderedCursor cursor;
+    private final Set<UUID> identities = new HashSet<>();
+    private final Set<Point> harvestedCells = new HashSet<>();
+    private final List<TransferReport> transfers = new ArrayList<>();
+    private Action pending;
+    private Source selected;
+    private Point reachedSource;
+    private cc.execution.harvest.Contract.Report harvested;
+    private cc.execution.pickup.Contract.Report collected;
+    private boolean observedRipe, reachedDestination, inventoried;
+    private int attempts;
+    private long latest, activeObservation;
+    private double travel;
+    private Stopped stopped;
+
+    public LearnedTrial(Learning.Trial trial, Candidate verified) {
+        if (verified.fixtures() != 4 || !Learning.digest(verified.response().getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            .equals(trial.responseDigest())) {
+            throw new IllegalArgumentException("unrelated checked program");
+        }
+        this.trial = trial;
+        cursor = new OrderedCursor(verified.program(), trial.attempt().quantity());
+        latest = activeObservation = trial.observed();
+        var attempt = trial.attempt();
+        identities.addAll(List.of(attempt.run(), attempt.trace(), trial.lease(), trial.activation().preparation().proof()));
+    }
+
+    public Learning.Trial trial() { return trial; }
+    public OrderedCursor.Node next() { return cursor.next(); }
+    public Optional<Source> selected() { return Optional.ofNullable(selected); }
+    public Optional<Point> reachedSource() { return Optional.ofNullable(reachedSource); }
+    public Set<Point> harvestedCells() { return Set.copyOf(harvestedCells); }
+    public Optional<Action> pending() { return Optional.ofNullable(pending); }
+    public Optional<Stopped> stopped() { return Optional.ofNullable(stopped); }
+    public List<TransferReport> transfers() { return List.copyOf(transfers); }
+    public Optional<cc.execution.harvest.Contract.Report> harvest() { return Optional.ofNullable(harvested); }
+    public Optional<cc.execution.pickup.Contract.Report> held() { return Optional.ofNullable(collected); }
+    public int attempts() { return attempts; }
+    public double travel() { return travel; }
+    public long latest() { return latest; }
+    public boolean delivered() { return transfers.size() == trial.attempt().quantity(); }
+
+    public DeliveryProgress.Recovered projection(long settled, Reason reason) {
+        if (settled < latest || settled > trial.activation().cutoff() || delivered() != (reason == Reason.NONE)
+            || pending != null && reason != Reason.STORAGE_UNAVAILABLE && reason != Reason.INTERRUPTED
+                && settled < trial.workEnd()) {
+            throw new IllegalArgumentException("unbound learned settlement");
+        }
+        var receipts = new ArrayList<UUID>();
+        for (var transfer : transfers) {
+            var pickup = transfer.ticket().pickup().ticket();
+            pickup.origin().change().orElseThrow().drops().forEach(drop -> receipts.add(drop.entity()));
+            receipts.add(pickup.operation());
+            receipts.add(transfer.ticket().operation());
+        }
+        var clock = new DeliveryProgress.LiveBoundary(activeObservation, settled);
+        return new DeliveryProgress.Recovered(trial.attempt().grant().actor(), trial.activation().cutoff(),
+            trial.attempt().quantity(), transfers.size(), receipts, Optional.of(clock));
+    }
+
+    private boolean ready(long observed) {
+        return !delivered() && pending == null && stopped == null && observed >= latest && observed < trial.workEnd();
+    }
+
+    public boolean permits(Action action) {
+        if (!ready(action.observed()) || !(next() instanceof OrderedCursor.Command node)
+            || node.ordinal() != action.ordinal() || node.operation() != action.operation()
+            || identities.contains(action.identity()) || effect(action.operation()) && attempts >= MAX_ACTIONS) {
+            return false;
+        }
+        return switch (action.operation()) {
+            case OBSERVE -> harvested == null && collected == null;
+            case WALK_SOURCE -> permitsMotion(action) && harvested == null && collected == null
+                && (selected == null || selected.point().equals(action.motion().orElseThrow().target().approach()));
+            case WALK_DESTINATION -> permitsMotion(action) && collected != null;
+            case HARVEST -> observedRipe && selected != null && selected.point().equals(reachedSource)
+                && harvested == null && collected == null && !harvestedCells.contains(selected.point());
+            case PICKUP -> harvested != null && collected == null;
+            case INVENTORY -> collected != null;
+            case TRANSFER -> reachedDestination && collected != null && inventoried;
+        };
+    }
+
+    private boolean permitsMotion(Action action) {
+        var intent = action.motion().orElseThrow();
+        return intent.window().equals(trial.activation()) && intent.precedingAttempts() == attempts
+            && Double.compare(intent.previousTravel(), travel) == 0;
+    }
+
+    private static boolean effect(Operation operation) {
+        return operation != Operation.OBSERVE && operation != Operation.INVENTORY;
+    }
+
+    public void arm(Action action) {
+        if (!permits(action)) throw new IllegalArgumentException("ordered action refused");
+        identities.add(action.identity());
+        if (effect(action.operation())) attempts++;
+        latest = activeObservation = action.observed();
+        pending = action;
+    }
+
+    public boolean permits(Result result) {
+        if (pending == null || !pending.equals(result.action()) || result.observed() < latest
+            || result.observed() > trial.activation().cutoff()) {
+            return false;
+        }
+        var evidence = result.evidence();
+        if (evidence instanceof Stopped) return true;
+        return switch (pending.operation()) {
+            case OBSERVE -> evidence instanceof Crop crop && valid(crop.source());
+            case WALK_SOURCE, WALK_DESTINATION -> evidence instanceof Motion motion
+                && motion.report().intent().equals(pending.motion().orElseThrow())
+                && (motion.report().samples().isEmpty() || motion.report().samples().getLast().tick() <= result.observed());
+            case HARVEST -> evidence instanceof Harvest harvest && valid(harvest, result.observed());
+            case PICKUP -> evidence instanceof Pickup pickup && valid(pickup, result.observed());
+            case INVENTORY -> evidence instanceof Inventory read && collected.change().orElseThrow().after().equals(read.actor())
+                && read.revision() >= collected.ticket().origin().change().orElseThrow().revision();
+            case TRANSFER -> evidence instanceof Transfer transfer && valid(transfer, result.observed());
+        };
+    }
+
+    private boolean valid(Source source) {
+        var grant = trial.attempt().grant();
+        return source != null && Cells.inside(grant, source.point()) && source.state().block().equals(grant.crop())
+            && !harvestedCells.contains(source.point()) && (reachedSource == null || reachedSource.equals(source.point()))
+            && (selected == null || selected.point().equals(source.point()));
+    }
+
+    private boolean valid(Harvest measurement, long observed) {
+        var report = measurement.report();
+        var ticket = report.ticket();
+        var attempt = trial.attempt();
+        var cell = ticket.grant();
+        boolean matches = ticket.collecting() && ticket.scope().equals(attempt.scope()) && ticket.run().equals(attempt.run())
+            && ticket.trace().equals(attempt.trace()) && ticket.epoch() == attempt.epoch() && ticket.generation() == attempt.generation()
+            && ticket.deadline() == trial.activation().cutoff() && cell.first().equals(selected.point())
+            && sameFields(cell, attempt.grant());
+        if (!matches) return false;
+        return report.change().map(change -> change.tick() >= pending.observed() && change.tick() <= observed
+            && change.before().equals(selected.state()) && change.revision() >= selected.revision()
+            && change.drops().stream().noneMatch(drop -> identities.contains(drop.entity()))).orElse(true);
+    }
+
+    private static boolean sameFields(Tasks.Grant cell, Tasks.Grant source) {
+        return cell.equals(new Tasks.Grant(source.world(), source.principal(), source.actor(), source.dimension(),
+            source.key(), source.crop(), source.item(), source.source(), cell.first(), 1, 1, source.destination(), source.target()));
+    }
+
+    private boolean valid(Pickup measurement, long observed) {
+        var report = measurement.report();
+        return report.ticket().origin().equals(harvested) && report.ticket().operation().equals(pending.identity())
+            && report.change().map(change -> change.tick() >= pending.observed() && change.tick() <= observed).orElse(true);
+    }
+
+    private boolean valid(Transfer measurement, long observed) {
+        var report = measurement.report();
+        return report.ticket().pickup().equals(collected) && report.ticket().operation().equals(pending.identity())
+            && report.change().map(change -> change.tick() >= pending.observed() && change.tick() <= observed).orElse(true);
+    }
+
+    public boolean permits(Condition condition) {
+        if (!ready(condition.observed()) || !(next() instanceof OrderedCursor.Condition next)
+            || next.ordinal() != condition.ordinal() || next.guard().condition() != condition.fact()) return false;
+        return condition.space().map(proof -> matches(proof.request(), condition.observed())).orElse(true);
+    }
+
+    private boolean matches(Read read, long observed) {
+        var attempt = trial.attempt();
+        Context now = read.context();
+        return read.grant().equals(attempt.grant()) && read.quantity() == attempt.quantity()
+            && now.scope().equals(attempt.scope()) && now.run().equals(attempt.run()) && now.epoch() == attempt.epoch()
+            && now.generation() == attempt.generation() && now.tick() == observed
+            && now.deadline() == trial.activation().cutoff() && now.budget().start() == trial.activation().entry()
+            && now.budget().reserve() == Learning.SETTLEMENT_RESERVE;
+    }
+
+    public void observe(Condition condition) {
+        if (!permits(condition)) throw new IllegalArgumentException("ordered condition refused");
+        boolean holds = switch (condition.fact()) {
+            case MATURE -> observedRipe;
+            case HOLDING -> inventoried && collected != null;
+            case SPACE -> condition.space().orElseThrow().space() > 0;
+        };
+        latest = activeObservation = condition.observed();
+        cursor.observe((OrderedCursor.Condition) next(), holds);
+    }
+
+    public void accept(Result result) {
+        if (!permits(result)) throw new IllegalArgumentException("ordered result refused");
+        latest = result.observed();
+        if (latest < trial.workEnd()) activeObservation = latest;
+        pending = null;
+        switch (result.evidence()) {
+            case Crop crop -> {
+                selected = crop.source();
+                observedRipe = true;
+            }
+            case Motion motion -> moved(motion.report());
+            case Harvest harvest -> harvested(harvest.report());
+            case Pickup pickup -> collected(pickup.report());
+            case Inventory observation -> inventoried = true;
+            case Transfer transfer -> transferred(transfer.report());
+            case Stopped stop -> stopped = stop;
+        }
+        if (stopped == null) cursor.complete((OrderedCursor.Command) next());
+    }
+
+    private void moved(Learned.Report report) {
+        travel += report.travel();
+        if (report.outcome() != cc.execution.movement.Contract.Outcome.ARRIVED) {
+            fail(report.outcome() == cc.execution.movement.Contract.Outcome.UNCERTAIN);
+            return;
+        }
+        var target = report.intent().target();
+        reachedDestination = target.purpose() == Learned.Purpose.DESTINATION;
+        reachedSource = reachedDestination ? null : target.approach();
+    }
+
+    private void harvested(cc.execution.harvest.Contract.Report report) {
+        report.change().ifPresent(change -> {
+            harvestedCells.add(report.ticket().grant().first());
+            change.drops().forEach(drop -> identities.add(drop.entity()));
+        });
+        if (report.outcome() != cc.execution.harvest.Contract.Outcome.HARVESTED) {
+            fail(report.outcome() == cc.execution.harvest.Contract.Outcome.UNCERTAIN);
+            return;
+        }
+        harvested = report;
+        observedRipe = false;
+    }
+
+    private void collected(cc.execution.pickup.Contract.Report report) {
+        if (report.held() != 1) {
+            fail(report.outcome() == cc.execution.pickup.Contract.Outcome.UNCERTAIN);
+            return;
+        }
+        collected = report;
+        inventoried = false;
+    }
+
+    private void transferred(TransferReport report) {
+        if (report.delivered() != 1) {
+            fail(report.outcome() == cc.execution.deposit.Contract.TransferOutcome.UNCERTAIN);
+            return;
+        }
+        transfers.add(report);
+        selected = null;
+        harvested = null;
+        collected = null;
+        inventoried = false;
+    }
+
+    private void fail(boolean uncertain) {
+        stopped = new Stopped(Reason.ACTION_FAILED, uncertain);
+    }
+}

@@ -1,5 +1,6 @@
 package cc;
 
+import cc.contract.LearnedTrial;
 import cc.execution.movement.Learned;
 import cc.contract.Ports.Player;
 import cc.contract.Tasks;
@@ -121,6 +122,22 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
             return FabricMovement.bindLearned(current, confirmed, tick, () ->
                 currentClaim.getAsBoolean() && subject.equals(players.get(link)) && link.isAcceptingMessages() && link.getPlayer() == current
                     && current.connection == link && current.getUUID().equals(subject.principal()));
+        }
+        return Optional.empty();
+    }
+
+    @Override public Optional<LearnedTrial.Inventory> learnedInventory(
+            Tasks.Read read, BooleanSupplier currentClaim) {
+        var subject = read.subject();
+        if (!subject.world().equals(world)) return Optional.empty();
+        for (var entry : players.entrySet()) {
+            if (!entry.getValue().equals(subject)) continue;
+            var link = entry.getKey();
+            var current = link.getPlayer();
+            return FabricInventoryRead.learned(current, read, () ->
+                currentClaim.getAsBoolean() && subject.equals(players.get(link)) && link.isAcceptingMessages()
+                    && link.getPlayer() == current && current.connection == link
+                    && current.getUUID().equals(subject.principal()));
         }
         return Optional.empty();
     }

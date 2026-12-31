@@ -244,7 +244,9 @@ public final class Composition {
         }
     }
     static final class Graph {
-        final cc.coordination.directassignment.Contract leases=new cc.coordination.directassignment.Real();
+        private final cc.coordination.directassignment.Real assignments = new cc.coordination.directassignment.Real();
+        final cc.coordination.directassignment.Contract leases = assignments;
+        final cc.contract.Learning.Coordinator learnedLeases = assignments;
         Optional<cc.execution.movement.Contract.Navigator> motion(Context now,Cells.Proof proof,
                 cc.execution.movement.Contract.Ticket ticket,FileStore files,World world){
             var claim=proof.claim();

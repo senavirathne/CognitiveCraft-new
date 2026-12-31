@@ -1,6 +1,7 @@
 package cc.execution.movement;
 
 import cc.contract.Cells;
+import cc.contract.LearnedTrial;
 import cc.contract.Learning;
 import cc.contract.Tasks;
 import cc.contract.Tasks.Point;
@@ -81,6 +82,7 @@ public final class Learned {
     public interface NativeWorld extends Learning.NativeWorld {
         Optional<Target> destinationApproach(Tasks.Read read);
         Optional<Navigator> learnedNavigation(Confirmation confirmed, long tick, BooleanSupplier current);
+        Optional<LearnedTrial.Inventory> learnedInventory(Tasks.Read read, BooleanSupplier current);
     }
 
     public record Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped) {
