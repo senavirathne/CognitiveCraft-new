@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "cc.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "server": ["PathArrivalMixin"],
+  "injectors": {"defaultRequire": 1}
+}

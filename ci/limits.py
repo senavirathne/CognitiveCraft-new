@@ -597,6 +597,14 @@ def task_registry(root):
         'core/src/main/java/cc/contract/LearnedExecution.java',
         'core/src/main/java/cc/contract/LearnedWork.java',
     ))
+    if inventory != json.loads(subprocess.check_output(
+            ['git','show','918343cbb14bfeecdf3a2fbc07c86537546cec5e:ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong native final waypoint predecessor source inventory')
+    inventory['implementation'].extend((
+        'fabric/src/main/java/cc/FabricPathArrival.java',
+        'fabric/src/main/java/cc/mixin/PathArrivalMixin.java',
+        'fabric/src/main/resources/cognitivecraft.mixins.json',
+    ))
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')

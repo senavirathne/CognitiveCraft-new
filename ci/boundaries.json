@@ -137,7 +137,10 @@
     "core/src/main/java/cc/knowledge/artifactstore/LearnedCatalog.java",
     "core/src/main/java/cc/execution/deposit/LearnedDeposit.java",
     "core/src/main/java/cc/contract/LearnedExecution.java",
-    "core/src/main/java/cc/contract/LearnedWork.java"
+    "core/src/main/java/cc/contract/LearnedWork.java",
+    "fabric/src/main/java/cc/FabricPathArrival.java",
+    "fabric/src/main/java/cc/mixin/PathArrivalMixin.java",
+    "fabric/src/main/resources/cognitivecraft.mixins.json"
   ],
   "setup": [
     "AGENTS.md",

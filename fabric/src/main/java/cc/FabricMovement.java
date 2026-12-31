@@ -4,6 +4,7 @@ import java.util.*;
 import java.util.function.BooleanSupplier;
 import cc.contract.Cells;
 import cc.contract.Tasks;
+import cc.execution.deposit.LearnedDeposit;
 import cc.execution.movement.Contract.*;
 import cc.execution.movement.Learned;
 import net.minecraft.core.BlockPos;
@@ -23,18 +24,21 @@ final class FabricMovement implements Learned.ManagedNavigator {
     private final BooleanSupplier targetCurrent;
     private final BlockPos target;
     private final boolean coordinateNativePath;
+    private final Optional<Tasks.Point> effectDestination;
     private Path owned;
     private Path reservation;
     private boolean stopped;
 
     private FabricMovement(ServerPlayer player, Villager actor, BlockPos target,
-                           BooleanSupplier connected, BooleanSupplier targetCurrent, boolean coordinateNativePath) {
+                           BooleanSupplier connected, BooleanSupplier targetCurrent, boolean coordinateNativePath,
+                           Optional<Tasks.Point> effectDestination) {
         this.player = player;
         this.actor = actor;
         this.target = target;
         this.connected = connected;
         this.targetCurrent = targetCurrent;
         this.coordinateNativePath = coordinateNativePath;
+        this.effectDestination = effectDestination;
     }
 
     static Optional<Navigator> bind(ServerPlayer player,Ticket ticket,Cells.Sample sample,BooleanSupplier connected){
@@ -43,7 +47,7 @@ final class FabricMovement implements Learned.ManagedNavigator {
             !sample.point().equals(g.first()) || sample.revision()!=player.level().getLevelData().getGameTime() ||
             !(player.level().getEntity(g.actor()) instanceof Villager actor))return Optional.empty();
         var result = new FabricMovement(player, actor, block(sample.point()), connected, () ->
-            sourceCurrent(player, sample.read(), sample.point(), sample.state()), false);
+            sourceCurrent(player, sample.read(), sample.point(), sample.state()), false, Optional.empty());
         return result.permitted()?Optional.of(result):Optional.empty();
     }
 
@@ -89,7 +93,8 @@ final class FabricMovement implements Learned.ManagedNavigator {
             current = () -> walkableApproach(player, at) && player.mayInteract(level, chest)
                 && FabricInventoryRead.loadedChest(player, chest).orElse(null) == destination;
         }
-        var result = new FabricMovement(player, actor, at, connected, current, true);
+        var effectDestination = intent.effectReach() ? Optional.of(read.grant().target()) : Optional.<Tasks.Point>empty();
+        var result = new FabricMovement(player, actor, at, connected, current, true, effectDestination);
         return result.permitted() ? Optional.of(result) : Optional.empty();
     }
 
@@ -165,6 +170,8 @@ final class FabricMovement implements Learned.ManagedNavigator {
             reservation = path;
         }
         owned=path;
+        effectDestination.ifPresent(destination -> FabricPathArrival.of(path).cc$requireArrival(() ->
+            !holdsNativePath() || LearnedDeposit.inReach(destination, actor.getX(), actor.getY(), actor.getZ())));
         if(navigation.moveTo(path,.65) && navigation.getPath()==owned && allowed(owned))return true;
         // Once submitted, even a failed acknowledgement needs a single owned stop and a fence.
         throw new IllegalStateException("unconfirmed navigation");
@@ -221,6 +228,7 @@ final class FabricMovement implements Learned.ManagedNavigator {
     }
 
     @Override public void release() {
+        if (owned != null && effectDestination.isPresent()) FabricPathArrival.of(owned).cc$releaseArrival();
         if (reservation != null) {
             releaseNativePath(actor.getBrain(), reservation);
             reservation = null;
