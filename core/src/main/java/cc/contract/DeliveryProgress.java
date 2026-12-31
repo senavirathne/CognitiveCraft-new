@@ -1,0 +1,70 @@
+package cc.contract;
+
+import cc.contract.Lookup.Body;
+import cc.contract.Tasks.Grant;
+import cc.contract.Tasks.Point;
+import cc.contract.Types.Mode;
+import cc.contract.Types.Scope;
+import cc.execution.deposit.Contract.TransferReport;
+import cc.execution.harvest.Contract.Ticket;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+/** The verified first receipt and next source reservation for a bounded task. */
+public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Optional<Continuation> following) {
+    public DeliveryProgress {
+        Objects.requireNonNull(demand);
+        Objects.requireNonNull(first);
+        Objects.requireNonNull(following);
+        if (first.isPresent()) {
+            var report = first.get();
+            if (report.delivered() != 1 || !demand.firstTicket().equals(report.ticket().pickup().ticket().origin().ticket()))
+                throw new IllegalArgumentException("unbound first delivery");
+        }
+        if (following.isPresent()) {
+            var reservation = following.get();
+            if (first.isEmpty() || !demand.equals(reservation.demand())
+                    || !Cells.inside(demand.grant(), reservation.source())
+                    || demand.grant().first().equals(reservation.source())
+                    || reservation.operation().equals(demand.run()) || reservation.operation().equals(demand.trace()))
+                throw new IllegalArgumentException("unbound later source");
+        }
+    }
+
+    public int confirmed(){return first.isPresent()?1:0;}
+    public int remaining(){return demand.quantity()-confirmed();}
+    public int sequence(){return following.isPresent()?3:1+confirmed();}
+
+    public record Demand(Scope scope, UUID run, UUID trace, long epoch, long generation, long deadline,
+                         Grant grant, String pin, int quantity) {
+        public Demand {
+            Objects.requireNonNull(scope);
+            Objects.requireNonNull(run);
+            Objects.requireNonNull(trace);
+            Objects.requireNonNull(grant);
+            var body = new Body(grant.key(), 1, 1, "REPEAT quantity", List.of(Cells.Program.depositPin(grant.key())));
+            if (scope.mode() != Mode.PRODUCTION || !scope.world().equals(grant.world())
+                    || !scope.principal().equals(grant.principal()) || epoch < 0 || generation < 1 || deadline < 400
+                    || quantity < 2 || quantity > 8 || quantity > grant.width()*grant.depth()
+                    || Cells.inside(grant, grant.target()) || !Cells.digest(body).equals(pin))
+                throw new IllegalArgumentException("unbound delivery demand");
+        }
+
+        public Ticket firstTicket(){
+            var source = new Grant(grant.world(), grant.principal(), grant.actor(), grant.dimension(), grant.key(),
+                grant.crop(), grant.item(), grant.source(), grant.first(), 1, 1, grant.destination(), grant.target());
+            return new Ticket(scope, run, trace, epoch, generation, deadline, source, Cells.Program.depositPin(grant.key()));
+        }
+    }
+
+    /** A durable source reservation. Native eligibility is checked on the effect turn. */
+    public record Continuation(Demand demand, Point source, UUID operation) {
+        public Continuation {
+            Objects.requireNonNull(demand);
+            Objects.requireNonNull(source);
+            Objects.requireNonNull(operation);
+        }
+    }
+}
