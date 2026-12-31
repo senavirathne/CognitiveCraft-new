@@ -173,10 +173,15 @@ public final class Types {
                 throw new IllegalArgumentException("unrelated deposit");
             Objects.requireNonNull(harvest);stages=List.copyOf(stages);Objects.requireNonNull(reply);
             Objects.requireNonNull(delivery);
-            if(delivery.isPresent() && (phase!=Phase.CLOSED && phase!=Phase.FENCED ||
-                    terminal.isEmpty() || remaining!=0 || !stages.isEmpty() || reply.isPresent() ||
-                    motion.isPresent() || harvest.isPresent() || pickup.isPresent() || deposit.isPresent()))
-                throw new IllegalArgumentException("mixed recovered delivery");
+            if(delivery.isPresent()){
+                var result=delivery.get();
+                var clock=result.live();
+                long expected=clock.map(time->result.deadline()-time.settledTick()).orElse(0L);
+                if(phase!=Phase.CLOSED && phase!=Phase.FENCED || terminal.isEmpty() ||
+                    remaining!=expected || stages.size()!=(clock.isPresent()?5:0) || reply.isPresent() ||
+                    motion.isPresent() || harvest.isPresent() || pickup.isPresent() || deposit.isPresent())
+                    throw new IllegalArgumentException("mixed delivery settlement");
+            }
         }
         public Status(UUID run,UUID trace,Phase phase,List<Stage> stages,long remaining,
                       Optional<Terminal> terminal,String message){

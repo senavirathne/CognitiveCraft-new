@@ -3,7 +3,10 @@ package cc.contract;
 import cc.contract.Lookup.Body;
 import cc.contract.Tasks.Grant;
 import cc.contract.Tasks.Point;
+import cc.contract.Types.Binding;
+import cc.contract.Types.Component;
 import cc.contract.Types.Mode;
+import cc.contract.Types.Stage;
 import cc.contract.Types.Scope;
 import cc.execution.deposit.Contract.TransferReport;
 import cc.execution.deposit.Contract.TransferTicket;
@@ -16,7 +19,12 @@ import java.util.UUID;
 
 /** Verified receipts and ordered reservations of the same bounded delivery. */
 public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Optional<Continuation> following,
-                               Optional<Later> later) {
+                               Optional<Later> later, List<Stage> route) {
+    public DeliveryProgress(Demand demand, Optional<TransferReport> first, Optional<Continuation> following,
+                            Optional<Later> later) {
+        this(demand, first, following, later, List.of());
+    }
+
     public DeliveryProgress(Demand demand, Optional<TransferReport> first, Optional<Continuation> following) {
         this(demand, first, following, Optional.empty());
     }
@@ -26,6 +34,8 @@ public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Op
         Objects.requireNonNull(first);
         Objects.requireNonNull(following);
         Objects.requireNonNull(later);
+        route = List.copyOf(route);
+        if (!route.isEmpty()) validateRoute(demand, route);
         if (first.isPresent()) {
             var report = first.get();
             if (report.delivered() != 1 || !demand.firstTicket().equals(report.ticket().pickup().ticket().origin().ticket()))
@@ -44,6 +54,27 @@ public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Op
             if (following.filter(leg.reservation()::equals).isEmpty() ||
                 leg.pickup().origin().change().orElseThrow().tick() <= first.orElseThrow().change().orElseThrow().tick())
                 throw new IllegalArgumentException("unbound later harvest");
+        }
+    }
+
+    private static void validateRoute(Demand demand,List<Stage> route) {
+        var owners = List.of(Component.Domain, Component.Knowledge, Component.Resolver, Component.Research,
+            Component.Execution);
+        if (route.size() != owners.size()) throw new IllegalArgumentException("incomplete live delivery route");
+        var previous = demand.trace();
+        var seen = new HashSet<UUID>();
+        seen.add(previous);
+        long elapsed = 0;
+        for (int position = 0; position < owners.size(); position++) {
+            var stage = route.get(position);
+            if (stage.owner() != owners.get(position) || stage.binding() != Binding.REAL ||
+                stage.sequence() != position + 1 || stage.version() != 2 || stage.previewOnly() ||
+                !"command".equals(stage.code()) || stage.evidence() == null || stage.output() == null ||
+                !previous.equals(stage.predecessor()) || !seen.add(stage.output()) ||
+                stage.ticks() < elapsed || stage.ticks() >= 280)
+                throw new IllegalArgumentException("unbound live delivery route");
+            previous = stage.output();
+            elapsed = stage.ticks();
         }
     }
 
@@ -112,11 +143,27 @@ public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Op
         }
     }
 
-    /** Private terminal facts derived by the store from an interrupted or completed prefix. */
-    public record Recovered(UUID actor, long deadline, int requested, int confirmed, List<UUID> receipts) {
+    /** The original clock gives physical observations and settlement distinct positions. */
+    public record LiveBoundary(long observedTick, long settledTick) {
+        public LiveBoundary {
+            if (observedTick < 0 || settledTick < observedTick)
+                throw new IllegalArgumentException("invalid live delivery time");
+        }
+    }
+
+    /** Private terminal facts derived from a verified prefix. Historic closures have no live boundary. */
+    public record Recovered(UUID actor, long deadline, int requested, int confirmed, List<UUID> receipts,
+                            Optional<LiveBoundary> live) {
+        public Recovered(UUID actor,long deadline,int requested,int confirmed,List<UUID> receipts) {
+            this(actor, deadline, requested, confirmed, receipts, Optional.empty());
+        }
         public Recovered {
             Objects.requireNonNull(actor);
             receipts = List.copyOf(receipts);
+            Objects.requireNonNull(live);
+            if (live.filter(time -> time.observedTick() < deadline - 400 || time.observedTick() >= deadline - 120 ||
+                    time.settledTick() > deadline).isPresent())
+                throw new IllegalArgumentException("live settlement outside the original window");
             if (deadline < 400 || requested < 2 || requested > 8 || confirmed < 0 || confirmed > requested ||
                 receipts.size() < confirmed || new HashSet<>(receipts).size() != receipts.size())
                 throw new IllegalArgumentException("invalid recovered delivery");
