@@ -23,13 +23,41 @@ import static cc.execution.movement.Contract.*;
 public final class Learned {
     private static final double PICKUP_APPROACH = .20;
     private static final double PICKUP_REST = .25;
+    private static final double PAIRED_PICKUP_APPROACH = .08;
+    private static final double PAIRED_PICKUP_REST = .10;
 
     public enum Purpose { SOURCE, DESTINATION }
 
-    public record AdjacentCrop(Point point, Cells.State state) {
+    /** A measured stance inside the physical pickup reach of both source cells. */
+    public enum PickupStance {
+        CENTERED(0), TOWARD_FIRST(-.4375), TOWARD_SECOND(.4375);
+
+        private final double offset;
+
+        PickupStance(double offset) { this.offset = offset; }
+
+        public PickupStance reversed() {
+            return switch (this) {
+                case CENTERED -> CENTERED;
+                case TOWARD_FIRST -> TOWARD_SECOND;
+                case TOWARD_SECOND -> TOWARD_FIRST;
+            };
+        }
+    }
+
+    public record AdjacentCrop(Point point, Cells.State state, Optional<PickupStance> pickupStance) {
+        public AdjacentCrop(Point point, Cells.State state) {
+            this(point, state, Optional.empty());
+        }
+
         public AdjacentCrop {
             Objects.requireNonNull(point);
             Objects.requireNonNull(state);
+            Objects.requireNonNull(pickupStance);
+        }
+
+        private double stanceFraction() {
+            return .5 + pickupStance.map(stance -> stance.offset).orElse(0.0);
         }
     }
 
@@ -55,12 +83,18 @@ public final class Learned {
                 + Math.abs((long) first.z() - second.z()) == 1;
         }
 
+        public Optional<PickupStance> pickupStance() {
+            return adjacentCrop.flatMap(AdjacentCrop::pickupStance);
+        }
+
         public double standingX() {
-            return approach.x() + .5 + adjacentCrop.map(other -> (other.point().x() - approach.x()) * .5).orElse(0.0);
+            return approach.x() + .5 + adjacentCrop
+                .map(other -> (other.point().x() - approach.x()) * other.stanceFraction()).orElse(0.0);
         }
 
         public double standingZ() {
-            return approach.z() + .5 + adjacentCrop.map(other -> (other.point().z() - approach.z()) * .5).orElse(0.0);
+            return approach.z() + .5 + adjacentCrop
+                .map(other -> (other.point().z() - approach.z()) * other.stanceFraction()).orElse(0.0);
         }
 
         boolean belongsTo(Tasks.Grant grant) {
@@ -117,7 +151,8 @@ public final class Learned {
         private boolean alreadyInReach(Position at) {
             if (!at.reached(target.approach())) return false;
             if (target.purpose() == Purpose.SOURCE) {
-                return !effectReach || sourceOffset(at) <= PICKUP_APPROACH;
+                double approach = target.pickupStance().isPresent() ? PAIRED_PICKUP_APPROACH : PICKUP_APPROACH;
+                return !effectReach || sourceOffset(at) <= approach;
             }
             return LearnedDeposit.inReach(read.grant().target(), at.x(), at.y(), at.z());
         }
@@ -127,7 +162,8 @@ public final class Learned {
         }
 
         public boolean settled(Position at) {
-            return sourceBraking ? at.reached(target.approach()) && sourceOffset(at) <= PICKUP_REST : reached(at);
+            double rest = target.pickupStance().isPresent() ? PAIRED_PICKUP_REST : PICKUP_REST;
+            return sourceBraking ? at.reached(target.approach()) && sourceOffset(at) <= rest : reached(at);
         }
 
         private double sourceOffset(Position at) {
@@ -175,6 +211,14 @@ public final class Learned {
         default Optional<BatchRoute.Evidence> batchEvidence(Tasks.Read read, Scan field) {
             return Optional.empty();
         }
+        default Optional<BatchRoute.Evidence> batchEvidence(Tasks.Read read, Scan field, boolean checkedStances) {
+            var available = batchEvidence(read, field);
+            if (!checkedStances) return available;
+            return available.map(evidence -> new BatchRoute.Evidence(evidence.field(), evidence.actorSpace(),
+                evidence.sources().stream().filter(target -> target.adjacentCrop().isEmpty()
+                    || target.pickupStance().isPresent()).toList()));
+        }
+
         default java.util.Map<BatchRoute.Leg, BatchRoute.MotionEstimate> batchMotionEstimates(
                 BatchRoute.Evidence evidence, Target destination) {
             return java.util.Map.of();

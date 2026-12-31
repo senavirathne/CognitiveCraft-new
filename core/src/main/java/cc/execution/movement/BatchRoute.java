@@ -38,9 +38,12 @@ public final class BatchRoute {
         public Evidence withBothSourceApproaches() {
             var directed = new LinkedHashSet<>(sources);
             for (var source : sources) {
-                source.adjacentCrop().ifPresent(next -> directed.add(new Learned.Target(
-                    Learned.Purpose.SOURCE, next.point(), source.revision(), Optional.of(next.state()),
-                    Optional.of(new Learned.AdjacentCrop(source.approach(), source.crop().orElseThrow())))));
+                source.adjacentCrop().ifPresent(next -> {
+                    var other = new Learned.AdjacentCrop(source.approach(), source.crop().orElseThrow(),
+                        next.pickupStance().map(Learned.PickupStance::reversed));
+                    directed.add(new Learned.Target(Learned.Purpose.SOURCE, next.point(), source.revision(),
+                        Optional.of(next.state()), Optional.of(other)));
+                });
             }
             return new Evidence(field, actorSpace, List.copyOf(directed));
         }
@@ -108,6 +111,7 @@ public final class BatchRoute {
             var budget = context.budget();
             if (request.quantity() != 2 || origin.tick() != context.tick()
                 || source.purpose() != Learned.Purpose.SOURCE || source.adjacentCrop().isEmpty()
+                || source.pickupStance().isPresent()
                 || destination.purpose() != Learned.Purpose.DESTINATION || source.revision() != destination.revision()
                 || !source.belongsTo(grant) || !destination.belongsTo(grant)
                 || actorRoom < 2 || destinationRoom < 2 || instructions < 1 || instructions > MAX_INSTRUCTIONS

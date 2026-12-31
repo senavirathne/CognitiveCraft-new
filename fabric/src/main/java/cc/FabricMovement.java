@@ -16,6 +16,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.ai.Brain;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.npc.villager.Villager;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.phys.Vec3;
 
@@ -23,6 +24,8 @@ import net.minecraft.world.phys.Vec3;
 final class FabricMovement implements Learned.ManagedNavigator {
     private static final long PATH_MEMORY_TICKS = 40 + 20;
     private static final double SOURCE_FINAL_SPEED = .35;
+    private static final double PICKUP_STANCE_BRAKING_DISTANCE = .32;
+    private static final double PICKUP_STANCE_FINAL_SPEED = .16;
     private static final int MAX_ROUTE_TARGETS = 8 * (1 + 4);
     private final ServerPlayer player;
     private final Villager actor;
@@ -80,6 +83,11 @@ final class FabricMovement implements Learned.ManagedNavigator {
 
     static Optional<BatchRoute.Evidence> batchEvidence(ServerPlayer player, Tasks.Read read, Scan field,
                                                        BooleanSupplier connected) {
+        return batchEvidence(player, read, field, false, connected);
+    }
+
+    static Optional<BatchRoute.Evidence> batchEvidence(ServerPlayer player, Tasks.Read read, Scan field,
+                                                       boolean checkedStances, BooleanSupplier connected) {
         var actor = nativeActor(player, read, connected).orElse(null);
         if (actor == null || field.request() != read || FabricWorld.sources(player, read, true).filter(field::equals).isEmpty()) {
             return Optional.empty();
@@ -98,7 +106,10 @@ final class FabricMovement implements Learned.ManagedNavigator {
                 if (first.y() != second.y() || Math.abs(first.x() - second.x()) + Math.abs(first.z() - second.z()) != 1) {
                     continue;
                 }
-                var other = new Learned.AdjacentCrop(second, field.cells().get(second).orElseThrow());
+                var stance = checkedStances ? pairedPickupStance(player, first, second)
+                    : Optional.<Learned.PickupStance>empty();
+                if (checkedStances && stance.isEmpty()) continue;
+                var other = new Learned.AdjacentCrop(second, field.cells().get(second).orElseThrow(), stance);
                 var pair = new Learned.Target(Learned.Purpose.SOURCE, first, field.revision(), field.cells().get(first),
                     Optional.of(other));
                 if (standingFooting(player, actor, pair)) sources.add(pair);
@@ -240,7 +251,41 @@ final class FabricMovement implements Learned.ManagedNavigator {
         var scan = FabricWorld.sources(player, read, true).orElse(null);
         if (scan == null || !target.crop().equals(scan.cells().get(target.approach()))
             || !Optional.of(second.state()).equals(scan.cells().get(second.point()))) return false;
-        return standingFooting(player, actor, target);
+        return standingFooting(player, actor, target) && pickupStanceCurrent(player, target);
+    }
+
+    private static boolean pickupStanceCurrent(ServerPlayer player, Learned.Target target) {
+        var stance = target.pickupStance();
+        return stance.isEmpty()
+            || stance.equals(pairedPickupStance(player, target.approach(), target.adjacentCrop().orElseThrow().point()));
+    }
+
+    private static Optional<Learned.PickupStance> pairedPickupStance(ServerPlayer player, Tasks.Point first,
+                                                                    Tasks.Point second) {
+        var axis = first.x() < second.x() ? Direction.EAST : first.x() > second.x() ? Direction.WEST
+            : first.z() < second.z() ? Direction.SOUTH : Direction.NORTH;
+        boolean closedFirst = closesDropBoundary(player, block(first), axis.getOpposite());
+        boolean closedSecond = closesDropBoundary(player, block(second), axis);
+        if (closedFirst && closedSecond) return Optional.of(Learned.PickupStance.CENTERED);
+        if (closedFirst) return Optional.of(Learned.PickupStance.TOWARD_SECOND);
+        if (closedSecond) return Optional.of(Learned.PickupStance.TOWARD_FIRST);
+        return Optional.empty();
+    }
+
+    private static boolean closesDropBoundary(ServerPlayer player, BlockPos crop, Direction outward) {
+        var outside = crop.relative(outward);
+        var sideways = outward.getClockWise();
+        for (int across = -1; across <= 1; across++) {
+            var foot = outside.relative(sideways, across);
+            if (!closedDropCell(player, foot) || !closedDropCell(player, foot.above())) return false;
+        }
+        return true;
+    }
+
+    private static boolean closedDropCell(ServerPlayer player, BlockPos at) {
+        var level = player.level();
+        return FabricWorld.loaded(player, at) && player.mayInteract(level, at)
+            && Block.isShapeFullBlock(level.getBlockState(at).getCollisionShape(level, at));
     }
 
     private static boolean standingFooting(ServerPlayer player, Villager actor, Learned.Target target) {
@@ -347,7 +392,8 @@ final class FabricMovement implements Learned.ManagedNavigator {
                 if (!holdsNativePath() || !connected.getAsBoolean()) return true;
                 boolean reached = intent.reached(new Position(actor.level().getGameTime(),
                     actor.getX(), actor.getY(), actor.getZ()));
-                if (!reached && intent.sourceBraking() && navigation.getPath() == path) {
+                if (!reached && intent.sourceBraking() && intent.target().pickupStance().isEmpty()
+                    && navigation.getPath() == path) {
                     navigation.setSpeedModifier(SOURCE_FINAL_SPEED);
                 }
                 return reached;
@@ -356,8 +402,16 @@ final class FabricMovement implements Learned.ManagedNavigator {
             if (landing.adjacentCrop().isPresent()) {
                 var offset = new Vec3(landing.standingX() - (target.getX() + .5), 0,
                     landing.standingZ() - (target.getZ() + .5));
-                finalPath.cc$offsetFinalWaypoint(actor, offset, () -> navigation.getPath() == path
-                    && holdsNativePath() && connected.getAsBoolean());
+                finalPath.cc$offsetFinalWaypoint(actor, offset, () -> {
+                    if (navigation.getPath() != path || !holdsNativePath() || !connected.getAsBoolean()) return false;
+                    if (landing.pickupStance().isPresent()) {
+                        // The controller uses this waypoint before applying speed, outside the anchor's advance band.
+                        double remaining = Math.hypot(actor.getX() - landing.standingX(), actor.getZ() - landing.standingZ());
+                        if (remaining < PICKUP_STANCE_BRAKING_DISTANCE)
+                            navigation.setSpeedModifier(PICKUP_STANCE_FINAL_SPEED);
+                    }
+                    return true;
+                });
             }
         });
         if(navigation.moveTo(path,.65) && navigation.getPath()==owned && allowed(owned))return true;
@@ -413,7 +467,8 @@ final class FabricMovement implements Learned.ManagedNavigator {
 
     @Override public boolean arrivalHeld() {
         return actor.level() == player.level() && !actor.isRemoved() && actor.isAlive()
-            && actor.getNavigation().isDone() && holdsNativePath();
+            && actor.getNavigation().isDone() && holdsNativePath()
+            && effectArrival.map(intent -> pickupStanceCurrent(player, intent.target())).orElse(true);
     }
 
     @Override public long remainingArrivalTicks() {

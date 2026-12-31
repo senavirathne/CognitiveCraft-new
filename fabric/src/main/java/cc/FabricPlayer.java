@@ -132,13 +132,17 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
     }
 
     @Override public Optional<BatchRoute.Evidence> batchEvidence(Tasks.Read read, Scan field) {
+        return batchEvidence(read, field, false);
+    }
+
+    @Override public Optional<BatchRoute.Evidence> batchEvidence(Tasks.Read read, Scan field, boolean checkedStances) {
         var subject = read.subject();
         if (!subject.world().equals(world)) return Optional.empty();
         for (var entry : players.entrySet()) {
             if (!entry.getValue().equals(subject)) continue;
             var link = entry.getKey();
             var current = link.getPlayer();
-            return FabricMovement.batchEvidence(current, read, field, () ->
+            return FabricMovement.batchEvidence(current, read, field, checkedStances, () ->
                 subject.equals(players.get(link)) && link.isAcceptingMessages() && link.getPlayer() == current
                     && current.connection == link && current.getUUID().equals(subject.principal()));
         }

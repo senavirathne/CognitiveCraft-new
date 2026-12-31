@@ -2171,7 +2171,7 @@ final class Root implements App {
                     stop(Reason.STALE_OBSERVATION);
                     return;
                 }
-                var evidence = nativeWorld.batchEvidence(request, field).orElse(null);
+                var evidence = nativeWorld.batchEvidence(request, field, order.singleReturn()).orElse(null);
                 if (evidence == null || !working()) {
                     stop(Reason.STALE_OBSERVATION);
                     return;

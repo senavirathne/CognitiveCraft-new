@@ -36,6 +36,7 @@ final class LearnedTrialJournal {
     private static final int SINGLE_RETURN_VERSION = 2;
 
     private static final int FOLDED_READ_REPORT = 10;
+    private static final int CHECKED_STANCE_ARM = 11;
 
     private LearnedTrialJournal() {}
 
@@ -85,7 +86,8 @@ final class LearnedTrialJournal {
                     var move = arm.value().motion().orElse(null);
                     int part = 1;
                     if (move != null && move.effectReach()) {
-                        if (move.target().adjacentCrop().isPresent()) part = 8;
+                        if (move.target().pickupStance().isPresent()) part = CHECKED_STANCE_ARM;
+                        else if (move.target().adjacentCrop().isPresent()) part = 8;
                         else if (move.sourceBraking()) part = 6;
                         else part = move.target().purpose() == Learned.Purpose.SOURCE ? 5 : 4;
                     }
@@ -116,7 +118,7 @@ final class LearnedTrialJournal {
             }
             int part = in.readUnsignedByte();
             var result = switch (part) {
-                case 1, 4, 5, 6, 8 -> new Arm(readAction(in, execution, part));
+                case 1, 4, 5, 6, 8, CHECKED_STANCE_ARM -> new Arm(readAction(in, execution, part));
                 case 2, FOLDED_READ_REPORT -> {
                     var pending = state.pending().orElseThrow(() -> new IOException("unarmed learned report"));
                     if (!uuid(in).equals(pending.identity())) throw new IOException("unrelated learned report");
@@ -161,7 +163,7 @@ final class LearnedTrialJournal {
             var plan = route.plan();
             out.writeInt(plan.sources().size());
             for (var source : plan.sources()) {
-                out.writeByte(source.adjacentCrop().isPresent() ? 1 : 0);
+                out.writeByte(source.pickupStance().isPresent() ? 2 : source.adjacentCrop().isPresent() ? 1 : 0);
                 writeTarget(out, source);
             }
             writeTarget(out, plan.destination());
@@ -191,8 +193,8 @@ final class LearnedTrialJournal {
             var sources = new ArrayList<Learned.Target>(visits);
             for (int visit = 0; visit < visits; visit++) {
                 int shape = in.readUnsignedByte();
-                if (shape > 1) throw new IOException("single-return visit shape");
-                sources.add(readTarget(in, shape == 1));
+                if (shape > 2) throw new IOException("single-return visit shape");
+                sources.add(readTarget(in, shape != 0, shape == 2));
             }
             var destination = readTarget(in, false);
             var plan = new BatchRoute.Plan(sources, destination, in.readInt(), in.readInt(), in.readInt(),
@@ -236,12 +238,13 @@ final class LearnedTrialJournal {
         boolean effectReach = part != 1;
         if (in.readBoolean()) {
             var read = readRead(in, execution, observed);
-            var target = readTarget(in, part == 8);
+            boolean checkedStance = part == CHECKED_STANCE_ARM;
+            var target = readTarget(in, part == 8 || checkedStance, checkedStance);
             if (effectReach && target.purpose() != (part == 4 ? Learned.Purpose.DESTINATION : Learned.Purpose.SOURCE)) {
                 throw new IOException("mismatched learned reach target");
             }
             move = Optional.of(new Learned.Intent(execution.executionWindow(), read, target, identity, ordinal,
-                in.readInt(), in.readDouble(), effectReach, part == 6 || part == 8));
+                in.readInt(), in.readDouble(), effectReach, part == 6 || part == 8 || checkedStance));
         } else if (effectReach) throw new IOException("missing effect reach intent");
         return new LearnedTrial.Action(ordinal, operation, identity, observed, move);
     }
@@ -255,16 +258,27 @@ final class LearnedTrialJournal {
             var adjacent = target.adjacentCrop().orElseThrow();
             point(out, adjacent.point());
             state(out, adjacent.state());
+            if (adjacent.pickupStance().isPresent()) out.writeUTF(adjacent.pickupStance().orElseThrow().name());
         }
     }
 
     private static Learned.Target readTarget(DataInputStream in, boolean paired) throws IOException {
+        return readTarget(in, paired, false);
+    }
+
+    private static Learned.Target readTarget(DataInputStream in, boolean paired, boolean checkedStance) throws IOException {
         var purpose = Learned.Purpose.valueOf(in.readUTF());
         var approach = point(in);
         long revision = in.readLong();
         var crop = purpose == Learned.Purpose.SOURCE ? Optional.of(state(in)) : Optional.<Cells.State>empty();
-        var adjacent = paired ? Optional.of(new Learned.AdjacentCrop(point(in), state(in)))
-            : Optional.<Learned.AdjacentCrop>empty();
+        Optional<Learned.AdjacentCrop> adjacent = Optional.empty();
+        if (paired) {
+            var second = point(in);
+            var cropAtSecond = state(in);
+            var stance = checkedStance ? Optional.of(Learned.PickupStance.valueOf(in.readUTF()))
+                : Optional.<Learned.PickupStance>empty();
+            adjacent = Optional.of(new Learned.AdjacentCrop(second, cropAtSecond, stance));
+        }
         return new Learned.Target(purpose, approach, revision, crop, adjacent);
     }
 
