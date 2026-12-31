@@ -113,14 +113,23 @@ public final class Learned {
     }
 
     public record Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped,
-                         boolean alreadyPresent) {
+                         boolean alreadyPresent, boolean reachedWhileBraking) {
         public Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped) {
-            this(intent, outcome, samples, workSamples, stopped, false);
+            this(intent, outcome, samples, workSamples, stopped, false, false);
+        }
+
+        public Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped,
+                      boolean alreadyPresent) {
+            this(intent, outcome, samples, workSamples, stopped, alreadyPresent, false);
         }
 
         public Report {
             Objects.requireNonNull(outcome);
             samples = List.copyOf(samples);
+            if (reachedWhileBraking && (alreadyPresent || !intent.effectReach() || !stopped
+                || samples.isEmpty() || outcome != Outcome.ARRIVED)) {
+                throw new IllegalArgumentException("invalid arrival during braking");
+            }
             if (alreadyPresent) {
                 validatePresence(intent, outcome, samples, workSamples, stopped);
             } else if (samples.isEmpty()) {
@@ -128,7 +137,7 @@ public final class Learned {
                     throw new IllegalArgumentException("missing learned movement observations");
                 }
             } else {
-                validateSamples(intent, outcome, samples, workSamples, stopped);
+                validateSamples(intent, outcome, samples, workSamples, stopped, reachedWhileBraking);
             }
         }
 
@@ -153,7 +162,7 @@ public final class Learned {
         }
 
         private static void validateSamples(Intent intent, Outcome outcome, List<Position> path,
-                                            int work, boolean stopped) {
+                                            int work, boolean stopped, boolean reachedWhileBraking) {
             int cleanup = path.size() - work;
             long first = path.getFirst().tick();
             if (work < 1 || work > 41 || cleanup < 0 || cleanup > 20 || !stopped && cleanup != 0
@@ -178,11 +187,24 @@ public final class Learned {
                 throw new IllegalArgumentException("unverified learned movement stop");
             }
             var lastWork = path.get(work - 1);
+            boolean timelyArrival = reachedWhileBraking
+                ? !intent.reached(lastWork) && brakingArrival(intent, path, work)
+                : intent.reached(lastWork);
             if (outcome == Outcome.ARRIVED && (work < 2 || intent.reached(path.getFirst())
-                || !intent.reached(lastWork) || !intent.reached(path.getLast()))
+                || !timelyArrival || !intent.reached(path.getLast()))
                 || outcome == Outcome.TIMEOUT && lastWork.tick() != Math.min(first + 40, intent.workEnd())) {
                 throw new IllegalArgumentException("unverified learned movement outcome");
             }
+        }
+
+        private static boolean brakingArrival(Intent intent, List<Position> path, int work) {
+            long legCutoff = path.getFirst().tick() + 40;
+            for (int i = path.size() - 1; i >= work; i--) {
+                var sample = path.get(i);
+                if (!intent.reached(sample)) return false;
+                if (sample.tick() <= legCutoff && sample.tick() < intent.workEnd()) return true;
+            }
+            return false;
         }
     }
 
@@ -194,8 +216,11 @@ public final class Learned {
         motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
             navigator, intent.precedingAttempts(), intent.previousTravel(), intent::reached,
             observer == null ? position -> false : intent::alreadyInReach, observer == null ? () -> false : observer::still,
-            (outcome, samples, work, stopped) -> new Report(intent, outcome, samples, work, stopped,
-                outcome == Outcome.ARRIVED && !stopped));
+            intent.effectReach(), (outcome, samples, work, stopped) -> {
+                boolean arrived = outcome == Outcome.ARRIVED;
+                return new Report(intent, outcome, samples, work, stopped, arrived && !stopped,
+                    arrived && stopped && !intent.reached(samples.get(work - 1)));
+            });
     }
 
     public Optional<Report> advance(long tick, boolean authorized) {

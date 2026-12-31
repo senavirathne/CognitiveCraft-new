@@ -25,29 +25,32 @@ final class Motion<R> {
     private final Predicate<Position> reached;
     private final Predicate<Position> present;
     private final BooleanSupplier still;
+    private final boolean allowBrakingArrival;
     private final List<Position> path=new ArrayList<>(61);
     private final double remaining;
     private final int attempts;
     private long cutoff,cleanupBy;
     private int workSamples;
     private boolean sent,stopped,observingPresence;
+    private boolean settlingFinishedPath, reachedDuringBraking;
     private Outcome pending;
     private R terminal;
 
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
            int attempts, double spent, Receipt<R> receipt) {
         this(target, entry, workEnd, cleanupLimit, navigator, attempts, spent, position -> position.reached(target),
-            position -> false, () -> false, receipt);
+            position -> false, () -> false, false, receipt);
     }
 
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
            int attempts, double spent, Predicate<Position> reached, Predicate<Position> present,
-           BooleanSupplier still, Receipt<R> receipt) {
+           BooleanSupplier still, boolean allowBrakingArrival, Receipt<R> receipt) {
         this.target = Objects.requireNonNull(target);
         this.navigator = Objects.requireNonNull(navigator);
         this.reached = Objects.requireNonNull(reached);
         this.present = Objects.requireNonNull(present);
         this.still = Objects.requireNonNull(still);
+        this.allowBrakingArrival = allowBrakingArrival;
         this.receipt = Objects.requireNonNull(receipt);
         this.entry = entry;
         this.workEnd = workEnd;
@@ -110,17 +113,26 @@ final class Motion<R> {
     }
     private R settle(long tick,boolean authorized,boolean cancelled){
         if(tick>cleanupBy || !navigator.isolated())return finish(Outcome.UNCERTAIN);
-        if(cancelled)pending=Outcome.CANCELLED;
-        if(pending==Outcome.ARRIVED && (!authorized || !navigator.permitted()))pending=Outcome.REVOKED;
+        if (cancelled) {
+            pending = Outcome.CANCELLED;
+            settlingFinishedPath = false;
+        }
+        if ((pending == Outcome.ARRIVED || settlingFinishedPath) && (!authorized || !navigator.permitted())) {
+            pending = Outcome.REVOKED;
+            settlingFinishedPath = false;
+        }
         var prev=path.getLast();
         if(tick==prev.tick())return null;
         var at=sample(tick);
         if(prev.distance(at)>1 || Report.travel(path)>remaining)return finish(Outcome.UNCERTAIN);
+        if (settlingFinishedPath) {
+            reachedDuringBraking = reached.test(at) && (reachedDuringBraking || tick <= cutoff && tick < workEnd);
+        }
         int n=path.size();
         if(n-workSamples>=2 && prev.distance(at)==0 && path.get(n-3).distance(at)==0){
             if(pending==Outcome.ARRIVED && !reached.test(at))
                 return finish(Outcome.UNCERTAIN);
-            return finish(pending);
+            return finish(settlingFinishedPath && reachedDuringBraking ? Outcome.ARRIVED : pending);
         }
         return tick>=cleanupBy?finish(Outcome.UNCERTAIN):null;
     }
@@ -157,7 +169,11 @@ final class Motion<R> {
             if(reached.test(at))return stop(Outcome.ARRIVED);
             if(tick>=cutoff)return stop(Outcome.TIMEOUT);
             // Keep room for the next bounded segment and one further block to brake.
-            if(remaining-charged<2 || !navigator.following())return stop(Outcome.BLOCKED);
+            if(remaining-charged<2)return stop(Outcome.BLOCKED);
+            if (!navigator.following()) {
+                settlingFinishedPath = allowBrakingArrival;
+                return stop(Outcome.BLOCKED);
+            }
             return null;
         }catch(RuntimeException failure){
             if(observingPresence){
