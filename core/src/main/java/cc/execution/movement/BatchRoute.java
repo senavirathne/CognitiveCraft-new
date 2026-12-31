@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -31,6 +32,17 @@ public final class BatchRoute {
             Objects.requireNonNull(field);
             if (actorSpace < 0) throw new IllegalArgumentException("native actor space");
             sources = List.copyOf(sources);
+        }
+
+        /** A verified pair can be entered from either crop while using the same confirmed footing. */
+        public Evidence withBothSourceApproaches() {
+            var directed = new LinkedHashSet<>(sources);
+            for (var source : sources) {
+                source.adjacentCrop().ifPresent(next -> directed.add(new Learned.Target(
+                    Learned.Purpose.SOURCE, next.point(), source.revision(), Optional.of(next.state()),
+                    Optional.of(new Learned.AdjacentCrop(source.approach(), source.crop().orElseThrow())))));
+            }
+            return new Evidence(field, actorSpace, List.copyOf(directed));
         }
     }
 

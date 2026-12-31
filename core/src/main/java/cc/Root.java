@@ -1932,6 +1932,7 @@ final class Root implements App {
             private Learned moving;
             private Learned arrived;
             private cc.execution.pickup.Contract.Carrier carrier;
+            private Runnable pickupRelease;
             private cc.execution.pickup.Real picking;
             private Ack transferAck;
             private long pickupPosition;
@@ -2018,7 +2019,14 @@ final class Root implements App {
                 return current() && arrivalHeld() && stopping == null && tick < claim.workEnd();
             }
 
+            private void releasePickup() {
+                var release = pickupRelease;
+                pickupRelease = null;
+                if (release != null) release.run();
+            }
+
             private void releaseArrival() {
+                releasePickup();
                 var previous = arrived;
                 arrived = null;
                 if (previous != null) previous.releaseReservation();
@@ -2129,8 +2137,9 @@ final class Root implements App {
                     }
                     case RESULT -> {
                         order.accept(outcome);
-                        if (outcome.evidence() instanceof LearnedTrial.Pickup pickup && pickup.report().held() == 1) {
-                            pickupPosition = outcome.action().position();
+                        if (outcome.evidence() instanceof LearnedTrial.Pickup pickup) {
+                            releasePickup();
+                            if (pickup.report().held() == 1) pickupPosition = outcome.action().position();
                         }
                         order.stopped().ifPresent(stop -> stop(stop.reason()));
                         outcome = null;
@@ -2183,12 +2192,13 @@ final class Root implements App {
 
             private void bindSingleReturn(BatchRoute.Evidence evidence, cc.execution.targetlookup.Contract.Scan witness,
                                           Tasks.Facts facts, Learned.Target destination) {
-                var estimates = nativeWorld.batchMotionEstimates(evidence, destination);
+                var directed = evidence.withBothSourceApproaches();
+                var estimates = nativeWorld.batchMotionEstimates(directed, destination);
                 // Forecasts use the measured shared confirmation and physical pickup cadence.
                 // Each native action still checks the real arrival and remaining clocks.
                 var effects = new BatchRoute.EffectEstimate(23, 0);
                 var reservation = new BatchRoute.ReservationTiming(60, 17, 17, 6, 1);
-                returnRoute = BatchRoute.bindSingleReturn(evidence, witness, facts, destination, estimates,
+                returnRoute = BatchRoute.bindSingleReturn(directed, witness, facts, destination, estimates,
                     effects, reservation, visits -> cc.research.irvalidation.Real.singleReturnInstructionBound(
                         candidate.program(), attempt.quantity(), visits)).orElse(null);
                 if (returnRoute == null || !working() || !order.permits(returnRoute)) {
@@ -2381,7 +2391,7 @@ final class Root implements App {
                     claim.executionWindow().cutoff(), cell, Cells.Program.depositPin(cell.key()));
                 var sample = new Cells.Sample(query, fresh.revision(), cell.dimension(), selected.point(), fresh.state(), true);
                 carrier = null;
-                var host = world.collectingHarvest(ticket, sample, seen -> carrier = seen);
+                var host = world.collectingHarvest(ticket, sample, this::rememberPickup);
                 if (host.isEmpty() || !working()) {
                     refuse();
                     return;
@@ -2394,9 +2404,19 @@ final class Root implements App {
                         uncertain();
                         return;
                     }
+                    if (order.singleReturn() && measurement.outcome() == cc.execution.harvest.Contract.Outcome.HARVESTED
+                        && pickupRelease == null) stop(Reason.ACTION_FAILED);
                     store(new LearnedTrial.Harvest(measurement));
                 } catch (RuntimeException failure) {
                     uncertain();
+                }
+            }
+
+            private void rememberPickup(cc.execution.pickup.Contract.Carrier captured) {
+                carrier = captured;
+                if (order.singleReturn() && arrived != null) {
+                    long remaining = Math.min(claim.workEnd() - tick, arrived.remainingArrivalTicks(tick));
+                    pickupRelease = nativeWorld.holdForConfirmedPickup(captured, remaining, this::working).orElse(null);
                 }
             }
 

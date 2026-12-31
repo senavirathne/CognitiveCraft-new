@@ -125,6 +125,12 @@ public final class FabricPlayer implements Player,cc.contract.Ports.EntityAccess
             ? nativePickup.contact(ticket) : Learned.PickupContact.UNAVAILABLE;
     }
 
+    @Override public Optional<Runnable> holdForConfirmedPickup(cc.execution.pickup.Contract.Carrier carrier,
+                                                              long remaining, BooleanSupplier current) {
+        return carrier instanceof FabricPickup pickup ? pickup.holdForConfirmedPickup(world, remaining, current)
+            : Optional.empty();
+    }
+
     @Override public Optional<BatchRoute.Evidence> batchEvidence(Tasks.Read read, Scan field) {
         var subject = read.subject();
         if (!subject.world().equals(world)) return Optional.empty();

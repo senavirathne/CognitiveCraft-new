@@ -37,9 +37,19 @@ final class FabricPickup implements Carrier {
             level.getGameRules().get(GameRules.MOB_GRIEFING) && actor.wantsToPickUp(level,stack) &&
             actor.getInventory().canAddItem(stack) && FabricWorld.space(actor.getInventory(),stack)>0;
     }
-    private ItemEntity entity(Ticket ticket){
-        int index=origin.change().orElseThrow().drops().indexOf(ticket.source());
+    private ItemEntity entity(Drop drop) {
+        int index = origin.change().orElseThrow().drops().indexOf(drop);
         return spawns.get(index);
+    }
+
+    Optional<Runnable> holdForConfirmedPickup(UUID world, long remaining, BooleanSupplier current) {
+        var grant = origin.ticket().grant();
+        if (!grant.world().equals(world) || remaining <= 0 || !level.getServer().isSameThread()
+            || !current.getAsBoolean()) return Optional.empty();
+        long cutoff = Math.addExact(level.getGameTime(), remaining);
+        return origin.change().orElseThrow().drops().stream().filter(drop -> drop.item().equals(grant.item()))
+            .findFirst().flatMap(this::observedItem).flatMap(item -> FabricPickupReservation.of(actor)
+                .cc$reservePickup(item, cutoff, current));
     }
     private boolean authorized(ItemEntity item){
         var g=origin.ticket().grant();
@@ -56,11 +66,15 @@ final class FabricPickup implements Carrier {
             level.mayInteract(actor,item.blockPosition());
     }
     private Optional<ItemEntity> observedItem(Ticket ticket) {
-        if (used || !origin.equals(ticket.origin()) || !level.getServer().isSameThread()) return Optional.empty();
-        var item = entity(ticket);
+        return origin.equals(ticket.origin()) ? observedItem(ticket.source()) : Optional.empty();
+    }
+
+    private Optional<ItemEntity> observedItem(Drop drop) {
+        if (used || !level.getServer().isSameThread()) return Optional.empty();
+        var item = entity(drop);
         if (!authorized(item) || item.level() != level || item.isRemoved() || !item.isAlive()
-            || level.getEntity(ticket.source().entity()) != item || item.getOwner() != null
-            || !ticket.source().equals(FabricHarvest.describe(item)) || !eligible(level, actor, item.getItem())) {
+            || level.getEntity(drop.entity()) != item || item.getOwner() != null
+            || !drop.equals(FabricHarvest.describe(item)) || !eligible(level, actor, item.getItem())) {
             return Optional.empty();
         }
         // Native pickup moves as much as will fit. A bigger stack must not exceed the single-unit allowance.
@@ -89,7 +103,7 @@ final class FabricPickup implements Carrier {
         if(used)throw new IllegalStateException("spent pickup");
         var denied=new Report(ticket,Outcome.DENIED);
         if(!ticket.live(tick) || !current.getAsBoolean() || inspect(ticket)!=Readiness.READY)return denied;
-        var item=entity(ticket);
+        var item=entity(ticket.source());
         var before=FabricWorld.inventory(actor);
         long revision=level.getLevelData().getGameTime();
         if(!current.getAsBoolean() || inspect(ticket)!=Readiness.READY)return denied;

@@ -23,6 +23,7 @@ import net.minecraft.world.phys.Vec3;
 final class FabricMovement implements Learned.ManagedNavigator {
     private static final long PATH_MEMORY_TICKS = 40 + 20;
     private static final double SOURCE_FINAL_SPEED = .35;
+    private static final int MAX_ROUTE_TARGETS = 8 * (1 + 4);
     private final ServerPlayer player;
     private final Villager actor;
     private final BooleanSupplier connected;
@@ -115,7 +116,7 @@ final class FabricMovement implements Learned.ManagedNavigator {
         var actor = nativeActor(player, read, connected).orElse(null);
         var sources = evidence.sources();
         int plane = destination.approach().y();
-        if (actor == null || sources.isEmpty() || sources.size() > 24
+        if (actor == null || sources.isEmpty() || sources.size() > MAX_ROUTE_TARGETS
                 || destination.revision() != field.revision()
                 || field.revision() != player.level().getLevelData().getGameTime()
                 || actor.getX() != field.x() || actor.getY() != field.y() || actor.getZ() != field.z()

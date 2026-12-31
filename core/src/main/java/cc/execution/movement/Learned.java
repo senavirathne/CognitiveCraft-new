@@ -166,6 +166,11 @@ public final class Learned {
             return PickupContact.UNAVAILABLE;
         }
 
+        default Optional<Runnable> holdForConfirmedPickup(cc.execution.pickup.Contract.Carrier carrier,
+                                                           long remaining, BooleanSupplier current) {
+            return Optional.empty();
+        }
+
         Optional<Target> destinationApproach(Tasks.Read read);
         default Optional<BatchRoute.Evidence> batchEvidence(Tasks.Read read, Scan field) {
             return Optional.empty();
