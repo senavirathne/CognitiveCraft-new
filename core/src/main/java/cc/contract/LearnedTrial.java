@@ -221,7 +221,7 @@ public final class LearnedTrial {
             case OBSERVE -> evidence instanceof Crop crop && valid(crop.source());
             case WALK_SOURCE, WALK_DESTINATION -> evidence instanceof Motion motion
                 && motion.report().intent().equals(pending.motion().orElseThrow())
-                && (motion.report().samples().isEmpty() || motion.report().samples().getLast().tick() <= result.observed());
+                && motion.report().observedBy(result.observed());
             case HARVEST -> evidence instanceof Harvest harvest && valid(harvest, result.observed());
             case PICKUP -> evidence instanceof Pickup pickup && valid(pickup, result.observed());
             case INVENTORY -> evidence instanceof Inventory read && valid(read, result.observed());

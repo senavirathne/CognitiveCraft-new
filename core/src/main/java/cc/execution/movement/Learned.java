@@ -121,13 +121,19 @@ public final class Learned {
     }
 
     public interface ManagedNavigator extends Presence {
+        default boolean waitingForNativeOwner() { return false; }
         boolean retainArrival();
         boolean arrivalHeld();
         void release();
     }
 
     public record Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped,
-                         boolean alreadyPresent, boolean reachedWhileBraking) {
+                         boolean alreadyPresent, boolean reachedWhileBraking, long nativeWaitSince) {
+        public Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped,
+                      boolean alreadyPresent, boolean reachedWhileBraking) {
+            this(intent, outcome, samples, workSamples, stopped, alreadyPresent, reachedWhileBraking, -1);
+        }
+
         public Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped) {
             this(intent, outcome, samples, workSamples, stopped, false, false);
         }
@@ -140,31 +146,46 @@ public final class Learned {
         public Report {
             Objects.requireNonNull(outcome);
             samples = List.copyOf(samples);
+            if (nativeWaitSince < -1 || nativeWaitSince >= 0
+                && (nativeWaitSince < intent.read().context().tick() || nativeWaitSince >= intent.workEnd())) {
+                throw new IllegalArgumentException("invalid native owner wait");
+            }
             if (reachedWhileBraking && (alreadyPresent || !intent.effectReach() || !stopped
                 || samples.isEmpty() || outcome != Outcome.ARRIVED)) {
                 throw new IllegalArgumentException("invalid arrival during braking");
             }
             if (alreadyPresent) {
-                validatePresence(intent, outcome, samples, workSamples, stopped);
+                validatePresence(intent, outcome, samples, workSamples, stopped, nativeWaitSince);
             } else if (samples.isEmpty()) {
                 if (workSamples != -1 || stopped || outcome == Outcome.ARRIVED || outcome == Outcome.ARMED) {
                     throw new IllegalArgumentException("missing learned movement observations");
                 }
             } else {
-                validateSamples(intent, outcome, samples, workSamples, stopped, reachedWhileBraking);
+                validateSamples(intent, outcome, samples, workSamples, stopped, reachedWhileBraking, nativeWaitSince);
             }
         }
 
         public double travel() { return Contract.Report.travel(samples); }
 
+        public boolean observedBy(long tick) {
+            if (nativeWaitSince >= 0) {
+                if (tick < nativeWaitSince) return false;
+                if (samples.isEmpty() && outcome == Outcome.TIMEOUT) {
+                    return tick >= Motion.legEnd(nativeWaitSince, intent.workEnd());
+                }
+            }
+            return samples.isEmpty() || samples.getLast().tick() <= tick;
+        }
+
         private static void validatePresence(Intent intent, Outcome outcome, List<Position> path,
-                                             int work, boolean stopped) {
+                                             int work, boolean stopped, long nativeWaitSince) {
             if (outcome != Outcome.ARRIVED || stopped || work != Motion.PRESENCE_SAMPLES || path.size() != work) {
                 throw new IllegalArgumentException("invalid learned presence outcome");
             }
             var first = path.getFirst();
             if (first.tick() < intent.read().context().tick() || path.getLast().tick() >= intent.workEnd()
-                || !intent.alreadyInReach(first)) {
+                || !intent.alreadyInReach(first) || nativeWaitSince >= 0 && (first.tick() <= nativeWaitSince
+                    || path.getLast().tick() >= Motion.legEnd(nativeWaitSince, intent.workEnd()))) {
                 throw new IllegalArgumentException("presence outside learned work");
             }
             for (int i = 1; i < path.size(); i++) {
@@ -176,7 +197,8 @@ public final class Learned {
         }
 
         private static void validateSamples(Intent intent, Outcome outcome, List<Position> path,
-                                            int work, boolean stopped, boolean reachedWhileBraking) {
+                                            int work, boolean stopped, boolean reachedWhileBraking,
+                                            long nativeWaitSince) {
             int cleanup = path.size() - work;
             long first = path.getFirst().tick();
             if (work < 1 || work > 41 || cleanup < 0 || cleanup > 20 || !stopped && cleanup != 0
@@ -193,6 +215,11 @@ public final class Learned {
                     throw new IllegalArgumentException("unverified learned displacement");
                 }
             }
+            long legCutoff = Motion.legEnd(nativeWaitSince < 0 ? first : nativeWaitSince, intent.workEnd());
+            var lastWork = path.get(work - 1);
+            if (nativeWaitSince >= 0 && (first <= nativeWaitSince || lastWork.tick() > legCutoff)) {
+                throw new IllegalArgumentException("movement outside original leg");
+            }
             if (outcome == Outcome.UNCERTAIN) return;
             if (Contract.Report.travel(path) > 32 - intent.previousTravel()
                 || !stopped && (work != 1 || outcome != Outcome.BLOCKED)
@@ -200,19 +227,17 @@ public final class Learned {
                     || path.getLast().distance(path.get(path.size() - 2)) != 0)) {
                 throw new IllegalArgumentException("unverified learned movement stop");
             }
-            var lastWork = path.get(work - 1);
             boolean timelyArrival = reachedWhileBraking
-                ? !intent.reached(lastWork) && brakingArrival(intent, path, work)
+                ? !intent.reached(lastWork) && brakingArrival(intent, path, work, legCutoff)
                 : intent.reached(lastWork);
             if (outcome == Outcome.ARRIVED && (work < 2 || intent.reached(path.getFirst())
                 || !timelyArrival || !intent.reached(path.getLast()))
-                || outcome == Outcome.TIMEOUT && lastWork.tick() != Math.min(first + 40, intent.workEnd())) {
+                || outcome == Outcome.TIMEOUT && lastWork.tick() != legCutoff) {
                 throw new IllegalArgumentException("unverified learned movement outcome");
             }
         }
 
-        private static boolean brakingArrival(Intent intent, List<Position> path, int work) {
-            long legCutoff = path.getFirst().tick() + 40;
+        private static boolean brakingArrival(Intent intent, List<Position> path, int work, long legCutoff) {
             for (int i = path.size() - 1; i >= work; i--) {
                 var sample = path.get(i);
                 if (!intent.reached(sample)) return false;
@@ -222,21 +247,25 @@ public final class Learned {
         }
     }
 
+    private final Intent intent;
     private final Motion<Report> motion;
     private final ManagedNavigator managed;
 
     public Learned(Intent intent, Confirmation confirmed, long tick, Navigator navigator) {
         if (!confirmed.permits(intent, tick)) throw new IllegalArgumentException("unconfirmed learned movement");
+        this.intent = intent;
         var observer = navigator instanceof Presence presence ? presence : null;
         managed = navigator instanceof ManagedNavigator holder ? holder : null;
         motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
             navigator, intent.precedingAttempts(), intent.previousTravel(), intent::reached,
             observer == null ? position -> false : intent::alreadyInReach, observer == null ? () -> false : observer::still,
-            intent.effectReach(), (outcome, samples, work, stopped) -> {
-                boolean arrived = outcome == Outcome.ARRIVED;
-                return new Report(intent, outcome, samples, work, stopped, arrived && !stopped,
-                    arrived && stopped && !intent.reached(samples.get(work - 1)));
-            });
+            managed == null ? () -> false : managed::waitingForNativeOwner, intent.effectReach(), this::report);
+    }
+
+    private Report report(Outcome outcome, List<Position> samples, int work, boolean stopped) {
+        boolean arrived = outcome == Outcome.ARRIVED;
+        return new Report(intent, outcome, samples, work, stopped, arrived && !stopped,
+            arrived && stopped && !intent.reached(samples.get(work - 1)), motion.nativeWaitSince());
     }
 
     public Optional<Report> advance(long tick, boolean authorized) {

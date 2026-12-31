@@ -154,6 +154,12 @@ final class FabricMovement implements Learned.ManagedNavigator {
         }
         return path.getNodePos(path.getNodeCount()-1).equals(target);
     }
+    @Override
+    public boolean waitingForNativeOwner() {
+        return coordinateNativePath && owned == null
+            && (!actor.getNavigation().isDone() || actor.getBrain().hasMemoryValue(MemoryModuleType.PATH));
+    }
+
     public boolean start(){
         var navigation=actor.getNavigation();
         if(owned!=null || !permitted() || !navigation.isDone() || !actor.onGround())return false;

@@ -24,12 +24,13 @@ final class Motion<R> {
     private final Navigator navigator;
     private final Predicate<Position> reached;
     private final Predicate<Position> present;
-    private final BooleanSupplier still;
+    private final BooleanSupplier still, nativeOwnerBusy;
     private final boolean allowBrakingArrival;
     private final List<Position> path=new ArrayList<>(61);
     private final double remaining;
     private final int attempts;
     private long cutoff,cleanupBy;
+    private long nativeWaitSince = -1, lastNativeWait = -1;
     private int workSamples;
     private boolean sent,stopped,observingPresence;
     private boolean settlingFinishedPath, reachedDuringBraking;
@@ -39,17 +40,19 @@ final class Motion<R> {
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
            int attempts, double spent, Receipt<R> receipt) {
         this(target, entry, workEnd, cleanupLimit, navigator, attempts, spent, position -> position.reached(target),
-            position -> false, () -> false, false, receipt);
+            position -> false, () -> false, () -> false, false, receipt);
     }
 
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
            int attempts, double spent, Predicate<Position> reached, Predicate<Position> present,
-           BooleanSupplier still, boolean allowBrakingArrival, Receipt<R> receipt) {
+           BooleanSupplier still, BooleanSupplier nativeOwnerBusy, boolean allowBrakingArrival,
+           Receipt<R> receipt) {
         this.target = Objects.requireNonNull(target);
         this.navigator = Objects.requireNonNull(navigator);
         this.reached = Objects.requireNonNull(reached);
         this.present = Objects.requireNonNull(present);
         this.still = Objects.requireNonNull(still);
+        this.nativeOwnerBusy = Objects.requireNonNull(nativeOwnerBusy);
         this.allowBrakingArrival = allowBrakingArrival;
         this.receipt = Objects.requireNonNull(receipt);
         this.entry = entry;
@@ -62,6 +65,12 @@ final class Motion<R> {
         this.attempts = attempts;
         remaining = 32 - spent;
     }
+
+    static long legEnd(long origin, long workEnd) {
+        return origin + Math.min(40, workEnd - origin);
+    }
+
+    long nativeWaitSince() { return nativeWaitSince; }
 
     private R finish(Outcome outcome) {
         if (terminal == null) {
@@ -140,19 +149,35 @@ final class Motion<R> {
         if(terminal!=null)return terminal;
         try{
             if(path.isEmpty() || observingPresence){
-                if(cancelled || !authorized || attempts>=32 || remaining<2 || tick<entry
-                    || tick>=workEnd || !navigator.permitted()){
+                if (cancelled || !authorized || attempts >= 32 || remaining < 2 || tick < entry
+                    || tick < lastNativeWait || nativeWaitSince < 0 && (tick >= workEnd || !navigator.permitted())) {
                     path.clear();
                     return finish(Outcome.DENIED);
                 }
-                var first=position(tick);
-                if(present.test(first))return observePresence(first);
+                if (nativeWaitSince >= 0 && tick >= legEnd(nativeWaitSince, workEnd)) {
+                    path.clear();
+                    return finish(Outcome.TIMEOUT);
+                }
+                if (tick == lastNativeWait) return null;
+                var first = position(tick);
+                if (nativeOwnerBusy.getAsBoolean()) {
+                    if (nativeWaitSince < 0) nativeWaitSince = tick;
+                    lastNativeWait = tick;
+                    path.clear();
+                    observingPresence = false;
+                    return null;
+                }
+                if (nativeWaitSince >= 0 && !navigator.permitted()) {
+                    path.clear();
+                    return finish(Outcome.DENIED);
+                }
+                if (present.test(first)) return observePresence(first);
                 path.clear();
                 observingPresence=false;
                 path.add(first);
                 if(reached.test(first) || first.distance(new Position(tick,target.x()+.5,target.y(),target.z()+.5))>remaining)
                     return finish(Outcome.BLOCKED);
-                cutoff=Math.min(tick+40,workEnd);
+                cutoff = legEnd(nativeWaitSince < 0 ? tick : nativeWaitSince, workEnd);
                 sent=true;
                 if(!navigator.start()){sent=false;return finish(Outcome.BLOCKED);}
                 return null;
