@@ -89,7 +89,11 @@ public final class LearnedTrial {
         }
     }
 
-    public record Result(Action action, long observed, Evidence evidence) {
+    public record Result(Action action, long observed, Evidence evidence, boolean foldsReadGuard) {
+        public Result(Action action, long observed, Evidence evidence) {
+            this(action, observed, evidence, false);
+        }
+
         public Result {
             Objects.requireNonNull(evidence);
             if (observed < action.observed()) throw new IllegalArgumentException("result before intent");
@@ -359,9 +363,23 @@ public final class LearnedTrial {
         pending = action;
     }
 
+    public Result withAdjacentReadGuard(Result result) {
+        return canFoldReadGuard(result)
+            ? new Result(result.action(), result.observed(), result.evidence(), true) : result;
+    }
+
+    private boolean canFoldReadGuard(Result result) {
+        if (!singleReturn() || pending == null || !pending.equals(result.action())
+            || result.observed() >= execution.workEnd()) return false;
+        var evidence = result.evidence();
+        if (evidence instanceof Crop || evidence instanceof MissingCrop) return cursor.guardFollows(Fact.MATURE);
+        return evidence instanceof Inventory read && read.scoped() && cursor.guardFollows(Fact.HOLDING);
+    }
+
     public boolean permits(Result result) {
         if (pending == null || !pending.equals(result.action()) || result.observed() < latest
-            || result.observed() > execution.executionWindow().cutoff()) {
+            || result.observed() > execution.executionWindow().cutoff()
+            || result.foldsReadGuard() && !canFoldReadGuard(result)) {
             return false;
         }
         var evidence = result.evidence();
@@ -495,7 +513,7 @@ public final class LearnedTrial {
         var predicate = (OrderedCursor.Condition) next();
         boolean holds = switch (condition.fact()) {
             case MATURE -> observedRipe;
-            case HOLDING -> inventoried && (batch == null ? collected != null : batch.held() > 0);
+            case HOLDING -> holdsInventoriedStock();
             case SPACE -> condition.space().orElseThrow().space() > 0;
             case SOURCE_APPROACH_REQUIRED -> reachedSource == null;
             case PICKUP_APPROACH_REQUIRED -> {
@@ -506,6 +524,10 @@ public final class LearnedTrial {
         };
         latest = activeObservation = condition.observed();
         cursor.observe(predicate, holds);
+    }
+
+    private boolean holdsInventoriedStock() {
+        return inventoried && (batch == null ? collected != null : batch.held() > 0);
     }
 
     public void accept(Result result) {
@@ -553,7 +575,14 @@ public final class LearnedTrial {
             }
             case Stopped stop -> stopped = stop;
         }
-        if (stopped == null) cursor.complete((OrderedCursor.Command) next());
+        if (stopped == null) {
+            cursor.complete((OrderedCursor.Command) next());
+            if (result.foldsReadGuard()) {
+                var predicate = (OrderedCursor.Condition) next();
+                boolean holds = predicate.guard().condition() == Fact.MATURE ? observedRipe : holdsInventoriedStock();
+                cursor.observe(predicate, holds);
+            }
+        }
     }
 
     private void moved(Learned.Report report) {

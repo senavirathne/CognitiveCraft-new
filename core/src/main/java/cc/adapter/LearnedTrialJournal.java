@@ -35,6 +35,8 @@ final class LearnedTrialJournal {
     private static final int VERSION = 1;
     private static final int SINGLE_RETURN_VERSION = 2;
 
+    private static final int FOLDED_READ_REPORT = 10;
+
     private LearnedTrialJournal() {}
 
     sealed interface Step permits BindPair, Arm, Report, Condition {
@@ -91,8 +93,8 @@ final class LearnedTrialJournal {
                     writeAction(out, arm.value());
                 }
                 case Report report -> {
-                    out.writeByte(2);
                     var result = report.value();
+                    out.writeByte(result.foldsReadGuard() ? FOLDED_READ_REPORT : 2);
                     uuid(out, result.action().identity());
                     out.writeLong(result.observed());
                     writeEvidence(out, result.evidence());
@@ -115,11 +117,12 @@ final class LearnedTrialJournal {
             int part = in.readUnsignedByte();
             var result = switch (part) {
                 case 1, 4, 5, 6, 8 -> new Arm(readAction(in, execution, part));
-                case 2 -> {
+                case 2, FOLDED_READ_REPORT -> {
                     var pending = state.pending().orElseThrow(() -> new IOException("unarmed learned report"));
                     if (!uuid(in).equals(pending.identity())) throw new IOException("unrelated learned report");
                     long observed = in.readLong();
-                    yield new Report(new LearnedTrial.Result(pending, observed, readEvidence(in, state, pending)));
+                    yield new Report(new LearnedTrial.Result(pending, observed, readEvidence(in, state, pending),
+                        part == FOLDED_READ_REPORT));
                 }
                 case 3, 9 -> new Condition(readCondition(in, execution, part == 9));
                 case 7 -> new BindPair(readPair(in, execution));

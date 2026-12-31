@@ -2489,7 +2489,7 @@ final class Root implements App {
             }
 
             private void store(LearnedTrial.Evidence evidence) {
-                outcome = new LearnedTrial.Result(action, tick, evidence);
+                outcome = order.withAdjacentReadGuard(new LearnedTrial.Result(action, tick, evidence));
                 if (!order.permits(outcome)) {
                     boolean uncertain = !batched()
                         || action.operation() != Operation.OBSERVE && action.operation() != Operation.INVENTORY;

@@ -1,5 +1,6 @@
 package cc.research.generationrequest;
 
+import cc.research.generationrequest.Contract.Fact;
 import cc.research.generationrequest.Contract.Guard;
 import cc.research.generationrequest.Contract.Instruction;
 import cc.research.generationrequest.Contract.Operation;
@@ -123,6 +124,14 @@ public final class OrderedCursor {
             }
             default -> throw new IllegalStateException("legacy loop in single-return route");
         }
+    }
+
+    /** The next charged instruction in this frame can share the current read's result. */
+    public boolean guardFollows(Fact fact) {
+        var frame = frames.peek();
+        return current instanceof Command && ordinal < MAX_INSTRUCTIONS && frame != null
+            && frame.position < frame.body.size() && frame.body.get(frame.position) instanceof Guard guard
+            && guard.condition() == fact;
     }
 
     public void complete(Command command) {
