@@ -1,0 +1,114 @@
+name: Level 2 native delivery middle
+on:
+  push:
+    branches: ['trial/l2-read-guard-native-r91-middle']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: e8af6284f64ab83ce9d98971fc15a7ba4c69162c
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Verify revision and prepare one-use certificate
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = e8af6284f64ab83ce9d98971fc15a7ba4c69162c
+          git rev-parse HEAD
+          umask 077
+          mkdir "$RUNNER_TEMP/measurement"
+          cd "$RUNNER_TEMP/measurement"
+          openssl req -new -newkey rsa:3072 -x509 -nodes -subj "/CN=trial-$GITHUB_RUN_ID/" -days 1 -keyout runner.key -out runner.pem 2>/dev/null
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: runner-cert
+          path: ${{ runner.temp }}/measurement/runner.pem
+          retention-days: 1
+      - name: Verify the packaged build
+        run: |
+          set -eu
+          python3 ci/limits.py
+          python3 e2e/runtime.py --clients
+          ./gradlew --offline :fabric:jar :core:testClasses
+          echo 'c786b887c6586fb530c3d0e830aa7ae22ea7efed29c8b6bb892f5636b0a93d92  fabric/build/libs/cognitivecraft.jar' | sha256sum -c -
+      - name: Stage the isolated native client runtime
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/measurement"
+          docker build -t measurement - <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 zlib1g libstdc++6 libgomp1 xvfb libgl1 libegl1 libegl-mesa0 libglx-mesa0 libgl1-mesa-dri libasound2t64 libxrandr2 libxi6 libxinerama1 libxcursor1 libxxf86vm1 libnss3 libfreetype6 fonts-dejavu-core && test -e /usr/lib/x86_64-linux-gnu/libEGL.so.1 && mkdir /.ollama
+          DOCKER
+      - name: Receive and verify the private gameplay fixture
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/measurement"
+          for i in {1..90}; do
+            if curl -fsS --max-time 10 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/trial/l2-native-input-$GITHUB_RUN_ID/input.cms?attempt=$i" -o input.cms 2>/dev/null; then break; fi
+            sleep 5
+          done
+          openssl cms -decrypt -binary -inform DER -in input.cms -inkey runner.key -out bundle
+          echo '3b739ad460ae541fc888fda5ec1b3a026fd230a18d26602b293850a932de9507  bundle' | sha256sum -c -
+          mkdir inputs work candidate
+          tar xzf bundle -C inputs
+          (cd inputs && sha256sum --check --status source.sha256)
+          cp "$GITHUB_WORKSPACE/fabric/build/libs/cognitivecraft.jar" candidate/
+      - name: Run the isolated native gameplay verification
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/measurement"
+          image="$(docker image inspect measurement --format '{{.Id}}')"
+          {
+            printf '%s\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB"
+            printf '%s\n' "${ImageOS:-unknown}/${ImageVersion:-unknown}/${RUNNER_ARCH:-unknown}" "$image"
+            git -C "$GITHUB_WORKSPACE" rev-parse HEAD
+            sha256sum candidate/cognitivecraft.jar
+            uname -srvmo
+          } >work/runner.log
+          entries=(inputs/run-*.py)
+          test "${#entries[@]}" = 1 && test -f "${entries[0]}"
+          entry="$(basename -- "${entries[0]}")"
+          code=0
+          docker run --pull=never --rm --cgroupns private --network none --cpus 2 --cpuset-cpus 0,1 --memory 8g --memory-swap 8g --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,noexec,nosuid,mode=1777 \
+            --tmpfs "/.ollama:rw,noexec,nosuid,mode=0700,uid=$(id -u),gid=$(id -g)" \
+            -v "$JAVA_HOME:/opt/java:ro" \
+            -v "$GITHUB_WORKSPACE/build/sdk:/sdk:ro" -v "$PWD/inputs:/inputs:ro" -v "$PWD/work:/out:rw" \
+            -v "$PWD/candidate:/candidate:ro" -w /out -e HOME=/out \
+            --entrypoint python3 "$image" -B "/inputs/$entry" 'e8af6284f64ab83ce9d98971fc15a7ba4c69162c' 'c786b887c6586fb530c3d0e830aa7ae22ea7efed29c8b6bb892f5636b0a93d92' >work/result.log 2>&1 || code=$?
+          printf '%s\n' "$code" >work/exit.txt
+          {
+            find work -maxdepth 1 -type f -print0
+            for case in work/case-*; do
+              if test -d "$case"; then
+                find "$case" -maxdepth 1 -type f -print0
+                if test -d "$case/review"; then
+                  find "$case/review" -maxdepth 1 -type f -print0
+                fi
+                for store in saved-live saved-cold saved-interrupted; do
+                  if test -d "$case/review/$store"; then
+                    find "$case/review/$store" -maxdepth 1 -type f -print0
+                  fi
+                done
+              fi
+            done
+          } | tar --null -czf report.tgz -T -
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER -in report.tgz -out report.cms inputs/result.pem
+          exit "$code"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: learning-result
+          path: ${{ runner.temp }}/measurement/report.cms
+          retention-days: 1
+          if-no-files-found: error
