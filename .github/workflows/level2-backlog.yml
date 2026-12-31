@@ -1,0 +1,73 @@
+name: Level 2 protected recovery
+on:
+  push:
+    branches: ['trial/l2-backlog-r51']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 6803a4411eabb730381f82901a9ca5ab82da8ea9
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Verify revision and prepare the private input certificate
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 6803a4411eabb730381f82901a9ca5ab82da8ea9
+          umask 077
+          mkdir "$RUNNER_TEMP/measurement"
+          cd "$RUNNER_TEMP/measurement"
+          openssl req -new -newkey rsa:3072 -x509 -nodes -subj "/CN=trial-$GITHUB_RUN_ID/" -days 1 -keyout runner.key -out runner.pem 2>/dev/null
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: runner-cert
+          path: ${{ runner.temp }}/measurement/runner.pem
+          retention-days: 1
+      - name: Build the exact packaged application
+        run: |
+          set -eu
+          python3 -B ci/limits.py
+          python3 -B e2e/runtime.py
+          ./gradlew --offline :fabric:jar :core:testClasses
+          echo '56e313d72dea5ccc00e374feac48005bbf4e0dcc07b99b645f1fecafb0bc7cf0  fabric/build/libs/cognitivecraft.jar' | sha256sum -c -
+      - name: Verify private inputs and run the unmodified recovery check
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/measurement"
+          for i in {1..90}; do
+            if curl -fsS --max-time 10 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/trial/l2-backlog-input-$GITHUB_RUN_ID/input.cms?attempt=$i" -o input.cms 2>/dev/null; then break; fi
+            sleep 5
+          done
+          openssl cms -decrypt -binary -inform DER -in input.cms -inkey runner.key -out bundle
+          echo '669c077d92ad54670d98cc9d80fab75a73aedc391d9f71ea3d107e9df97bc053  bundle' | sha256sum -c -
+          mkdir data report
+          tar -xzf bundle -C data
+          (cd data && sha256sum --check --status source.sha256)
+          cp data/source.sha256 report/
+          java -XshowSettings:properties -version 2>&1 | grep -F 'java.io.tmpdir = /tmp' > report/jvm-temp.txt
+          findmnt -n -T /tmp -o TARGET,FSTYPE,SOURCE > report/filesystem.txt
+          test "$(findmnt -n -T /tmp -o FSTYPE)" != tmpfs
+          df -m /tmp > report/resources.txt
+          printf '%s\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" '6803a4411eabb730381f82901a9ca5ab82da8ea9' '2bb89c1b2cea0972de7285532eded98c1fdd6f44' > report/identity.txt
+          code=0
+          bash data/records/reports/l2-v21/page-repair/tests/backlog.sh "$GITHUB_WORKSPACE" "$PWD/data/doc" "$PWD/data/records" >report/check.log 2>&1 || code=$?
+          printf '%s\n' "$code" > report/exit.txt
+          tar -czf report.tgz -C report .
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER -in report.tgz -out report.cms data/result.pem
+          exit "$code"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: learning-result
+          path: ${{ runner.temp }}/measurement/report.cms
+          retention-days: 1
+          if-no-files-found: error
