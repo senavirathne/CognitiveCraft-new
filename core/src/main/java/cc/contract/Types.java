@@ -174,11 +174,10 @@ public final class Types {
             Objects.requireNonNull(harvest);stages=List.copyOf(stages);Objects.requireNonNull(reply);
             Objects.requireNonNull(delivery);
             if(delivery.isPresent()){
-                var result=delivery.get();
-                var clock=result.live();
-                long expected=clock.map(time->result.deadline()-time.settledTick()).orElse(0L);
+                boolean live=delivery.orElseThrow().live().isPresent();
+                // A live offer has a bounded clock. The writer compares the exact time to the verified close.
                 if(phase!=Phase.CLOSED && phase!=Phase.FENCED || terminal.isEmpty() ||
-                    remaining!=expected || stages.size()!=(clock.isPresent()?5:0) || reply.isPresent() ||
+                    (live?remaining<0 || remaining>400:remaining!=0) || stages.size()!=(live?5:0) || reply.isPresent() ||
                     motion.isPresent() || harvest.isPresent() || pickup.isPresent() || deposit.isPresent())
                     throw new IllegalArgumentException("mixed delivery settlement");
             }
