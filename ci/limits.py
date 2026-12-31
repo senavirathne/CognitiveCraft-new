@@ -84,6 +84,9 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         frozen = delivery_prefix_contracts(git, frozen)
         pin = DELIVERY_PREFIX_HANDOFF
         git('merge-base','--is-ancestor',pin,head)
+        delivery_substeps_contracts(git, frozen)
+        pin = DELIVERY_SUBSTEPS_HANDOFF
+        git('merge-base','--is-ancestor',pin,head)
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -411,6 +414,19 @@ def delivery_prefix_contracts(git, base):
     if changed != {DELIVERY_PREFIX_CONTRACT} or changed & base:
         raise ValueError('unexpected delivery prefix contract change')
     return base|changed
+
+DELIVERY_SUBSTEPS_PARENT = 'cf37526fff417235bb816a92b8935ff0febcf366'
+DELIVERY_SUBSTEPS_HANDOFF = '44a97244f24e82a258c1acde33f2825b7f527b27'
+
+def delivery_substeps_contracts(git, base):
+    if git('show','-s','--format=%P',DELIVERY_SUBSTEPS_HANDOFF).decode().strip() != DELIVERY_SUBSTEPS_PARENT:
+        raise ValueError('wrong later delivery contract parent')
+    git('merge-base','--is-ancestor',DELIVERY_PREFIX_HANDOFF,DELIVERY_SUBSTEPS_PARENT)
+    if git('diff','--name-only',DELIVERY_PREFIX_HANDOFF,DELIVERY_SUBSTEPS_PARENT,'--',*sorted(base)):
+        raise ValueError('previous delivery prefix contract changed')
+    changed = set(git('diff','--name-only',DELIVERY_SUBSTEPS_PARENT,DELIVERY_SUBSTEPS_HANDOFF).decode().splitlines())
+    if changed != {DELIVERY_PREFIX_CONTRACT} or not changed <= base:
+        raise ValueError('unexpected later delivery contract change')
 
 def task_registry(root):
     def prior(path):

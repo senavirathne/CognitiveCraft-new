@@ -3,26 +3,34 @@ package cc.adapter;
 import cc.contract.DeliveryProgress;
 import cc.contract.DeliveryProgress.Continuation;
 import cc.contract.DeliveryProgress.Demand;
+import cc.contract.DeliveryProgress.Later;
+import cc.contract.Types.Phase;
 import cc.contract.Tasks.Grant;
 import cc.contract.Tasks.Point;
 import cc.contract.Types.Mode;
 import cc.contract.Types.Scope;
+import cc.execution.deposit.Contract.TransferOutcome;
 import cc.execution.deposit.Contract.TransferReport;
 import cc.execution.deposit.Contract.TransferTicket;
 import cc.execution.harvest.Contract.Ticket;
+import cc.execution.pickup.Contract.Outcome;
+import cc.execution.pickup.Contract.Report;
+import cc.platform.Lifecycle;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 /** Framed by FileStore. Each entry holds only its own new fact. */
 final class DeliveryJournal {
-    private static final int VERSION = 1;
+    private static final int VERSION = 1, LATER_VERSION = 2;
     private static final byte DECLARE = 1, FIRST = 2, FOLLOWING = 3;
+    static final byte LATER_PICKUP = 4, LATER_DEPOSIT = 5, LATER_RECEIPT = 6;
 
     private DeliveryJournal(){}
 
@@ -51,6 +59,30 @@ final class DeliveryJournal {
             point(out, next.source());
             FileStore.uuid(out, next.operation());
         });
+    }
+
+    static byte[] laterPickup(UUID run, cc.execution.pickup.Contract.Ticket pickup) throws IOException {
+        return write(run, LATER_PICKUP, out -> {
+            HarvestCodec.write(out, pickup.origin());
+            writePickup(out, new Report(pickup, Outcome.ARMED));
+        });
+    }
+
+    static byte[] laterDeposit(UUID run, TransferTicket ticket) throws IOException {
+        return write(run, LATER_DEPOSIT, out -> {
+            writePickup(out, ticket.pickup());
+            DepositCodec.write(out, new TransferReport(ticket, TransferOutcome.ARMED));
+        });
+    }
+
+    static byte[] laterReceipt(UUID run, TransferReport report) throws IOException {
+        return write(run, LATER_RECEIPT, out -> DepositCodec.write(out, report));
+    }
+
+    private static void writePickup(DataOutputStream out, Report report) throws IOException {
+        var ticket = report.ticket().origin().ticket();
+        var pending = Lifecycle.transition(ticket.run(), ticket.trace(), Phase.PENDING, List.of(), 400, null);
+        PickupCodec.write(out, Lifecycle.attach(pending, report));
     }
 
     static UUID run(byte[] payload) throws IOException {
@@ -83,6 +115,7 @@ final class DeliveryJournal {
                     var reservation = new Continuation(previous.demand(), point(in), FileStore.uuid(in));
                     yield new DeliveryProgress(previous.demand(), previous.first(), Optional.of(reservation));
                 }
+                case LATER_PICKUP, LATER_DEPOSIT, LATER_RECEIPT -> advanceLater(in, event.kind(), previous);
                 default -> throw new IOException("unknown delivery event");
             };
             if (in.available() != 0) throw new IOException("extra delivery data");
@@ -90,11 +123,44 @@ final class DeliveryJournal {
         }
     }
 
+    private static DeliveryProgress advanceLater(DataInputStream in, byte kind, DeliveryProgress previous)
+            throws IOException {
+        if (previous == null || previous.sequence() + 1 != kind)
+            throw new IOException("missing preceding later custody position");
+
+        var demand = previous.demand();
+        var reservation = previous.following().orElseThrow();
+        Later next;
+        if (kind == LATER_PICKUP) {
+            var origin = HarvestCodec.read(in, demand.scope(), demand.run(), demand.trace());
+            var armed = PickupCodec.read(in, origin);
+            if (armed == null || armed.outcome() != Outcome.ARMED)
+                throw new IOException("missing later pickup arm");
+            next = new Later(reservation, armed.ticket(), Optional.empty(), Optional.empty());
+        } else {
+            var active = previous.later().orElseThrow();
+            if (kind == LATER_DEPOSIT) {
+                var picked = PickupCodec.read(in, active.pickup().origin());
+                var armed = DepositCodec.read(in, picked);
+                if (armed.outcome() != TransferOutcome.ARMED)
+                    throw new IOException("missing later deposit arm");
+                next = new Later(reservation, active.pickup(), Optional.of(armed.ticket()), Optional.empty());
+            } else {
+                var report = DepositCodec.read(in, active.deposit().orElseThrow().pickup());
+                next = new Later(reservation, active.pickup(), active.deposit(), Optional.of(report));
+            }
+        }
+        return new DeliveryProgress(demand, previous.first(), previous.following(), Optional.of(next));
+    }
+
     static boolean matches(byte[] payload, DeliveryProgress saved, int position) throws IOException {
         byte[] original = switch (position) {
             case DECLARE -> declare(saved.demand());
             case FIRST -> receipt(saved.demand().run(), saved.first().orElseThrow());
             case FOLLOWING -> reserve(saved.following().orElseThrow());
+            case LATER_PICKUP -> laterPickup(saved.demand().run(), saved.later().orElseThrow().pickup());
+            case LATER_DEPOSIT -> laterDeposit(saved.demand().run(), saved.later().orElseThrow().deposit().orElseThrow());
+            case LATER_RECEIPT -> laterReceipt(saved.demand().run(), saved.later().orElseThrow().receipt().orElseThrow());
             default -> throw new IOException("unknown delivery sequence");
         };
         return Arrays.equals(original, payload);
@@ -103,9 +169,13 @@ final class DeliveryJournal {
     private record Header(byte kind, UUID run){}
 
     private static Header header(DataInputStream in) throws IOException {
-        if (in.readInt() != VERSION) throw new UnsupportedOperationException("delivery event version");
-        return new Header(in.readByte(), FileStore.uuid(in));
+        int version = in.readInt();
+        byte kind = in.readByte();
+        if (version != version(kind)) throw new UnsupportedOperationException("delivery event version");
+        return new Header(kind, FileStore.uuid(in));
     }
+
+    private static int version(byte kind){return kind >= LATER_PICKUP ? LATER_VERSION : VERSION;}
 
     private static Demand demand(DataInputStream in, UUID run) throws IOException {
         var scope = new Scope(FileStore.uuid(in), FileStore.uuid(in), FileStore.uuid(in), Mode.PRODUCTION);
@@ -147,7 +217,7 @@ final class DeliveryJournal {
     private static byte[] write(UUID run, byte kind, Payload payload) throws IOException {
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
-            out.writeInt(VERSION);
+            out.writeInt(version(kind));
             out.writeByte(kind);
             FileStore.uuid(out, run);
             payload.write(out);

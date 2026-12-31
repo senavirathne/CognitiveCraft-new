@@ -8,6 +8,7 @@ import cc.contract.DeliveryProgress;
 import cc.contract.DeliveryProgress.Continuation;
 import cc.contract.DeliveryProgress.Demand;
 import cc.execution.deposit.Contract.TransferReport;
+import cc.execution.deposit.Contract.TransferTicket;
 import cc.contract.Tasks;
 import cc.contract.Outcomes.*;
 import cc.platform.Lifecycle;
@@ -663,18 +664,31 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     !demand.trace().equals(head.trace()) || demand.epoch()!=head.epoch() ||
                     demand.generation()!=head.generation())
                 throw new IOException("delivery parent changed");
-            if(next.following().isPresent() && reserved(nextReceipt(next)))
-                throw new IOException("later operation already reserved");
+            if(deliveryClaims(next).stream().anyMatch(this::reserved))
+                throw new IOException("later operation or origin already reserved");
             return next;
         }
-        private static Receipt nextReceipt(DeliveryProgress progress){
+        private static List<Receipt> deliveryClaims(DeliveryProgress progress){
             var scope=progress.demand().scope();
-            return new Receipt(scope.world(),scope.mode(),progress.following().orElseThrow().operation());
+            List<UUID> ids=switch(progress.sequence()){
+                case 3 -> List.of(progress.following().orElseThrow().operation());
+                case DeliveryJournal.LATER_PICKUP -> {
+                    var pickup=progress.later().orElseThrow().pickup();
+                    var held=new ArrayList<UUID>();
+                    for(var item:pickup.origin().change().orElseThrow().drops())held.add(item.entity());
+                    held.add(pickup.operation());
+                    yield held;
+                }
+                case DeliveryJournal.LATER_DEPOSIT ->
+                    List.of(progress.later().orElseThrow().deposit().orElseThrow().operation());
+                default -> List.of();
+            };
+            return ids.stream().map(id->new Receipt(scope.world(),scope.mode(),id)).toList();
         }
         void fold(Change event)throws Exception{
             if(event.kind()==DELIVERY_PROGRESS){
                 var progress=verifyDelivery(event.payload());
-                if(progress.following().isPresent())used.add(nextReceipt(progress));
+                used.addAll(deliveryClaims(progress));
                 deliveries.put(progress.demand().run(),progress);
                 var digest=MessageDigest.getInstance("SHA-256");
                 advance(event,digest,digest.digest(event.payload()));
@@ -1649,6 +1663,36 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     public CompletionStage<Ack> reserveDelivery(Continuation next){
         return writeDelivery(next.demand(),3,()->DeliveryJournal.reserve(next));
     }
+    public CompletionStage<Ack> armFollowingPickup(Continuation next,cc.execution.pickup.Contract.Ticket pickup){
+        return writeFollowing(next,DeliveryJournal.LATER_PICKUP,
+            prior->DeliveryJournal.laterPickup(next.demand().run(),pickup));
+    }
+    public CompletionStage<Ack> armFollowingDeposit(Continuation next,TransferTicket transfer){
+        return writeFollowing(next,DeliveryJournal.LATER_DEPOSIT,prior->{
+            if(prior.later().filter(leg->leg.pickup().equals(transfer.pickup().ticket())).isEmpty())
+                throw new IllegalArgumentException("transfer does not match the later pickup");
+            return DeliveryJournal.laterDeposit(next.demand().run(),transfer);
+        });
+    }
+    public CompletionStage<Ack> recordFollowingDeposit(Continuation next,TransferReport report){
+        return writeFollowing(next,DeliveryJournal.LATER_RECEIPT,prior->{
+            if(report.delivered()!=1 ||
+                    prior.later().flatMap(DeliveryProgress.Later::deposit).filter(report.ticket()::equals).isEmpty())
+                throw new IllegalArgumentException("receipt does not match the later transfer");
+            return DeliveryJournal.laterReceipt(next.demand().run(),report);
+        });
+    }
+    @FunctionalInterface private interface FollowingEncoding {
+        byte[] encode(DeliveryProgress prior)throws IOException;
+    }
+    private CompletionStage<Ack> writeFollowing(Continuation next,int position,FollowingEncoding encoding){
+        return writeDelivery(next.demand(),position,()->{
+            var prior=book.deliveries.get(next.demand().run());
+            if(prior==null || prior.following().filter(next::equals).isEmpty())
+                throw new IllegalArgumentException("missing exact later source reservation");
+            return encoding.encode(prior);
+        });
+    }
     public synchronized CompletionStage<Optional<DeliveryProgress>> deliveryProgress(Scope scope,UUID id){
         pending=null;
         return submit(()->{
@@ -1693,7 +1737,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 if(prior!=null && position<=prior.sequence())
                     return DeliveryJournal.matches(data,prior,position)
                         ?deliveryAck(demand,position,WriteState.COMMITTED):conflict;
-                if((position==1 || position==3) && !declaredAuthority(demand))return conflict;
+                if((position==1 || position==3 || position==DeliveryJournal.LATER_PICKUP ||
+                        position==DeliveryJournal.LATER_DEPOSIT) && !declaredAuthority(demand))return conflict;
                 if(data.length+32>MAX_BYTES || book.size+5L+data.length>LOG_LIMIT)
                     return deliveryAck(demand,position,WriteState.FAILED);
                 try{
