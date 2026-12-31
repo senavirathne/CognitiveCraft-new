@@ -2058,7 +2058,14 @@ final class Root implements App {
                 if (tick >= claim.workEnd()) stop(Reason.BUDGET_EXHAUSTED);
                 if (offered != null) {
                     var confirmation = confirmed();
-                    if (confirmation != null) saved(confirmation);
+                    if (confirmation == null) return;
+                    var confirmedStep = saving;
+                    saved(confirmation);
+                    if (order.sharedTrip() && (confirmedStep == Saving.RESULT || confirmedStep == Saving.CONDITION)
+                        && offered == null && !order.delivered() && working()) {
+                        // The next physical arm still needs its own writer confirmation.
+                        next();
+                    }
                     return;
                 }
                 if (moving != null) {
