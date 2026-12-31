@@ -272,8 +272,20 @@ final class Root implements App {
         recoveryRevision=-1;
         retryAt=tick+READ_RETRY;
     }
+    private Snapshot interrupted(Snapshot row){
+        if(store instanceof cc.adapter.FileStore files){
+            var recovered=files.recoveredDelivery(row);
+            if(recovered.isPresent())return recovered.get();
+        }
+        return new Snapshot(row.scope(),row.epoch()+1,row.generation()+1,row.revision()+1,
+            Lifecycle.interrupt(row.status(),false));
+    }
     private void restore(Snapshot row,boolean interrupted){
         if(Lifecycle.refused(row.status()))return;
+        row.status().delivery().ifPresent(delivery->{
+            if(delivery.remaining()>0)uncertainMotion.add(delivery.actor());
+            if(interrupted)receipts.addAll(delivery.receipts());
+        });
         // Keep the saved terminal distinct from a temporary storage fence.
         // Its private presentation is derived only at the owner boundary.
         row.status().motion().filter(r->r.outcome()==Contract.Outcome.UNCERTAIN)
@@ -368,8 +380,7 @@ final class Root implements App {
                             restore(row,false);
                             if(broken)return;
                         }else{
-                            var updated=Lifecycle.interrupt(old,false);
-                            recovery.add(new Snapshot(row.scope(),row.epoch()+1,row.generation()+1,row.revision()+1,updated));
+                            recovery.add(interrupted(row));
                         }
                     }
                 }
@@ -494,8 +505,7 @@ final class Root implements App {
             return;
         }
         window.writing=true;
-        var closed=Lifecycle.refused(s)?Lifecycle.refuse(row,true):
-            new Snapshot(row.scope(),row.epoch()+1,row.generation()+1,row.revision()+1,Lifecycle.interrupt(s,false));
+        var closed=Lifecycle.refused(s)?Lifecycle.refuse(row,true):interrupted(row);
         // The next observation queues behind the save on the same worker.
         // Neither a lost reply nor an unchanged read can complete the repair.
         window.save(closed,row.revision());

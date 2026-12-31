@@ -2,6 +2,7 @@ package cc.platform;
 import cc.contract.Types.*;
 import cc.execution.movement.Contract.Report;
 import cc.contract.Outcomes.*;
+import cc.contract.DeliveryProgress.Recovered;
 import java.util.*;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -242,8 +243,23 @@ public final class Lifecycle {
             status.terminal().orElseThrow().effects().certainty()==Certainty.UNCERTAIN;
     }
     /** A durable interrupted snapshot can still have unresolved effects. */
+    public static Status recoveredDelivery(UUID run,UUID trace,Recovered result){
+        boolean complete=result.remaining()==0;
+        var effects=new Effects(complete?Certainty.PARTIAL:Certainty.UNCERTAIN,
+            result.confirmed(),result.remaining(),result.receipts());
+        var terminal=new Terminal(complete?Shell.ANSWERED:Shell.INTERRUPTED,Optional.empty(),
+            complete?Reason.NONE:Reason.INTERRUPTED,Optional.of(Component.Execution),Binding.REAL,effects);
+        String answer=complete?"Delivered "+result.confirmed()+" items":
+            "Delivered "+result.confirmed()+" of "+result.requested()+" items, unresolved delivery";
+        var closed=status(answer,run,trace,Phase.CLOSED,List.of(),0,terminal);
+        return new Status(run,trace,closed.phase(),closed.stages(),closed.remaining(),closed.terminal(),closed.message(),
+            Optional.empty(),Optional.empty(),Optional.empty(),Optional.empty(),Optional.empty(),Optional.of(result));
+    }
     public static Status visible(Status saved){
         if(saved.terminal().orElseThrow().effects().certainty()!=Certainty.UNCERTAIN)return saved;
+        if(saved.delivery().isPresent())
+            return new Status(saved.run(),saved.trace(),Phase.FENCED,saved.stages(),saved.remaining(),saved.terminal(),
+                saved.message(),saved.reply(),saved.motion(),saved.harvest(),saved.pickup(),saved.deposit(),saved.delivery());
         return fenced(saved.run(),saved.trace(),saved.stages(),0,Fence.UNCERTAIN,saved.deposit().orElse(null));
     }
     public static Status fenced(UUID run,UUID trace,List<Stage> stages,long left,Fence cause){

@@ -87,6 +87,9 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         delivery_substeps_contracts(git, frozen)
         pin = DELIVERY_SUBSTEPS_HANDOFF
         git('merge-base','--is-ancestor',pin,head)
+        delivery_recovery_contracts(git, frozen)
+        pin = DELIVERY_RECOVERY_HANDOFF
+        git('merge-base','--is-ancestor',pin,head)
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -427,6 +430,19 @@ def delivery_substeps_contracts(git, base):
     changed = set(git('diff','--name-only',DELIVERY_SUBSTEPS_PARENT,DELIVERY_SUBSTEPS_HANDOFF).decode().splitlines())
     if changed != {DELIVERY_PREFIX_CONTRACT} or not changed <= base:
         raise ValueError('unexpected later delivery contract change')
+
+DELIVERY_RECOVERY_PARENT = 'd0f3df79632938159415f8eadd5208d95a60cd42'
+DELIVERY_RECOVERY_HANDOFF = '4848c708ee8abcc43580e5cd3b0b1823355462ec'
+
+def delivery_recovery_contracts(git, base):
+    if git('show','-s','--format=%P',DELIVERY_RECOVERY_HANDOFF).decode().strip() != DELIVERY_RECOVERY_PARENT:
+        raise ValueError('wrong recovered delivery contract parent')
+    git('merge-base','--is-ancestor',DELIVERY_SUBSTEPS_HANDOFF,DELIVERY_RECOVERY_PARENT)
+    if git('diff','--name-only',DELIVERY_SUBSTEPS_HANDOFF,DELIVERY_RECOVERY_PARENT,'--',*sorted(base)):
+        raise ValueError('previous later delivery contract changed')
+    changed = set(git('diff','--name-only',DELIVERY_RECOVERY_PARENT,DELIVERY_RECOVERY_HANDOFF).decode().splitlines())
+    if changed != {DELIVERY_PREFIX_CONTRACT,'core/src/main/java/cc/contract/Types.java'} or not changed <= base:
+        raise ValueError('unexpected recovered delivery contract change')
 
 def task_registry(root):
     def prior(path):

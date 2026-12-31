@@ -4,6 +4,7 @@ import cc.contract.DeliveryProgress;
 import cc.contract.DeliveryProgress.Continuation;
 import cc.contract.DeliveryProgress.Demand;
 import cc.contract.DeliveryProgress.Later;
+import cc.contract.DeliveryProgress.Recovered;
 import cc.contract.Types.Phase;
 import cc.contract.Tasks.Grant;
 import cc.contract.Tasks.Point;
@@ -21,6 +22,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -83,6 +85,25 @@ final class DeliveryJournal {
         var ticket = report.ticket().origin().ticket();
         var pending = Lifecycle.transition(ticket.run(), ticket.trace(), Phase.PENDING, List.of(), 400, null);
         PickupCodec.write(out, Lifecycle.attach(pending, report));
+    }
+
+    static void writeRecovered(DataOutputStream out,Recovered result)throws IOException{
+        FileStore.uuid(out,result.actor());
+        out.writeLong(result.deadline());
+        out.writeInt(result.requested());
+        out.writeInt(result.confirmed());
+        out.writeInt(result.receipts().size());
+        for(var item:result.receipts())FileStore.uuid(out,item);
+    }
+
+    static Recovered readRecovered(DataInputStream in)throws IOException{
+        var actor=FileStore.uuid(in);
+        long deadline=in.readLong();
+        int requested=in.readInt(),confirmed=in.readInt(),length=in.readInt();
+        if(length<0 || length>in.available()/16)throw new IOException("recovered delivery receipts");
+        var items=new ArrayList<UUID>(length);
+        for(int i=0;i<length;i++)items.add(FileStore.uuid(in));
+        return new Recovered(actor,deadline,requested,confirmed,items);
     }
 
     static UUID run(byte[] payload) throws IOException {
