@@ -44,6 +44,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     public boolean permitsLearning(Tasks.Grant grant) {
         return tasks.permitsLearning(grant);
     }
+
+    public boolean permitsLearningTrial(LearnedExecution.Request request) {
+        return tasks.permitsLearningTrial(request.grant(), request.quantity());
+    }
     private Cells.Index methods(){
         var view=published;
         return view==null?new Cells.Index(0,Map.of()):view.methods();
@@ -2747,6 +2751,15 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return learning(new NativeStepEvent(execution, new LearnedTrialJournal.Condition(condition)), readOnly);
     }
 
+    private boolean permitsLearningRecord(ExecutionRecord event) {
+        var request = event.request();
+        if (!tasks.permitsLearning(request.grant())) return false;
+        boolean trainingEffect = event instanceof TrialEvent || event instanceof ArtifactEvent
+            || event instanceof LearningEvent stage && stage.prepared().stage() == Learning.Stage.DELIVER
+            || event instanceof NativeStepEvent step && step.execution() instanceof Learning.Trial;
+        return !trainingEffect || permitsLearningTrial(request);
+    }
+
     private synchronized CompletionStage<Ack> learning(ExecutionRecord event, boolean readOnly) {
         pending = null;
         var attempt = event.request();
@@ -2766,7 +2779,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 if (saved != null) {
                     return learningAck(event, saved.equals(event) ? WriteState.COMMITTED : WriteState.CONFLICT);
                 }
-                if (readOnly || !book.published || !tasks.permitsLearning(attempt.grant())
+                if (readOnly || !book.published || !permitsLearningRecord(event)
                     || !eligible(attempt.scope(), attempt.grant().actor()) || !book.allowsLearning(event)) {
                     return learningAck(event, WriteState.CONFLICT);
                 }

@@ -1846,7 +1846,7 @@ final class Root implements App {
                         Optional.of(new Learning.Rejection(call.id(), result.responseDigest(), result.responseBytes())));
                     return;
                 }
-                if (attempt.quantity() == 2 && player instanceof World && player instanceof Learned.NativeWorld) {
+                if (files.permitsLearningTrial(attempt.request()) && player instanceof World && player instanceof Learned.NativeWorld) {
                     prepare(Learning.Stage.DELIVER, result.proof(), live.cutoff());
                 } else stop(Reason.UNSUPPORTED_PRIMITIVE);
             }
@@ -1985,7 +1985,8 @@ final class Root implements App {
                     || !files.eligible(scope, attempt.grant().actor()) || !catalog.authorized(lookup.request())
                     || catalog.revision(lookup.request()) != lookup.revision()) return false;
                 var artifact = catalog.learned(lookup.request());
-                return claim instanceof LearnedWork work ? artifact.filter(work::binds).isPresent() : artifact.isEmpty();
+                return claim instanceof LearnedWork work ? artifact.filter(work::binds).isPresent()
+                    : artifact.isEmpty() && files.permitsLearningTrial(attempt);
             }
 
             private boolean arrivalHeld() { return arrived == null || arrived.arrivalHeld(); }
