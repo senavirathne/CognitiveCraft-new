@@ -32,10 +32,12 @@ public final class Real implements Contract {
             Create a reusable ordered procedure to harvest mature wheat and deposit the requested quantity.
             The current request is for %d. Actor, source, destination and quantity are bindings at use.
             Credit only new attributed wheat. An unavailable prerequisite stops the work.
-            Return exactly version and body. Use only registered operation names as strings.
-            Choose a repeat with quantity and do for one unit, or a fully expanded array.
-            The response schema lists compatible choices for each compact position.
-            Choose their order to satisfy the actual prerequisites. Bind the quantity at use.
+            Return exactly version and body. The body contains one repeat block.
+            Set repeat to "quantity". In do, choose the order of the registered operation names for one unit.
+            Each unit needs its own mature observation, fresh drop, pickup, fresh inventory reading and credit.
+            The response schema lists several allowed position choices. Each operation must appear once per unit.
+            Collecting a drop invalidates any earlier inventory reading. A transfer requires a reading after pickup.
+            Check the prerequisites in your chosen order. Use the same body for the quantity bound at execution.
             Keep at most 256 expanded instructions, 32 action attempts and 32 blocks of travel.
             Operations and prerequisites:
             %s%s
@@ -44,24 +46,21 @@ public final class Real implements Contract {
             {"model":%s,"stream":false,"format":%s,"keep_alive":"20m",
              "options":{"temperature":0,"seed":17,"num_thread":2,"num_predict":1024},
              "messages":[{"role":"user","content":%s}]}
-            """.formatted(quote(LocalModel.TAG), format(quantity), quote(prompt));
+            """.formatted(quote(LocalModel.TAG), format(), quote(prompt));
         return packet.getBytes(StandardCharsets.UTF_8);
     }
 
-    private static String format(int quantity) {
+    private static String format() {
         String positions = UNIT_CHOICES.stream().map(Real::operationSchema).collect(Collectors.joining(","));
         int width = UNIT_CHOICES.size();
-        int bound = width * Math.max(quantity, comparisonQuantity(quantity));
         return String.format(Locale.ROOT, """
             {"type":"object","additionalProperties":false,"required":["version","body"],
-             "properties":{"version":{"type":"integer","enum":[1]},"body":{"anyOf":[
-               {"type":"array","minItems":1,"maxItems":1,"items":{
-                 "type":"object","additionalProperties":false,"required":["repeat","do"],
-                 "properties":{"repeat":{"type":"string","enum":["quantity"]},
-                    "do":{"type":"array","minItems":%d,"maxItems":%d,"prefixItems":[%s]}}}},
-               {"type":"array","minItems":%d,"maxItems":256,"items":%s}
-             ]}}}
-            """, width, width, positions, bound, operationSchema(Arrays.asList(Operation.values())));
+             "properties":{"version":{"type":"integer","enum":[1]},
+              "body":{"type":"array","minItems":1,"maxItems":1,"items":{
+                "type":"object","additionalProperties":false,"required":["repeat","do"],
+                "properties":{"repeat":{"type":"string","enum":["quantity"]},
+                  "do":{"type":"array","minItems":%d,"maxItems":%d,"prefixItems":[%s]}}}}}}
+            """, width, width, positions);
     }
 
     private static String operationSchema(List<Operation> operations) {
