@@ -17,6 +17,7 @@ import net.minecraft.world.level.pathfinder.Path;
 /** Host-thread handle for one exact navigation. Never commandeer an unrelated path. */
 final class FabricMovement implements Learned.ManagedNavigator {
     private static final long PATH_MEMORY_TICKS = 40 + 20;
+    private static final double SOURCE_FINAL_SPEED = .35;
     private final ServerPlayer player;
     private final Villager actor;
     private final BooleanSupplier connected;
@@ -175,9 +176,15 @@ final class FabricMovement implements Learned.ManagedNavigator {
             reservation = path;
         }
         owned=path;
-        effectArrival.ifPresent(intent -> FabricPathArrival.of(path).cc$requireArrival(() ->
-            !holdsNativePath() || intent.reached(new Position(actor.level().getGameTime(),
-                actor.getX(), actor.getY(), actor.getZ()))));
+        effectArrival.ifPresent(intent -> FabricPathArrival.of(path).cc$requireArrival(() -> {
+            if (!holdsNativePath() || !connected.getAsBoolean()) return true;
+            boolean reached = intent.reached(new Position(actor.level().getGameTime(),
+                actor.getX(), actor.getY(), actor.getZ()));
+            if (!reached && intent.sourceBraking() && navigation.getPath() == path) {
+                navigation.setSpeedModifier(SOURCE_FINAL_SPEED);
+            }
+            return reached;
+        }));
         if(navigation.moveTo(path,.65) && navigation.getPath()==owned && allowed(owned))return true;
         // Once submitted, even a failed acknowledgement needs a single owned stop and a fence.
         throw new IllegalStateException("unconfirmed navigation");

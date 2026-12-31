@@ -2168,7 +2168,8 @@ final class Root implements App {
                         return;
                     }
                     movement = Optional.of(new Learned.Intent(claim.executionWindow(), request, target.orElseThrow(),
-                        operation, next.ordinal(), order.attempts(), order.travel(), true));
+                        operation, next.ordinal(), order.attempts(), order.travel(), true,
+                        next.operation() == Operation.WALK_SOURCE));
                 }
                 action = new LearnedTrial.Action(next.ordinal(), next.operation(), operation, tick, movement);
                 if (!order.permits(action)) {

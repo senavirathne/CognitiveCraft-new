@@ -22,7 +22,7 @@ final class Motion<R> {
     private final long entry, workEnd, cleanupLimit;
     private final Receipt<R> receipt;
     private final Navigator navigator;
-    private final Predicate<Position> reached;
+    private final Predicate<Position> reached, settledReach;
     private final Predicate<Position> present;
     private final BooleanSupplier still, nativeOwnerBusy;
     private final boolean allowBrakingArrival;
@@ -40,16 +40,17 @@ final class Motion<R> {
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
            int attempts, double spent, Receipt<R> receipt) {
         this(target, entry, workEnd, cleanupLimit, navigator, attempts, spent, position -> position.reached(target),
-            position -> false, () -> false, () -> false, false, receipt);
+            position -> position.reached(target), position -> false, () -> false, () -> false, false, receipt);
     }
 
     Motion(Point target, long entry, long workEnd, long cleanupLimit, Navigator navigator,
-           int attempts, double spent, Predicate<Position> reached, Predicate<Position> present,
-           BooleanSupplier still, BooleanSupplier nativeOwnerBusy, boolean allowBrakingArrival,
+           int attempts, double spent, Predicate<Position> reached, Predicate<Position> settledReach,
+           Predicate<Position> present, BooleanSupplier still, BooleanSupplier nativeOwnerBusy, boolean allowBrakingArrival,
            Receipt<R> receipt) {
         this.target = Objects.requireNonNull(target);
         this.navigator = Objects.requireNonNull(navigator);
         this.reached = Objects.requireNonNull(reached);
+        this.settledReach = Objects.requireNonNull(settledReach);
         this.present = Objects.requireNonNull(present);
         this.still = Objects.requireNonNull(still);
         this.nativeOwnerBusy = Objects.requireNonNull(nativeOwnerBusy);
@@ -135,11 +136,12 @@ final class Motion<R> {
         var at=sample(tick);
         if(prev.distance(at)>1 || Report.travel(path)>remaining)return finish(Outcome.UNCERTAIN);
         if (settlingFinishedPath) {
-            reachedDuringBraking = reached.test(at) && (reachedDuringBraking || tick <= cutoff && tick < workEnd);
+            reachedDuringBraking = settledReach.test(at)
+                && (reachedDuringBraking || reached.test(at) && tick <= cutoff && tick < workEnd);
         }
         int n=path.size();
         if(n-workSamples>=2 && prev.distance(at)==0 && path.get(n-3).distance(at)==0){
-            if(pending==Outcome.ARRIVED && !reached.test(at))
+            if(pending==Outcome.ARRIVED && !settledReach.test(at))
                 return finish(Outcome.UNCERTAIN);
             return finish(settlingFinishedPath && reachedDuringBraking ? Outcome.ARRIVED : pending);
         }

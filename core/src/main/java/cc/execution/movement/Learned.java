@@ -20,6 +20,7 @@ import static cc.execution.movement.Contract.*;
 /** Navigation in a confirmed learning delivery phase uses explicitly bound source and chest approaches. */
 public final class Learned {
     private static final double PICKUP_APPROACH = .20;
+    private static final double PICKUP_REST = .25;
 
     public enum Purpose { SOURCE, DESTINATION }
 
@@ -43,7 +44,13 @@ public final class Learned {
     }
 
     public record Intent(LearnedExecution.Window executionWindow, Tasks.Read read, Target target, UUID operation,
-                         int ordinal, int precedingAttempts, double previousTravel, boolean effectReach) {
+                         int ordinal, int precedingAttempts, double previousTravel, boolean effectReach,
+                         boolean sourceBraking) {
+        public Intent(LearnedExecution.Window window, Tasks.Read read, Target target, UUID operation,
+                      int ordinal, int precedingAttempts, double previousTravel, boolean effectReach) {
+            this(window, read, target, operation, ordinal, precedingAttempts, previousTravel, effectReach, false);
+        }
+
         public Intent(Learning.Activation window, Tasks.Read read, Target target, UUID operation,
                       int ordinal, int precedingAttempts, double previousTravel) {
             this(window, read, target, operation, ordinal, precedingAttempts, previousTravel, false);
@@ -66,7 +73,7 @@ public final class Learned {
                 || context.epoch() != attempt.epoch() || context.generation() != attempt.generation()
                 || context.budget().start() != executionWindow.entry() || context.deadline() != executionWindow.cutoff()
                 || context.budget().reserve() != Learning.SETTLEMENT_RESERVE
-                || !target.belongsTo(attempt.grant())
+                || !target.belongsTo(attempt.grant()) || sourceBraking && (!effectReach || target.purpose() != Purpose.SOURCE)
                 || ordinal < 1 || ordinal > 256
                 || precedingAttempts < 0 || precedingAttempts >= 32
                 || !(previousTravel >= 0 && previousTravel <= 32)
@@ -79,15 +86,22 @@ public final class Learned {
         private boolean alreadyInReach(Position at) {
             if (!at.reached(target.approach())) return false;
             if (target.purpose() == Purpose.SOURCE) {
-                var source = target.approach();
-                return !effectReach || Math.hypot(at.x() - (source.x() + .5), at.z() - (source.z() + .5))
-                    <= PICKUP_APPROACH;
+                return !effectReach || sourceOffset(at) <= PICKUP_APPROACH;
             }
             return LearnedDeposit.inReach(read.grant().target(), at.x(), at.y(), at.z());
         }
 
         public boolean reached(Position at) {
             return effectReach ? alreadyInReach(at) : at.reached(target.approach());
+        }
+
+        public boolean settled(Position at) {
+            return sourceBraking ? at.reached(target.approach()) && sourceOffset(at) <= PICKUP_REST : reached(at);
+        }
+
+        private double sourceOffset(Position at) {
+            var source = target.approach();
+            return Math.hypot(at.x() - (source.x() + .5), at.z() - (source.z() + .5));
         }
 
         public long sequence() { return 10L + 2L * ordinal; }
@@ -237,7 +251,7 @@ public final class Learned {
                 ? !intent.reached(lastWork) && brakingArrival(intent, path, work, legCutoff)
                 : intent.reached(lastWork);
             if (outcome == Outcome.ARRIVED && (work < 2 || intent.reached(path.getFirst())
-                || !timelyArrival || !intent.reached(path.getLast()))
+                || !timelyArrival || !intent.settled(path.getLast()))
                 || outcome == Outcome.TIMEOUT && lastWork.tick() != legCutoff) {
                 throw new IllegalArgumentException("unverified learned movement outcome");
             }
@@ -246,8 +260,8 @@ public final class Learned {
         private static boolean brakingArrival(Intent intent, List<Position> path, int work, long legCutoff) {
             for (int i = path.size() - 1; i >= work; i--) {
                 var sample = path.get(i);
-                if (!intent.reached(sample)) return false;
-                if (sample.tick() <= legCutoff && sample.tick() < intent.workEnd()) return true;
+                if (!intent.settled(sample)) return false;
+                if (intent.reached(sample) && sample.tick() <= legCutoff && sample.tick() < intent.workEnd()) return true;
             }
             return false;
         }
@@ -263,7 +277,7 @@ public final class Learned {
         var observer = navigator instanceof Presence presence ? presence : null;
         managed = navigator instanceof ManagedNavigator holder ? holder : null;
         motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
-            navigator, intent.precedingAttempts(), intent.previousTravel(), intent::reached,
+            navigator, intent.precedingAttempts(), intent.previousTravel(), intent::reached, intent::settled,
             observer == null ? position -> false : intent::alreadyInReach, observer == null ? () -> false : observer::still,
             managed == null ? () -> false : managed::waitingForNativeOwner, intent.effectReach(), this::report);
     }
