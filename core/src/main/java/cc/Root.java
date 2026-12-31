@@ -1884,6 +1884,15 @@ final class Root implements App {
                         || order.stopped().filter(LearnedTrial.Stopped::uncertain).isPresent()) {
                         uncertainMotion.add(attempt.grant().actor());
                     }
+                    if (moving != null) {
+                        try {
+                            moving.cancel(tick);
+                        } catch (RuntimeException failure) {
+                            // The unresolved operation remains fenced.
+                        } finally {
+                            moving = null;
+                        }
+                    }
                     graph.learnedLeases.release(claim);
                 }
 

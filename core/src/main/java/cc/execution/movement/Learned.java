@@ -112,6 +112,10 @@ public final class Learned {
         boolean still();
     }
 
+    public interface ManagedNavigator extends Presence {
+        void release();
+    }
+
     public record Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped,
                          boolean alreadyPresent, boolean reachedWhileBraking) {
         public Report(Intent intent, Outcome outcome, List<Position> samples, int workSamples, boolean stopped) {
@@ -209,10 +213,12 @@ public final class Learned {
     }
 
     private final Motion<Report> motion;
+    private final ManagedNavigator managed;
 
     public Learned(Intent intent, Confirmation confirmed, long tick, Navigator navigator) {
         if (!confirmed.permits(intent, tick)) throw new IllegalArgumentException("unconfirmed learned movement");
         var observer = navigator instanceof Presence presence ? presence : null;
+        managed = navigator instanceof ManagedNavigator holder ? holder : null;
         motion = new Motion<>(intent.target().approach(), tick, intent.workEnd(), intent.workEnd() + 20,
             navigator, intent.precedingAttempts(), intent.previousTravel(), intent::reached,
             observer == null ? position -> false : intent::alreadyInReach, observer == null ? () -> false : observer::still,
@@ -224,14 +230,23 @@ public final class Learned {
     }
 
     public Optional<Report> advance(long tick, boolean authorized) {
-        return motion.advance(tick, authorized);
+        return settled(motion.advance(tick, authorized));
     }
 
     public Optional<Report> requestStop(long tick) {
-        return motion.requestStop(tick);
+        return settled(motion.requestStop(tick));
     }
 
     public Report cancel(long tick) {
-        return motion.cancel(tick);
+        try {
+            return motion.cancel(tick);
+        } finally {
+            if (managed != null) managed.release();
+        }
+    }
+
+    private Optional<Report> settled(Optional<Report> result) {
+        if (result.isPresent() && managed != null) managed.release();
+        return result;
     }
 }

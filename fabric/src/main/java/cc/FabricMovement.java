@@ -9,26 +9,31 @@ import cc.execution.movement.Learned;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.ai.Brain;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.level.pathfinder.Path;
 
 /** Host-thread handle for one exact navigation. Never commandeer an unrelated path. */
-final class FabricMovement implements Learned.Presence {
+final class FabricMovement implements Learned.ManagedNavigator {
+    private static final long PATH_MEMORY_TICKS = 40 + 20;
     private final ServerPlayer player;
     private final Villager actor;
     private final BooleanSupplier connected;
     private final BooleanSupplier targetCurrent;
     private final BlockPos target;
+    private final boolean coordinateNativePath;
     private Path owned;
     private boolean stopped;
 
     private FabricMovement(ServerPlayer player, Villager actor, BlockPos target,
-                           BooleanSupplier connected, BooleanSupplier targetCurrent) {
+                           BooleanSupplier connected, BooleanSupplier targetCurrent, boolean coordinateNativePath) {
         this.player = player;
         this.actor = actor;
         this.target = target;
         this.connected = connected;
         this.targetCurrent = targetCurrent;
+        this.coordinateNativePath = coordinateNativePath;
     }
 
     static Optional<Navigator> bind(ServerPlayer player,Ticket ticket,Cells.Sample sample,BooleanSupplier connected){
@@ -37,7 +42,7 @@ final class FabricMovement implements Learned.Presence {
             !sample.point().equals(g.first()) || sample.revision()!=player.level().getLevelData().getGameTime() ||
             !(player.level().getEntity(g.actor()) instanceof Villager actor))return Optional.empty();
         var result = new FabricMovement(player, actor, block(sample.point()), connected, () ->
-            sourceCurrent(player, sample.read(), sample.point(), sample.state()));
+            sourceCurrent(player, sample.read(), sample.point(), sample.state()), false);
         return result.permitted()?Optional.of(result):Optional.empty();
     }
 
@@ -83,7 +88,7 @@ final class FabricMovement implements Learned.Presence {
             current = () -> walkableApproach(player, at) && player.mayInteract(level, chest)
                 && FabricInventoryRead.loadedChest(player, chest).orElse(null) == destination;
         }
-        var result = new FabricMovement(player, actor, at, connected, current);
+        var result = new FabricMovement(player, actor, at, connected, current, true);
         return result.permitted() ? Optional.of(result) : Optional.empty();
     }
 
@@ -130,7 +135,8 @@ final class FabricMovement implements Learned.Presence {
             player.level().getEntity(actor.getUUID())!=actor || actor.isLeashed() ||
             actor.distanceToSqr(target.getX()+.5,target.getY(),target.getZ()+.5)>64)return false;
         if (!targetCurrent.getAsBoolean()) return false;
-        return stopped?isolated():owned==null || actor.getNavigation().getPath()==owned && allowed(owned);
+        if (stopped) return isolated();
+        return owned == null || actor.getNavigation().getPath() == owned && allowed(owned) && holdsNativePath();
     }
     private boolean allowed(Path path){
         if(!path.canReach() || !target.equals(path.getTarget()) || path.getNodeCount()<1 ||
@@ -145,12 +151,15 @@ final class FabricMovement implements Learned.Presence {
     public boolean start(){
         var navigation=actor.getNavigation();
         if(owned!=null || !permitted() || !navigation.isDone() || !actor.onGround())return false;
+        var brain = actor.getBrain();
+        if (coordinateNativePath && brain.hasMemoryValue(MemoryModuleType.PATH)) return false;
         // Vanilla's bounded search uses the requested range plus an eight-block margin.
         var here=actor.blockPosition();
         for(int x=-16;x<=16;x+=16)for(int z=-16;z<=16;z+=16)
             if(!FabricWorld.loaded(player,here.offset(x,0,z)))return false;
         var path=navigation.createPath(target,0,8);
         if(path==null || !allowed(path) || !permitted())return false;
+        if (coordinateNativePath && !claimNativePath(brain, path)) return false;
         owned=path;
         if(navigation.moveTo(path,.65) && navigation.getPath()==owned && allowed(owned))return true;
         // Once submitted, even a failed acknowledgement needs a single owned stop and a fence.
@@ -172,6 +181,25 @@ final class FabricMovement implements Learned.Presence {
         return stopped && owned!=null && actor.level()==player.level() && !actor.isRemoved() &&
             actor.isAlive() && actor.level().getEntity(actor.getUUID())==actor &&
             !actor.isLeashed() && !actor.isPassenger() && !actor.isSleeping() &&
-            actor.getNavigation().getPath()==null;
+            actor.getNavigation().getPath()==null && holdsNativePath();
+    }
+
+    private boolean holdsNativePath() {
+        return !coordinateNativePath || actor.getBrain().getMemory(MemoryModuleType.PATH).orElse(null) == owned;
+    }
+
+    // Native MoveToTargetSink starts only while this slot is empty.
+    static boolean claimNativePath(Brain<?> brain, Path path) {
+        if (brain.hasMemoryValue(MemoryModuleType.PATH)) return false;
+        brain.setMemoryWithExpiry(MemoryModuleType.PATH, path, PATH_MEMORY_TICKS);
+        return brain.getMemory(MemoryModuleType.PATH).orElse(null) == path;
+    }
+
+    static void releaseNativePath(Brain<?> brain, Path path) {
+        if (brain.getMemory(MemoryModuleType.PATH).orElse(null) == path) brain.eraseMemory(MemoryModuleType.PATH);
+    }
+
+    @Override public void release() {
+        if (coordinateNativePath && owned != null) releaseNativePath(actor.getBrain(), owned);
     }
 }
