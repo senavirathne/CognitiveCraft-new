@@ -67,6 +67,37 @@ final class FabricInventoryRead {
             .map(again -> new LearnedTrial.Inventory(before, revision, true));
     }
 
+    static Optional<Contract.Result> afterTransfer(ServerPlayer player, Tasks.Read read,
+                                                       String pin, BooleanSupplier current) {
+        var first = locate(player, read, current).orElse(null);
+        if (first == null || !idle(first.actor())) return Optional.empty();
+        var level = player.level();
+        long revision = level.getLevelData().getGameTime();
+        var id = Identifier.tryParse(read.grant().item());
+        var item = id == null ? null : BuiltInRegistries.ITEM.getOptional(id).orElse(null);
+        if (item == null) return Optional.empty();
+        var requested = item.getDefaultInstance();
+        var stock = slots(first.carried(), requested, Contract.ACTOR_SLOTS);
+        var chest = slots(first.chest(), requested, Contract.DESTINATION_SLOTS);
+        if (stock.isEmpty() || chest.isEmpty()
+            || locate(player, read, current).filter(first::sameObjects).isEmpty() || !idle(first.actor())
+            || !stock.equals(slots(first.carried(), requested, Contract.ACTOR_SLOTS))
+            || !chest.equals(slots(first.chest(), requested, Contract.DESTINATION_SLOTS))
+            || player.level() != level || level.getLevelData().getGameTime() != revision
+            || !current.getAsBoolean()) return Optional.empty();
+        var ctx = read.context();
+        var grant = read.grant();
+        return Optional.of(new Contract.Result(ctx.scope(), ctx.run(), ctx.epoch(), ctx.generation(),
+            ctx.tick(), ctx.deadline(), grant.actor(), grant.dimension(), grant.target(), grant.item(),
+            pin, revision, stock.get(), chest.get()));
+    }
+
+    private static boolean idle(Villager actor) {
+        return actor.onGround() && !actor.isSleeping() && !actor.isPassenger() && !actor.isLeashed()
+            && actor.getDeltaMovement().horizontalDistanceSqr() == 0 && actor.getNavigation().isDone()
+            && !actor.getBrain().hasMemoryValue(net.minecraft.world.entity.ai.memory.MemoryModuleType.PATH);
+    }
+
     private static Optional<Loaded> locate(ServerPlayer player, Tasks.Read read, BooleanSupplier connected) {
         var level = player.level();
         var grant = read.grant();

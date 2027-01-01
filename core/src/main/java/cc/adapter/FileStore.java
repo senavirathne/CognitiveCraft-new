@@ -17,6 +17,7 @@ import cc.contract.Learning;
 import cc.contract.DeliveryProgress;
 import cc.contract.DeliveryProgress.Continuation;
 import cc.contract.DeliveryProgress.Demand;
+import cc.execution.deposit.Contract.TransferChange;
 import cc.execution.deposit.Contract.TransferReport;
 import cc.execution.deposit.Contract.TransferTicket;
 import cc.execution.movement.BatchRoute;
@@ -609,7 +610,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private record Published(ConcurrentMap<UUID,Head> heads,Window window,
             int count,Set<UUID> held,Roster roster,Cells.Index methods,Map<UUID,DeliveryProgress> deliveries,
             Map<cc.contract.Lookup.Key, State> learnedMethods,
-            Map<UUID,DeliveryProgress.Recovered> learnedOpen)
+            Map<UUID,DeliveryProgress.Recovered> learnedOpen, Map<UUID,Boundary> boundaries)
             implements Lifecycle.Reservations {
         public boolean includes(UUID run){return held.contains(run);}
         public boolean reserved(Status status){
@@ -632,7 +633,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         // the count alone is decisive, even for a private handoff.
         var held=book.held;
         published=new Published(heads,book.watched,held.size(),held.size()>64?Set.of():Set.copyOf(held),
-            book.roster(),book.index(),book.deliveryView(),book.learnedMethods(),book.learnedOpenView());
+            book.roster(),book.index(),book.deliveryView(),book.learnedMethods(),book.learnedOpenView(),
+            book.boundaryView());
     }
     // A Driver may forward prepare and delay or lose its acknowledgement.
     // Pair the binding with the actual writer before it can retire any rows.
@@ -690,6 +692,43 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             return Optional.empty();
         return Optional.of(new DeliveryOpening(head,progress));
     }
+    // Only the writer inspects the journal. A later request receives no handle to the old lease.
+    public enum TransferState { BLOCKED, RECHECK, FOLLOWED }
+    private record Boundary(LearnedWork old, TransferChange transfer, TransferState state) {}
+
+    public TransferState transferState(UUID run) {
+        var view = published;
+        var boundary = view == null ? null : view.boundaries().get(run);
+        return boundary == null ? TransferState.BLOCKED : boundary.state();
+    }
+
+    public boolean matchesBoundary(UUID run, LearnedWork work, long tick,
+                                   cc.execution.inventoryread.Contract.Result facts) {
+        var view = published;
+        if (view == null || facts == null) return false;
+        var boundary = view.boundaries().get(run);
+        var head = view.heads().get(run);
+        if (boundary == null || boundary.state() != TransferState.RECHECK
+            || head == null || head.phase() != Phase.CLOSED || head.refused()) return false;
+        var old = boundary.old();
+        var req = work.request();
+        var grant = req.grant();
+        var change = boundary.transfer();
+        return head.scope().equals(req.scope()) && old.request().grant().equals(grant)
+            && old.pin().equals(work.pin()) && old.admission().equals(work.admission())
+            && !old.lease().equals(work.lease()) && !old.request().run().equals(req.run())
+            && !old.request().trace().equals(req.trace()) && req.scope().equals(facts.scope())
+            && facts.run().equals(req.run()) && facts.epoch() == req.epoch()
+            && facts.generation() == req.generation() && facts.tick() == tick
+            && facts.deadline() == work.executionWindow().cutoff() && facts.pin().equals(work.pin())
+            && facts.actor().equals(grant.actor()) && facts.dimension().equals(grant.dimension())
+            && facts.destination().equals(grant.target()) && facts.item().equals(grant.item())
+            && facts.revision() >= change.revision() && change.chestAfter().equals(facts.destinationInventory())
+            && change.actorAfter().actor().equals(facts.actor())
+            && change.actorAfter().slots().equals(facts.actorInventory().ordered().stream()
+                .map(cc.execution.inventoryread.Contract.SlotInfo::stack).toList());
+    }
+
     public Optional<Snapshot> recoveredDelivery(Snapshot original){
         var view=published;
         var run=original.status().run();
@@ -1195,6 +1234,53 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         private void refreshLearned(UUID run){
             var result=learnedProgress.get(run).recovered();
             if(!result.equals(learnedOpen.put(run,result)))learnedOpenSnapshot=null;
+        }
+
+        private final Map<UUID,Boundary> boundaries = new HashMap<>();
+        private final Map<UUID,UUID> priorTransfer = new HashMap<>();
+        private Map<UUID,Boundary> boundarySnapshot = Map.of();
+        Map<UUID,Boundary> boundaryView() {
+            if (boundarySnapshot == null) boundarySnapshot = Map.copyOf(boundaries);
+            return boundarySnapshot;
+        }
+        private void rememberBoundary(Status status) {
+            var result = status.delivery().orElse(null);
+            if (result == null || result.confirmed() == 0) return;
+            UUID run = status.run();
+            var state = learnedProgress.get(run);
+            if (state == null || !(state.execution() instanceof LearnedWork work)
+                || state.pending().isPresent() || state.stopped().isPresent() || state.sharedTrip() || state.singleReturn())
+                return;
+            // A distinct, fully verified ordinary delivery on the same binding supersedes
+            // only the earlier comparison. The earlier terminal and receipts stay protected.
+            if (result.remaining() == 0 && result.live().isPresent() && state.delivered()) {
+                var prior = priorTransfer.get(result.actor());
+                var old = boundaries.get(prior);
+                if (old != null && old.old().request().grant().equals(work.request().grant())
+                    && old.old().request().scope().equals(work.request().scope())
+                    && old.old().pin().equals(work.pin()) && old.old().admission().equals(work.admission())
+                    && !prior.equals(run) && !old.old().lease().equals(work.lease())) {
+                    boundaries.put(prior, new Boundary(old.old(), old.transfer(), TransferState.FOLLOWED));
+                    priorTransfer.remove(result.actor());
+                    boundarySnapshot = null;
+                }
+                return;
+            }
+            if (!result.learnedRecovery() || result.remaining() == 0 || !state.recovered().equals(result)) return;
+            var operations = learnedOperations.get(run);
+            if (operations == null || operations.isEmpty()) return;
+            // Ordering is verified when each step enters the bounded execution journal.
+            var last = operations.get(Collections.max(operations.keySet()));
+            if (!(last.step() instanceof LearnedTrialJournal.Report step)) return;
+            var change = switch (step.value().evidence()) {
+                case LearnedTrial.LearnedTransfer t -> t.report().change();
+                case LearnedTrial.Transfer t -> t.report().change();
+                default -> Optional.<TransferChange>empty();
+            };
+            if (change.isEmpty() || !result.receipts().getLast().equals(change.get().ticket().operation())) return;
+            priorTransfer.put(result.actor(), run);
+            boundaries.put(run, new Boundary(work, change.get(), TransferState.RECHECK));
+            boundarySnapshot = null;
         }
 
         private Map<UUID,DeliveryProgress> deliveryView=Map.of();
@@ -1951,7 +2037,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var fingerprint=digest.digest(event.payload());
             // Apply the same reservation rule to the opening and every
             // successor. A clean terminal releases it. An uncertain one does not.
-            if(status.phase()==Phase.CLOSED && learnedOpen.remove(status.run())!=null)learnedOpenSnapshot=null;
+            if (status.phase() == Phase.CLOSED && learnedOpen.remove(status.run()) != null) {
+                learnedOpenSnapshot = null;
+                rememberBoundary(status);
+            }
             Status answer=null;
             if(watched!=null && watched.includes(row.scope())){
                 if(Lifecycle.reserved(status))held.add(status.run());

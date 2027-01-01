@@ -75,6 +75,19 @@ final class Root implements App {
     // join must not revive a departed connection or its pending submission.
     private record Session(long epoch,boolean connected){}
     // Serialize competing offers until the existing writer has settled the first.
+    private final Map<UUID,UUID> settledTransfers = new HashMap<>();
+    private void holdMotion(UUID actor) {
+        settledTransfers.remove(actor);
+        uncertainMotion.add(actor);
+    }
+    private void restoreHold(UUID actor, UUID run) {
+        var state = store instanceof FileStore files ? files.transferState(run) : FileStore.TransferState.BLOCKED;
+        if (state == FileStore.TransferState.FOLLOWED) return;
+        if (state == FileStore.TransferState.RECHECK) {
+            if (uncertainMotion.add(actor)) settledTransfers.put(actor, run);
+            else if (!run.equals(settledTransfers.get(actor))) settledTransfers.remove(actor);
+        } else holdMotion(actor);
+    }
     private final Set<UUID> uncertainMotion=new HashSet<>();
     private final Map<UUID,UUID> enrolling=new HashMap<>();
     private final Map<UUID,Session> sessions=new HashMap<>();
@@ -91,7 +104,7 @@ final class Root implements App {
     private final Set<UUID> uncertainDrops=new HashSet<>();
     private boolean unavailable(UUID id){return receipts.contains(id) || uncertainDrops.contains(id);}
     private void hold(cc.execution.harvest.Contract.Report report){
-        uncertainMotion.add(report.ticket().grant().actor());
+        holdMotion(report.ticket().grant().actor());
         report.change().ifPresent(c->c.drops().forEach(d->uncertainDrops.add(d.entity())));
     }
     // Each unresolved save owns a protected status or a private pending-start slot.
@@ -317,13 +330,13 @@ final class Root implements App {
     private void restore(Snapshot row,boolean interrupted){
         if(Lifecycle.refused(row.status()))return;
         row.status().delivery().ifPresent(delivery->{
-            if(delivery.remaining()>0)uncertainMotion.add(delivery.actor());
+            if(delivery.remaining()>0)restoreHold(delivery.actor(), row.status().run());
             if(interrupted)receipts.addAll(delivery.receipts());
         });
         // Keep the saved terminal distinct from a temporary storage fence.
         // Its private presentation is derived only at the owner boundary.
         row.status().motion().filter(r->r.outcome()==Contract.Outcome.UNCERTAIN)
-            .ifPresent(r->uncertainMotion.add(r.ticket().grant().actor()));
+            .ifPresent(r->holdMotion(r.ticket().grant().actor()));
         row.status().harvest().filter(h->h.outcome()==cc.execution.harvest.Contract.Outcome.UNCERTAIN)
             .ifPresent(this::hold);
         row.status().pickup().filter(p->p.outcome()==cc.execution.pickup.Contract.Outcome.UNCERTAIN)
@@ -968,7 +981,7 @@ final class Root implements App {
                     cc.execution.deposit.Contract.TransferOutcome.UNCERTAIN);
                 if(deposited.outcome()==cc.execution.deposit.Contract.TransferOutcome.UNCERTAIN){
                     hold(harvested);
-                    uncertainMotion.add(transfer.pickup().ticket().origin().ticket().grant().actor());
+                    holdMotion(transfer.pickup().ticket().origin().ticket().grant().actor());
                     status=Lifecycle.interrupt(depositIntent.status(),false);
                 }
                 status=attach(status,deposited);
@@ -992,7 +1005,7 @@ final class Root implements App {
             if(ticket!=null && revision==1){
                 if(report==null)report=new Report(ticket,Contract.Outcome.DENIED,List.of());
                 if(report.outcome()==Contract.Outcome.UNCERTAIN){
-                    uncertainMotion.add(ticket.grant().actor());
+                    holdMotion(ticket.grant().actor());
                     status=Lifecycle.interrupt(admission.status(),false);
                 }
                 status=attach(status,report);
@@ -1267,7 +1280,7 @@ final class Root implements App {
                 }
                 if(depositIntent!=null){
                     interrupted=Lifecycle.interrupt(depositIntent.status(),false);
-                    uncertainMotion.add(crop.grant().actor());
+                    holdMotion(crop.grant().actor());
                     hold(harvested);
                 }else if(collecting!=null){
                     interrupted=Lifecycle.interrupt(pickupIntent.status(),false);
@@ -1285,7 +1298,7 @@ final class Root implements App {
                     stopNavigation();
                     interrupted=Lifecycle.interrupt(admission.status(),report==null);
                     if(report!=null){
-                        uncertainMotion.add(ticket.grant().actor());
+                        holdMotion(ticket.grant().actor());
                         interrupted=attach(interrupted,report.uncertain());
                     }
                 }
@@ -1720,9 +1733,23 @@ final class Root implements App {
                 var grant = work.request().grant();
                 return pendingWork == this && phase == Phase.ACTIVE && accepted && valid(source)
                     && generation == work.request().generation() && tick < work.workEnd()
-                    && !uncertainMotion.contains(grant.actor()) && permitsLearning(files, grant)
+                    && (!uncertainMotion.contains(grant.actor()) || settledTransfers.containsKey(grant.actor()))
+                    && files.eligible(scope, grant.actor()) && catalog.authorized(lookup.request())
+                    && permitsLearning(files, grant)
                     && catalog.revision(lookup.request()) == lookup.revision()
                     && catalog.learned(lookup.request()).filter(artifact::equals).filter(work::binds).isPresent();
+            }
+
+            private boolean reconciled(UUID prior) {
+                var grant = work.request().grant();
+                var first = lookup.request().authorized().context();
+                var fresh = new Context(scope, source.epoch(), id, generation, deadline, first.budget(),
+                    first.sequence(), first.predecessor(), tick, false);
+                var read = new Tasks.Read(fresh, source, command, grant);
+                var observed = nativeWorld.afterTransfer(read, work.pin(), this::current);
+                return pendingWork == this && current() && fresh.tick() == tick
+                    && prior.equals(settledTransfers.get(grant.actor()))
+                    && files.matchesBoundary(prior, work, tick, observed.orElse(null));
             }
 
             private void closeWith(Answer answer) {
@@ -1779,6 +1806,12 @@ final class Root implements App {
                 if (!validated.isDone()) return;
                 if (!current()) { closeWith(Answer.LOOKUP_STALE); return; }
                 var review = validated.join();
+                var actor = work.request().grant().actor();
+                var prior = settledTransfers.get(actor);
+                if (prior != null && (review.shortfall().isPresent() || !reconciled(prior))) {
+                    if (pendingWork == this) closeWith(Answer.LOOKUP_STALE);
+                    return;
+                }
                 if (review.shortfall().isPresent()) {
                     checkDefect(review.shortfall().getAsInt());
                     return;
@@ -1797,6 +1830,7 @@ final class Root implements App {
                 }
                 try {
                     nativeRun = new NativeRun(files, lookup, world, nativeWorld, work, candidate);
+                    if (prior != null && settledTransfers.remove(actor, prior)) uncertainMotion.remove(actor);
                 } catch (RuntimeException failure) {
                     graph.learnedLeases.release(work);
                     throw failure;
@@ -2197,7 +2231,7 @@ final class Root implements App {
                 releaseArrival();
                 if (moving != null || order.pending().isPresent() && offered == null
                     || order.stopped().filter(LearnedTrial.Stopped::uncertain).isPresent()) {
-                    uncertainMotion.add(attempt.grant().actor());
+                    holdMotion(attempt.grant().actor());
                 }
                 if (moving != null) {
                     try {
@@ -2928,7 +2962,7 @@ final class Root implements App {
             }
 
             void holdActor(){
-                if(touched)uncertainMotion.add(demand.grant().actor());
+                if(touched)holdMotion(demand.grant().actor());
             }
 
             boolean sameOpening(Snapshot row){

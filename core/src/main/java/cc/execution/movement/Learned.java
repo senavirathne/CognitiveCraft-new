@@ -225,6 +225,12 @@ public final class Learned {
         }
 
         Optional<Navigator> learnedNavigation(Confirmation confirmed, long tick, BooleanSupplier current);
+        /** Same-turn observation only. A previous transfer never authorizes a new effect. */
+        default Optional<cc.execution.inventoryread.Contract.Result> afterTransfer(
+                Tasks.Read read, String pin, BooleanSupplier current) {
+            return Optional.empty();
+        }
+
         Optional<LearnedTrial.Inventory> learnedInventory(Tasks.Read read, BooleanSupplier current);
         default Optional<LearnedDeposit.Destination> bindLearnedDeposit(
                 LearnedDeposit.Ticket ticket, PrincipalSource source) {
