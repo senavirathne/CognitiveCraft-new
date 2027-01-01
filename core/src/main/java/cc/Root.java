@@ -2173,6 +2173,7 @@ final class Root implements App {
             private final LearnedExecution.Request attempt;
             private final cc.research.generationrequest.Contract.Candidate candidate;
             private final LearnedTrial order;
+            private final boolean linkedRepair;
             private Saving saving;
             private CompletableFuture<Ack> offered, checked;
             private java.util.function.Supplier<CompletionStage<Ack>> read;
@@ -2203,9 +2204,11 @@ final class Root implements App {
                 this.candidate = candidate;
                 order = new LearnedTrial(claim, candidate);
                 if (claim instanceof Learning.Trial trial) {
+                    linkedRepair = trial.attempt().repair().isPresent();
                     offer(Saving.CLAIM, claim.position(), files.openLearnedTrial(trial), () -> files.readLearnedTrial(trial));
                 } else {
                     var work = (LearnedWork) claim;
+                    linkedRepair = files.usesRepairedMethod(work);
                     offer(Saving.CLAIM, claim.position(), files.openLearnedWork(work, false),
                         () -> files.openLearnedWork(work, true));
                 }
@@ -2328,8 +2331,9 @@ final class Root implements App {
                     if (confirmation == null) return;
                     var confirmedStep = saving;
                     saved(confirmation);
-                    if (batched() && (confirmedStep == Saving.RESULT || confirmedStep == Saving.CONDITION)
-                        && offered == null && !order.delivered() && working()) {
+                    boolean continueNow = confirmedStep == Saving.RESULT && (batched() || linkedRepair)
+                        || confirmedStep == Saving.CONDITION && batched();
+                    if (continueNow && offered == null && !order.delivered() && working()) {
                         // The next physical arm still needs its own writer confirmation.
                         next();
                     }

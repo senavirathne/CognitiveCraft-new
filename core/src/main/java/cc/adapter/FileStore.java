@@ -3162,6 +3162,13 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return view == null ? null : view.learnedMethods().get(key);
     }
 
+    /** Classifies this exact work claim. Authority and the live lease are checked on every turn. */
+    public boolean usesRepairedMethod(LearnedWork work) {
+        var state = learnedState(work.key());
+        return state != null && state.revision() == work.catalogRevision()
+            && state.successor().filter(work::binds).isPresent();
+    }
+
     public CompletionStage<Ack> learnedDefect(Defect defect, boolean readOnly) {
         return learning(new DefectEvent(defect), readOnly);
     }
