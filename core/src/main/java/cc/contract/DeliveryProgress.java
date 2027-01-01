@@ -153,7 +153,11 @@ public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Op
 
     /** Private terminal facts derived from a verified prefix. Historic closures have no live boundary. */
     public record Recovered(UUID actor, long deadline, int requested, int confirmed, List<UUID> receipts,
-                            Optional<LiveBoundary> live) {
+                            Optional<LiveBoundary> live, boolean learnedRecovery) {
+        public Recovered(UUID actor, long deadline, int requested, int confirmed, List<UUID> receipts,
+                         Optional<LiveBoundary> live) {
+            this(actor, deadline, requested, confirmed, receipts, live, false);
+        }
         public Recovered(UUID actor,long deadline,int requested,int confirmed,List<UUID> receipts) {
             this(actor, deadline, requested, confirmed, receipts, Optional.empty());
         }
@@ -164,7 +168,10 @@ public record DeliveryProgress(Demand demand, Optional<TransferReport> first, Op
             if (live.filter(time -> time.observedTick() < deadline - 400 || time.observedTick() >= deadline - 120 ||
                     time.settledTick() > deadline).isPresent())
                 throw new IllegalArgumentException("live settlement outside the original window");
-            int minimumRequested = live.isPresent() ? 1 : 2;
+            // The original cold format remains limited to multi-unit deliveries.
+            if (learnedRecovery && live.isPresent())
+                throw new IllegalArgumentException("a recovered learned delivery has no live clock");
+            int minimumRequested = live.isPresent() || learnedRecovery ? 1 : 2;
             if (deadline < 400 || requested < minimumRequested || requested > 8 || confirmed < 0 || confirmed > requested ||
                 receipts.size() < confirmed || new HashSet<>(receipts).size() != receipts.size())
                 throw new IllegalArgumentException("invalid recovered delivery");
