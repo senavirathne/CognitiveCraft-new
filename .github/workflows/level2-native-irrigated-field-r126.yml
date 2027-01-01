@@ -1,0 +1,140 @@
+name: Level 2 isolated native field verification
+on:
+  push:
+    branches: ['trial/l2-checkpoint-c-irrigated-field-r126']
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ee4f51a722f2b4895b40220a0a35785f31a10179
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Verify revision and prepare one-use certificate
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = ee4f51a722f2b4895b40220a0a35785f31a10179
+          git rev-parse HEAD
+          umask 077
+          mkdir "$RUNNER_TEMP/measurement"
+          cd "$RUNNER_TEMP/measurement"
+          openssl req -new -newkey rsa:3072 -x509 -nodes -subj "/CN=trial-$GITHUB_RUN_ID/" -days 1 -keyout runner.key -out runner.pem 2>/dev/null
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: runner-cert
+          path: ${{ runner.temp }}/measurement/runner.pem
+          retention-days: 1
+      - name: Verify the packaged build
+        run: |
+          set -eu
+          python3 ci/limits.py
+          python3 e2e/runtime.py --clients
+          ./gradlew --offline :fabric:jar :core:testClasses
+          echo '950d7cfcf25a25a3fb2c5eebebcbd04b25e33950c67bdb016e4ee46d9140677f  fabric/build/libs/cognitivecraft.jar' | sha256sum -c -
+      - name: Stage the locked CPU runtime for this job
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/measurement"
+          mkdir -p runtime models/blobs models/manifests/registry.ollama.ai/library/qwen3
+          curl --proto '=https' --proto-redir '=https' -fLsS --retry 4 -o runtime.tgz https://github.com/ollama/ollama/releases/download/v0.12.10/ollama-linux-amd64.tgz
+          echo '8f4bf70a9856a34ba71355745c2189a472e2691a020ebd2e242a58e4d2094722  runtime.tgz' | sha256sum -c -
+          tar -xzf runtime.tgz --exclude='*cuda*' --exclude='*rocm*' -C runtime
+          test -x runtime/bin/ollama
+          test -d runtime/lib/ollama
+          du -sb runtime
+          docker build -t measurement - <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends python3 zlib1g libstdc++6 libgomp1 xvfb libgl1 libegl1 libegl-mesa0 libglx-mesa0 libgl1-mesa-dri libasound2t64 libxrandr2 libxi6 libxinerama1 libxcursor1 libxxf86vm1 libnss3 libfreetype6 fonts-dejavu-core && test -e /usr/lib/x86_64-linux-gnu/libEGL.so.1 && mkdir /.ollama
+          DOCKER
+      - name: Verify the approved model and each layer before offline use
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/measurement"
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json, re, subprocess
+          registry='https://registry.ollama.ai/v2/library/qwen3/'
+          tag='4b-instruct-2507-q4_K_M'
+          def fetch(remote,local,digest,size=None):
+              subprocess.run(['curl','-fLsS','--proto','=https','--proto-redir','=https','--retry','4','--output',str(local),registry+remote],check=True)
+              with local.open('rb') as data:
+                  if hashlib.file_digest(data,'sha256').hexdigest()!=digest:
+                      raise RuntimeError('unexpected digest')
+              if size is not None and local.stat().st_size!=size:
+                  raise RuntimeError('unexpected size')
+          index=Path('models/manifests/registry.ollama.ai/library/qwen3')/tag
+          fetch('manifests/'+tag,index,'0edcdef34593eac1aa2be9c7d06c432dcf81945adca5eca2f27662c18f168ba0')
+          manifest=json.loads(index.read_bytes())
+          items=[manifest['config'],*manifest['layers']]
+          if sum(v['size'] for v in items)!=2497293803:
+              raise RuntimeError('unexpected model size')
+          for i in items:
+              name=i['digest']
+              if not re.fullmatch('sha256:[a-f0-9]{64}',name):
+                  raise RuntimeError('invalid digest')
+              fetch('blobs/'+name,Path('models/blobs')/name.replace(':','-'),name[7:],i['size'])
+          print('Model and all layers verified.')
+          PY
+      - name: Receive and verify the private gameplay fixture
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/measurement"
+          for i in {1..90}; do
+            if curl -fsS --max-time 10 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/trial/l2-native-input-$GITHUB_RUN_ID/input.cms?attempt=$i" -o input.cms 2>/dev/null; then break; fi
+            sleep 5
+          done
+          openssl cms -decrypt -binary -inform DER -in input.cms -inkey runner.key -out bundle
+          echo 'f7fd4ed031419853cb0b8bedf9d5e031b3102684085513a41487f34582aaf312  bundle' | sha256sum -c -
+          mkdir inputs work candidate
+          tar xzf bundle -C inputs
+          (cd inputs && sha256sum --check --status source.sha256)
+          cp "$GITHUB_WORKSPACE/fabric/build/libs/cognitivecraft.jar" candidate/
+      - name: Play the exact learned trial with no external network
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/measurement"
+          image="$(docker image inspect measurement --format '{{.Id}}')"
+          {
+            printf '%s\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB"
+            printf '%s\n' "${ImageOS:-unknown}/${ImageVersion:-unknown}/${RUNNER_ARCH:-unknown}" "$image"
+            git -C "$GITHUB_WORKSPACE" rev-parse HEAD
+            sha256sum candidate/cognitivecraft.jar
+            uname -srvmo
+          } >work/runner.log
+          code=0
+          docker run --pull=never --rm --cgroupns private --network none --cpus 2 --cpuset-cpus 0,1 --memory 8g --memory-swap 8g --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,noexec,nosuid,mode=1777 \
+            --tmpfs "/.ollama:rw,noexec,nosuid,mode=0700,uid=$(id -u),gid=$(id -g)" \
+            -v "$JAVA_HOME:/opt/java:ro" -v "$PWD/runtime:/opt/backend:ro" -v "$PWD/models:/models:ro" \
+            -v "$GITHUB_WORKSPACE/build/sdk:/sdk:ro" -v "$PWD/inputs:/inputs:ro" -v "$PWD/work:/out:rw" \
+            -v "$PWD/candidate:/candidate:ro" -w /out -e HOME=/out \
+            --entrypoint python3 "$image" -B /inputs/run-native-real.py 'ee4f51a722f2b4895b40220a0a35785f31a10179' '950d7cfcf25a25a3fb2c5eebebcbd04b25e33950c67bdb016e4ee46d9140677f' >work/result.log 2>&1 || code=$?
+          printf '%s\n' "$code" >work/exit.txt
+          {
+            find work -maxdepth 1 -type f -print0
+            if test -d work/review; then
+              find work/review -maxdepth 1 -type f -print0
+              for folder in work/review/session work/review/saved-live work/review/saved-cold work/review/saved-work-live work/review/saved-work-cold work/review/saved-interrupted; do
+                if test -d "$folder"; then find "$folder" -type f -print0; fi
+              done
+            fi
+          } | tar --null -czf report.tgz -T -
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER -in report.tgz -out report.cms inputs/result.pem
+          exit "$code"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: learning-result
+          path: ${{ runner.temp }}/measurement/report.cms
+          retention-days: 1
+          if-no-files-found: error
