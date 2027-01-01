@@ -47,7 +47,7 @@ import static cc.platform.Lifecycle.*;
 
 final class Root implements App {
     private record Request(List<Component> route,Object input,String operation,Intent structured){}
-    private record Entry(Scope scope,Status status){}
+    private record Entry(Scope scope,Status status,boolean admissionUnconfirmed){}
     private enum LearningStep { PREPARING, ACTIVATING, QUEUED, CALL_INTENT, RESPONSE, RESULT }
     private enum DeliveryStep {
         DECLARED, HARVEST, PICKUP_ARMED, PICKUP, DEPOSIT_ARMED, DEPOSIT, RECEIPT, SOURCE_RESERVED
@@ -212,7 +212,10 @@ final class Root implements App {
         return count;
     }
     private void remember(Scope scope,Status status){
-        history.putLast(status.run(),new Entry(scope,status));
+        remember(scope,status,false);
+    }
+    private void remember(Scope scope,Status status,boolean admissionUnconfirmed){
+        history.putLast(status.run(),new Entry(scope,status,admissionUnconfirmed));
         trimHistory();
     }
     private boolean retained(Entry entry){
@@ -720,10 +723,27 @@ final class Root implements App {
         if(input.form()==Form.COMMAND&&(raw.startsWith("status ")||raw.startsWith("cancel "))){
             try{
                 var key=id(raw.substring(7));
-                reply(who,(raw.startsWith("cancel ")?cancel(who,key):status(who,key)).message());
+                if(raw.startsWith("cancel "))reply(who,cancel(who,key).message());
+                else reportStatus(who,key);
             }catch(IllegalArgumentException ex){reply(who,"run unavailable");}
         }else submit(who,input);
         return true;
+    }
+    private void reportStatus(PrincipalSource who,UUID key){
+        var answer=status(who,key);
+        // Keep delivery and the one-time live notice independent of this explicit inquiry.
+        Optional<String> learning=Optional.empty();
+        if(key.equals(answer.run()) && answer.phase()==Phase.CLOSED && store instanceof FileStore files){
+            var saved=history.get(key);
+            boolean unresolved=activeRun(who,key)!=null || (saved!=null && saved.admissionUnconfirmed());
+            learning=files.teachingResult(scope(who,mode),answer).map(result -> switch(result){
+                case ADMITTED -> "admitted";
+                case QUARANTINED -> "admitted, now quarantined";
+                case UNPUBLISHED -> unresolved ? "unconfirmed" : "blocked";
+            });
+        }
+        reply(who,answer.message());
+        learning.ifPresent(result -> reply(who,"Skill status for run "+key+" is "+result));
     }
     public Status status(PrincipalSource who,UUID key){
         confined();
@@ -1234,7 +1254,7 @@ final class Root implements App {
             phase=result.phase();
             scheduler.release(source.principal(),this);
             learners.remove(id, this);
-            remember(scope,status);
+            remember(scope,status,admission==AdmissionConfirmation.Outcome.UNCONFIRMED);
             if(events!=null){
                 if(phase==Phase.CLOSED)events.terminal(status.terminal().orElseThrow());
                 else if(!notified)events.fenced(Fence.UNCERTAIN);

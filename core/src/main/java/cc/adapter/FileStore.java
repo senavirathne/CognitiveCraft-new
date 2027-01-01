@@ -550,7 +550,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     private record Head(long revision,Scope scope,UUID trace,long epoch,long generation,Phase phase,
             boolean refused,byte[] fingerprint,Status answer,cc.execution.movement.Contract.Ticket intent,
             cc.execution.harvest.Contract.Ticket crop,cc.execution.pickup.Contract.Ticket pickup,
-            cc.execution.deposit.Contract.TransferTicket deposit){}
+            cc.execution.deposit.Contract.TransferTicket deposit,cc.contract.Lookup.Key teaching){}
     // A host lookup must never touch the filesystem or observe the worker's
     // tentative Book. Replace membership and corrected opening answers together.
     // Between replacements the same single writer updates only published rows.
@@ -2051,9 +2051,19 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                         Lifecycle.recoveredDelivery(status.run(),status.trace(),confirmedRecovery(deliveries.get(status.run()))):
                         status;
             }
+            // Only a verified, fully settled teaching trial can have a publication decision.
+            cc.contract.Lookup.Key teaching=null;
+            if((event.kind()==LEARNED_DELIVERY || event.kind()==LEARNED_RECOVERY)
+                    && status.delivery().orElseThrow().remaining()==0){
+                var origin=learnedTrials.get(status.run());
+                if(origin!=null){
+                    var attempt=origin.attempt();
+                    teaching=new cc.contract.Lookup.Key(attempt.scope(),attempt.grant().actor(),attempt.grant().key());
+                }
+            }
             heads.putLast(status.run(),new Head(row.revision(),row.scope(),status.trace(),row.epoch(),
                 row.generation(),status.phase(),Lifecycle.refused(status),fingerprint,answer,MotionCodec.ticket(status),
-                HarvestCodec.ticket(status),PickupCodec.ticket(status),DepositCodec.ticket(status)));
+                HarvestCodec.ticket(status),PickupCodec.ticket(status),DepositCodec.ticket(status),teaching));
             advance(event,digest,fingerprint);
         }
         void advance(Change event,MessageDigest digest,byte[] fingerprint)throws IOException{
@@ -3003,6 +3013,21 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     public static boolean matchesLearnedAdmission(LearnedArtifact.Offer offer, Ack acknowledgement) {
         return acknowledgement != null
             && acknowledgement.equals(learningAck(new ArtifactEvent(offer), acknowledgement.state()));
+    }
+
+    public enum TeachingResult { UNPUBLISHED, ADMITTED, QUARANTINED }
+
+    /** Read one published view. Another trial for the same skill cannot confirm this delivery. */
+    public Optional<TeachingResult> teachingResult(Scope scope,Status status){
+        var view=published;
+        if(view==null || status.phase()!=Phase.CLOSED || status.run()==null)return Optional.empty();
+        var head=view.heads().get(status.run());
+        if(head==null || head.teaching()==null || head.refused() || head.phase()!=Phase.CLOSED
+                || !head.scope().equals(scope) || !head.trace().equals(status.trace()))return Optional.empty();
+        var state=view.learnedMethods().get(head.teaching());
+        if(state==null || !state.original().firstTrial().equals(status.run()))
+            return Optional.of(TeachingResult.UNPUBLISHED);
+        return Optional.of(state.defect().isPresent()?TeachingResult.QUARANTINED:TeachingResult.ADMITTED);
     }
 
     private State learnedState(cc.contract.Lookup.Key key) {
