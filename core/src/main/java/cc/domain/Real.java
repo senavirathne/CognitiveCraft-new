@@ -5,6 +5,19 @@ import java.util.Optional;
 import java.util.UUID;
 
 public final class Real extends cc.Composition.Immediate implements Domain {
+    /** A structured record inspection confers neither membership nor an actor. */
+    public static final class RecordScope extends cc.Composition.Immediate {
+        public RecordScope() { super(Component.Domain, Binding.SIMULATED); }
+
+        public Step<Scoped> inspect(Context now, Intent input) {
+            if (now.scope().mode() != Mode.SIMULATION || now.preview() || now.sequence() != 1
+                    || input.form() != Form.COMMAND || input.purpose() != Action.REQUEST || input.simulated())
+                throw new IllegalArgumentException("record scope");
+            var dry = new Intent(input.form(), input.operation(), input.key(), input.arguments(), true);
+            return answer(now, new Scoped(dry, now.scope().domain(), null, false, 0, true));
+        }
+    }
+
     private final cc.domain.sessionscope.Contract session=new cc.domain.sessionscope.Real();
     private final cc.domain.disclosure.Contract disclosure=new cc.domain.disclosure.Real();
     private final cc.domain.actorenrollment.Contract enrollment;

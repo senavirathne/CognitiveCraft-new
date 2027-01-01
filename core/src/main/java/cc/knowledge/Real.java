@@ -7,6 +7,59 @@ import java.util.List;
 import java.util.Optional;
 
 public final class Real extends cc.Composition.Immediate implements Knowledge.V2 {
+    public enum Method { LOOKUP, PUBLISH }
+    public record Review(String child, Method method, Context context, Scoped subject) {}
+
+    /** The deferred repository only describes a dry operation. It has no store or writer. */
+    private static final class Repository {
+        Review lookup(Context now, Scoped subject) {
+            return new Review("1.3.3", Method.LOOKUP, now, subject);
+        }
+        Review publish(Context now, Scoped subject) {
+            return new Review("1.3.3", Method.PUBLISH, now, subject);
+        }
+    }
+
+    public static final class RecordReview extends cc.Composition.Immediate {
+        private final Repository repository;
+
+        public RecordReview(Mode mode) {
+            super(Component.Knowledge, mode == Mode.SIMULATION ? Binding.SIMULATED : Binding.UNAVAILABLE);
+            repository = mode == Mode.SIMULATION ? new Repository() : null;
+        }
+
+        public static boolean supports(Intent intent) {
+            return intent.purpose() == Action.REQUEST
+                && ("history".equals(intent.operation()) || "share".equals(intent.operation()));
+        }
+
+        private static void check(Context now, Scoped input) {
+            if (now.scope().mode() != Mode.SIMULATION || now.preview() || now.sequence() != 2
+                    || now.predecessor() == null || !now.scope().domain().equals(input.domain())
+                    || input.actor() != null || input.permitted() || input.reply().isPresent() || input.revision() != 0
+                    || !input.simulated() || !input.intent().simulated() || !supports(input.intent()))
+                throw new IllegalArgumentException("record inspection");
+        }
+
+        public Step<Inventory> lookup(Context now, Scoped subject) {
+            if (repository == null) return answer(now, null);
+            check(now, subject);
+            Review reply = "history".equals(subject.intent().operation())
+                ? repository.lookup(now, subject) : repository.publish(now, subject);
+            return answer(now, accept(now, subject, reply));
+        }
+
+        public static Inventory accept(Context now, Scoped input, Review reply) {
+            check(now, input);
+            boolean history = "history".equals(input.intent().operation());
+            if (!"1.3.3".equals(reply.child()) || !now.equals(reply.context()) || !input.equals(reply.subject())
+                    || reply.method() != (history ? Method.LOOKUP : Method.PUBLISH))
+                throw new IllegalStateException("wrong repository review");
+            return new Inventory(input, false, history ? "history:lookup" : "share:publish",
+                List.of(), false, false, true);
+        }
+    }
+
     private final cc.knowledge.publicsurface.Contract surface=new cc.knowledge.publicsurface.Real();
     private final cc.knowledge.artifactstore.Contract source;
     public Real(){this(null);}

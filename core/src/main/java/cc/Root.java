@@ -3355,6 +3355,10 @@ final class Root implements App {
                     new Budget(start,deadline,120),i+1,link,tick,preview);
                 long started=events==null?0:System.nanoTime();
                 if(command!=null && !valid(source)){cancel(Reason.AUTHORITY_DENIED);return;}
+                if (graph.records(inspection)) {
+                    if (owner == Knowledge) inspection.verifyRecord(context, (Scoped) value);
+                    if (owner == Coordination) inspection.verifyRecord(context, ((Inventory) value).scope());
+                }
                 if(preview && waiting==null){
                     if(inspection==null)throw new IllegalStateException("no dry request");
                     value=inspection.input(owner,context,value);

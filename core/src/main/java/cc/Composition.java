@@ -195,6 +195,12 @@ public final class Composition {
             this.request=new Intent(input.form(),input.operation(),input.key(),input.arguments(),true,input.purpose());
         }
 
+        void verifyRecord(Context now, Scoped subject) {
+            if (!run.equals(now.run()) || generation != now.generation() || !scope.equals(now.scope())
+                    || !request.equals(subject.intent()) || !scope.domain().equals(subject.domain()))
+                throw new IllegalStateException("foreign record request");
+        }
+
         private Inventory view(Inventory prior){
             var subject=prior.scope();
             if(!prior.simulated() || !subject.simulated() || !subject.intent().simulated() ||
@@ -300,8 +306,16 @@ public final class Composition {
         }
         private final EnumMap<Component,Object> ports=new EnumMap<>(Component.class);
         private final boolean simulation;
+        private final cc.domain.Real.RecordScope recordScope;
+        private final cc.knowledge.Real.RecordReview recordReview;
+
+        boolean records(Inspection request) {
+            return recordScope != null && request != null && cc.knowledge.Real.RecordReview.supports(request.request);
+        }
 
         Graph(Map<Component,Object> supplied){
+            recordScope = null;
+            recordReview = null;
             simulation=true;
             if(supplied==null || !supplied.keySet().equals(EnumSet.allOf(Component.class)))
                 throw new IllegalArgumentException("incomplete graph");
@@ -324,6 +338,8 @@ public final class Composition {
         Graph(Mode mode){
             boolean sim=mode==Mode.SIMULATION;
             simulation=sim;
+            recordScope = sim ? new cc.domain.Real.RecordScope() : null;
+            recordReview = new cc.knowledge.Real.RecordReview(mode);
             ports.put(Domain,sim?new cc.domain.Simulated():new cc.domain.Unavailable());
             ports.put(Understanding,sim?new cc.understanding.Simulated():new cc.understanding.Unavailable());
             ports.put(Knowledge,sim?new cc.knowledge.Simulated():new cc.knowledge.Unavailable());
@@ -387,6 +403,15 @@ public final class Composition {
             if(!simulation){
                 if(c.preview())throw new IllegalStateException("invalid preview");
                 if(input instanceof Value value)requireReal(value);
+            }
+            // Explicitly supplied Driver ports remain independent contract controls.
+            if (recordScope != null) {
+                if (component == Domain && input instanceof Intent intent
+                        && cc.knowledge.Real.RecordReview.supports(intent))
+                    return recordScope.inspect(c, intent);
+                if (component == Knowledge && input instanceof Scoped subject
+                        && cc.knowledge.Real.RecordReview.supports(subject.intent()))
+                    return recordReview.lookup(c, subject);
             }
             return switch(component){
                 case Understanding -> ((cc.understanding.Understanding)port).interpret(c,(Envelope)input);
