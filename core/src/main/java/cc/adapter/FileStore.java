@@ -46,6 +46,46 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
     public cc.knowledge.artifactstore.Contract catalog(){return learnedCatalog();}
     public cc.knowledge.artifactstore.LearnedCatalog learnedCatalog(){return Objects.requireNonNull(catalog);}
     private volatile TaskDirectory tasks=TaskDirectory.EMPTY;
+    private volatile String operatorRepair = "";
+
+    // This optional, single-purpose file never grants enrollment, teaching or ordinary work.
+    // Read on the storage or provider worker. The host only uses the published snapshot.
+    private String readRepairPermission() {
+        Path path = root.resolve("repair.v1");
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return "";
+        try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] data = input.readNBytes(2049);
+            if (data.length > 2048) return "";
+            var value = new String(data, java.nio.charset.StandardCharsets.US_ASCII);
+            return value.endsWith("\n") ? value.substring(0, value.length() - 1) : value;
+        } catch (IOException | SecurityException denied) { return ""; }
+    }
+
+    public Optional<Learning.Repair> repairFor(cc.contract.Lookup.Request query, UUID run, Intent repair) {
+        var request = query.authorized();
+        var grant = request.grant();
+        if (!request.context().run().equals(run) || !"work".equals(request.intent().operation())
+            || !new Intent(Form.COMMAND, "repair", request.intent().key(), request.intent().arguments(), false).equals(repair)
+            || !learnedCatalog().authorized(query)
+            || !tasks.permitsLearningTrial(grant, request.quantity())
+            || tasks.learningFormat(grant).orElse(null) != Format.SEQUENTIAL) return Optional.empty();
+        var state = learnedState(query.key());
+        if (state == null || !state.quarantined() || state.consumed().filter(id -> !id.equals(run)).isPresent())
+            return Optional.empty();
+        var failure = state.defect().orElseThrow().work().request();
+        if (!failure.grant().equals(grant) || failure.quantity() != request.quantity()) return Optional.empty();
+        return state.origin().filter(link -> link.permission(grant, request.quantity()).equals(operatorRepair));
+    }
+
+    /** The model worker repeats the operator check after model discovery, before sending a prompt. */
+    public boolean currentRepairPermission(Learning.Attempt attempt) {
+        if (attempt.repair().isEmpty()) return false;
+        String expected = attempt.repair().get().permission(attempt.grant(), attempt.quantity());
+        if (!expected.equals(operatorRepair) || !expected.equals(readRepairPermission())) return false;
+        var current = TaskDirectory.load(root.resolve("tasks.v1"), attempt.scope().world());
+        return current.permitsLearningTrial(attempt.grant(), attempt.quantity())
+            && current.learningFormat(attempt.grant()).orElse(null) == Format.SEQUENTIAL;
+    }
     public Optional<Cells.Policy> policy(Tasks.Grant grant){return tasks.policy(grant);}
     public boolean supportsTwoCellDelivery(Tasks.Grant grant){return tasks.supportsTwoCellDelivery(grant);}
     public boolean permitsLearning(Tasks.Grant grant) {
@@ -788,7 +828,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 var grant = attempt.grant();
                 var limits = attempt.limits();
                 var charges = prepared.charges();
-                out.writeInt(1);
+                out.writeInt(attempt.repair().isPresent() ? 2 : 1);
                 uuid(out, attempt.run());
                 uuid(out, attempt.trace());
                 uuid(out, attempt.scope().world());
@@ -827,13 +867,26 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     out.writeLong(active.entry());
                     out.writeLong(active.cutoff());
                 }
+                if (attempt.repair().isPresent()) {
+                    var link = attempt.repair().get();
+                    uuid(out, link.admission());
+                    uuid(out, link.proof());
+                    uuid(out, link.failure());
+                    out.writeUTF(link.pin());
+                    out.writeLong(link.revision());
+                    uuid(out, link.prior().firstCall());
+                    out.writeUTF(link.prior().digest());
+                    out.writeInt(link.prior().bytes());
+                    out.writeInt(link.priorInput());
+                }
             }
             return bytes.toByteArray();
         }
 
         static LearningEvent decode(byte[] bytes) throws IOException {
             try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
-                if (in.readInt() != 1) throw new UnsupportedOperationException("learning journal version");
+                int version = in.readInt();
+                if (version != 1 && version != 2) throw new UnsupportedOperationException("learning journal version");
                 var run = uuid(in);
                 var trace = uuid(in);
                 var scope = new Scope(uuid(in), uuid(in), uuid(in), Mode.PRODUCTION);
@@ -846,14 +899,19 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                     in.readUTF(), in.readUTF(), in.readUTF(), readPoint(in), in.readInt(), in.readInt(),
                     in.readUTF(), readPoint(in));
                 var limits = new Learning.Limits(in.readLong(), in.readInt(), in.readInt(), in.readInt(), in.readLong());
-                var attempt = new Learning.Attempt(scope, run, trace, epoch, generation, revision, grant, quantity, limits);
                 var stage = Learning.Stage.valueOf(in.readUTF());
                 var proof = uuid(in);
                 long observed = in.readLong();
                 long cutoff = in.readLong();
                 var charges = new Learning.Charges(in.readInt(), in.readInt(), in.readInt(), in.readInt());
+                boolean activated = in.readBoolean();
+                long entry = activated ? in.readLong() : 0, end = activated ? in.readLong() : 0;
+                var repair = version == 1 ? Optional.<Learning.Repair>empty() : Optional.of(new Learning.Repair(
+                    uuid(in), uuid(in), uuid(in), in.readUTF(), in.readLong(),
+                    new Learning.Rejection(uuid(in), in.readUTF(), in.readInt()), in.readInt()));
+                var attempt = new Learning.Attempt(scope, run, trace, epoch, generation, revision, grant, quantity, limits, repair);
                 var prepared = new Learning.Preparation(attempt, stage, proof, observed, cutoff, charges);
-                var active = in.readBoolean() ? new Learning.Activation(prepared, in.readLong(), in.readLong()) : null;
+                var active = activated ? new Learning.Activation(prepared, entry, end) : null;
                 if (in.read() != -1) throw new IOException("trailing learning evidence");
                 return new LearningEvent(prepared, active);
             }
@@ -1221,7 +1279,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         final Map<UUID,Long> completedTrials = new HashMap<>();
         final Map<cc.contract.Lookup.Key,State> learnedArtifacts = new HashMap<>();
         final Map<UUID,DefectEvent> learnedDefects = new HashMap<>();
-        final Map<cc.contract.Lookup.Key,ArtifactEvent> learnedOffers = new HashMap<>();
+        final Map<UUID,ArtifactEvent> learnedOffers = new HashMap<>();
         Map<cc.contract.Lookup.Key,State> learnedView = Map.of();
 
         // Only open learned claims need a cold result. Never publish the mutable interpreter.
@@ -1545,7 +1603,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if (event instanceof TrialEvent) return learnedTrials.get(run);
             if (event instanceof WorkEvent) return learnedWork.get(run);
             if (event instanceof DefectEvent) return learnedDefects.get(run);
-            if (event instanceof ArtifactEvent artifact) return learnedOffers.get(artifact.offer().key());
+            if (event instanceof ArtifactEvent artifact) return learnedOffers.get(run);
             if (event instanceof NativeStepEvent step) {
                 return learnedOperations.getOrDefault(run, Map.of()).get(step.position());
             }
@@ -1556,15 +1614,59 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             }
             if (event instanceof CallEvent call) {
                 var saved = calls.getOrDefault(run, List.of());
-                return call.call().number() <= saved.size() ? saved.get(call.call().number() - 1) : null;
+                int index = call.call().number() - call.attempt().initial().calls() - 1;
+                return index >= 0 && index < saved.size() ? saved.get(index) : null;
             }
             if (event instanceof ModelResultEvent result) {
-                int number = result.result().call().number();
+                int number = result.result().call().number() - result.attempt().initial().calls();
                 var saved = modelResults.getOrDefault(run, List.of());
                 return number <= saved.size() ? saved.get(number - 1) : null;
             }
             var saved = learning.getOrDefault(run, List.of());
             return event.position() <= saved.size() ? saved.get((int) event.position() - 1) : null;
+        }
+
+        private static cc.contract.Lookup.Key key(Learning.Attempt attempt) {
+            var g = attempt.grant();
+            return new cc.contract.Lookup.Key(attempt.scope(), g.actor(), g.key());
+        }
+
+        private Optional<Learning.Repair> repairOrigin(LearnedArtifact original, Defect defect) {
+            var results = modelResults.getOrDefault(original.firstTrial(), List.of());
+            if (results.size() != 1) return Optional.empty();
+            var first = results.getFirst().result();
+            if (!first.checked() || first.call().number() != 1 || !first.proof().equals(original.checkedProof())
+                || !first.response().equals(original.body().program())) return Optional.empty();
+            var prior = new Learning.Rejection(first.call().id(), first.responseDigest(), first.responseBytes());
+            return Optional.of(new Learning.Repair(original.firstTrial(), original.checkedProof(),
+                defect.work().request().run(), original.pin(), 2, prior, first.call().inputBytes()));
+        }
+
+        // Reconstruct authority from earlier verified facts during replay. Current permissions
+        // are checked separately on live offers, never retroactively applied to history.
+        private boolean boundRepair(Learning.Attempt attempt, boolean dispatched) {
+            var state = learnedArtifacts.get(key(attempt));
+            if (state == null || !state.quarantined() || attempt.repair().isEmpty()
+                || !state.origin().equals(attempt.repair())) return false;
+            var prior = state.defect().orElseThrow().work().request();
+            var failed = heads.get(prior.run());
+            var admission = heads.get(state.original().firstTrial());
+            return failed != null && failed.phase() == Phase.CLOSED && admission != null && admission.phase() == Phase.CLOSED
+                && prior.grant().equals(attempt.grant()) && prior.quantity() == attempt.quantity()
+                && state.consumed().equals(dispatched ? Optional.of(attempt.run()) : Optional.empty())
+                && learnedOpen.entrySet().stream().noneMatch(e -> e.getValue().actor().equals(attempt.grant().actor())
+                    && !e.getKey().equals(attempt.run()));
+        }
+
+        private boolean repairPacket(Learning.Call call) {
+            var attempt = call.attempt();
+            if (!boundRepair(attempt, false)) return false;
+            var old = learnedArtifacts.get(key(attempt)).original();
+            var generator = new cc.research.generationrequest.Real();
+            var evaluation = generator.check(old.body().program(), attempt.quantity());
+            if (!(evaluation instanceof cc.research.generationrequest.Contract.Failure failure)) return false;
+            var packet = generator.encode(attempt.quantity(), Optional.of(failure), call.format());
+            return packet.length == call.inputBytes() && Learning.digest(packet).equals(call.inputDigest());
         }
 
         boolean allowsCall(CallEvent event) {
@@ -1573,7 +1675,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var windows = learning.getOrDefault(run, List.of());
             var previous = calls.getOrDefault(run, List.of());
             if (!learningOpen(event.attempt()) || windows.isEmpty() || !call.window().equals(windows.getLast().active())
-                || call.number() != previous.size() + 1) return false;
+                || call.number() != previous.size() + event.attempt().initial().calls() + 1) return false;
+            if (event.attempt().repair().isPresent()) return previous.isEmpty() && repairPacket(call);
             if (call.number() == 1) return true;
             var results = modelResults.getOrDefault(run, List.of());
             if (results.size() != 1) return false;
@@ -1588,8 +1691,9 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             UUID run = event.attempt().run();
             var intents = calls.getOrDefault(run, List.of());
             var saved = modelResults.getOrDefault(run, List.of());
-            if (!learningOpen(event.attempt()) || intents.size() != result.call().number()
-                || !intents.getLast().call().equals(result.call()) || saved.size() + 1 != result.call().number()) {
+            var initial = event.attempt().initial();
+            if (!learningOpen(event.attempt()) || intents.isEmpty() || intents.size() + initial.calls() != result.call().number()
+                || !intents.getLast().call().equals(result.call()) || saved.size() + 1 + initial.calls() != result.call().number()) {
                 return false;
             }
             boolean checked = new cc.research.generationrequest.Real().check(result.response(),
@@ -1597,14 +1701,15 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if (checked != result.checked()) return false;
             var prior = saved.isEmpty() ? null : saved.getLast().result();
             return (prior == null || !prior.proof().equals(result.proof()) && result.observed() >= prior.observed())
-                && result.charges().inputBytes() == result.call().inputBytes() + (prior == null ? 0 : prior.charges().inputBytes())
-                && result.charges().outputBytes() == result.responseBytes() + (prior == null ? 0 : prior.charges().outputBytes());
+                && result.charges().inputBytes() == result.call().inputBytes() + (prior == null ? initial.inputBytes() : prior.charges().inputBytes())
+                && result.charges().outputBytes() == result.responseBytes() + (prior == null ? initial.outputBytes() : prior.charges().outputBytes());
         }
 
         private boolean allowsTrial(TrialEvent record) {
             var attempt = record.attempt();
             var trial = record.trial();
-            if (!learningOpen(attempt) || learnedProgress.containsKey(attempt.run())) return false;
+            if (!learningOpen(attempt) || learnedProgress.containsKey(attempt.run())
+                || attempt.repair().isPresent() && !boundRepair(attempt, true)) return false;
             var windows = learning.getOrDefault(attempt.run(), List.of());
             var results = modelResults.getOrDefault(attempt.run(), List.of());
             if (windows.isEmpty() || results.isEmpty() || !trial.activation().equals(windows.getLast().active())
@@ -1626,12 +1731,12 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var work = event.work();
             UUID run = work.request().run();
             var state = learnedArtifacts.get(work.key());
-            if (state == null || state.defect().isPresent() || work.catalogRevision() != state.revision()
-                || !work.binds(state.original()) || !claimFree(work)
+            if (state == null || state.quarantined() || work.catalogRevision() != state.revision()
+                || !work.binds(state.current()) || !claimFree(work)
                 || !learningOpen(work.request()) || learnedProgress.containsKey(run) || learning.containsKey(run)) {
                 return Optional.empty();
             }
-            var artifact = state.original();
+            var artifact = state.current();
             var evaluated = new cc.research.generationrequest.Real().check(artifact.body().program(), work.request().quantity());
             return evaluated instanceof cc.research.generationrequest.Contract.Candidate candidate && artifact.supports(candidate)
                 ? Optional.of(candidate) : Optional.empty();
@@ -1692,7 +1797,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var progress = learnedProgress.get(attempt.run());
             var settled = completedTrials.get(attempt.run());
             if (origin == null || !origin.trial().equals(offer.trial()) || progress == null || !progress.delivered()
-                || settled == null || settled > offer.observed() || learnedArtifacts.containsKey(offer.key())) {
+                || settled == null || settled > offer.observed()
+                || (attempt.repair().isEmpty() ? learnedArtifacts.containsKey(offer.key()) : !boundRepair(attempt, true))) {
                 return Optional.empty();
             }
             var stored = modelResults.get(attempt.run()).getLast().result();
@@ -1700,6 +1806,10 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var checked = new cc.research.generationrequest.Real().check(stored.response(), attempt.quantity());
             if (!(checked instanceof cc.research.generationrequest.Contract.Candidate candidate)) return Optional.empty();
             var artifact = LearnedArtifact.from(offer.trial(), candidate);
+            if (attempt.repair().isPresent()) {
+                var link = attempt.repair().get();
+                if (artifact.pin().equals(link.pin()) || artifact.checkedProof().equals(link.proof())) return Optional.empty();
+            }
             return artifact.pin().equals(offer.pin()) ? Optional.of(artifact) : Optional.empty();
         }
 
@@ -1717,6 +1827,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if (!learningOpen(attempt)) return false;
             var events = learning.getOrDefault(attempt.run(), List.of());
             if (event.position() != events.size() + 1L) return false;
+            if (attempt.repair().isPresent() && !boundRepair(attempt, event.prepared().stage() == Learning.Stage.DELIVER))
+                return false;
             var previous = events.isEmpty() ? null : events.getLast();
             if (event.active() != null) {
                 return previous != null && previous.active() == null && event.prepared().equals(previous.prepared());
@@ -1816,8 +1928,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             if (event.kind() == LEARNED_ARTIFACT) {
                 var offer = ArtifactEvent.decode(event.payload(), learnedTrials);
                 var artifact = checkedArtifact(offer).orElseThrow(() -> new IOException("unverified learned artifact"));
-                learnedArtifacts.put(artifact.key(), new State(artifact, Optional.empty()));
-                learnedOffers.put(artifact.key(), offer);
+                var previous = learnedArtifacts.get(artifact.key());
+                var next = previous == null ? new State(artifact, Optional.empty())
+                    : new State(previous.original(), previous.defect(), previous.origin(), previous.consumed(), Optional.of(artifact));
+                learnedArtifacts.put(artifact.key(), next);
+                learnedOffers.put(artifact.firstTrial(), offer);
                 learnedView = null;
                 var digest = MessageDigest.getInstance("SHA-256");
                 advance(event, digest, digest.digest(event.payload()));
@@ -1828,7 +1943,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 if (!allowsDefect(decision)) throw new IOException("unverified learned shortfall");
                 var key = decision.defect().work().key();
                 var original = learnedArtifacts.get(key).original();
-                learnedArtifacts.put(key, new State(original, Optional.of(decision.defect())));
+                learnedArtifacts.put(key, new State(original, Optional.of(decision.defect()),
+                    repairOrigin(original, decision.defect()), Optional.empty(), Optional.empty()));
                 learnedDefects.put(decision.request().run(), decision);
                 learnedView = null;
                 var digest = MessageDigest.getInstance("SHA-256");
@@ -1908,6 +2024,13 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 var offered = CallEvent.decode(event.payload());
                 if (!allowsCall(offered)) throw new IOException("unverified model intent");
                 calls.computeIfAbsent(offered.attempt().run(), run -> new ArrayList<>()).add(offered);
+                if (offered.attempt().repair().isPresent()) {
+                    var key = key(offered.attempt());
+                    var old = learnedArtifacts.get(key);
+                    learnedArtifacts.put(key, new State(old.original(), old.defect(), old.origin(),
+                        Optional.of(offered.attempt().run()), Optional.empty()));
+                    learnedView = null;
+                }
                 var digest = MessageDigest.getInstance("SHA-256");
                 advance(event, digest, digest.digest(event.payload()));
                 return;
@@ -2689,6 +2812,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             var status=checked(run).status();
             // The opening and terminal are evidence for the linked catalog decision.
             return !book.learnedDefects.containsKey(status.run())
+                && book.calls.getOrDefault(status.run(), List.of()).stream().noneMatch(c -> c.attempt().repair().isPresent())
                 && status.terminal().isPresent() && Lifecycle.visible(status).phase()==Phase.CLOSED &&
                 status.terminal().get().effects().receipts().isEmpty();
         }
@@ -2936,6 +3060,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 try(var in=new DataInputStream(new ByteArrayInputStream(data))){
                     var id=uuid(in);
                     tasks=TaskDirectory.load(root.resolve("tasks.v1"),id);
+                    operatorRepair=readRepairPermission();
                     catalog=new cc.knowledge.artifactstore.Real(root,id,tasks,this,this::methods,
                         this::permitsLearning,this::learnedState);
                     return id;
@@ -3025,6 +3150,8 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         if(head==null || head.teaching()==null || head.refused() || head.phase()!=Phase.CLOSED
                 || !head.scope().equals(scope) || !head.trace().equals(status.trace()))return Optional.empty();
         var state=view.learnedMethods().get(head.teaching());
+        if(state!=null && state.successor().filter(a -> a.firstTrial().equals(status.run())).isPresent())
+            return Optional.of(TeachingResult.ADMITTED);
         if(state==null || !state.original().firstTrial().equals(status.run()))
             return Optional.of(TeachingResult.UNPUBLISHED);
         return Optional.of(state.defect().isPresent()?TeachingResult.QUARANTINED:TeachingResult.ADMITTED);
@@ -3096,6 +3223,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         var request = event.request();
         var format = tasks.learningFormat(request.grant()).orElse(null);
         if (format == null) return false;
+        if (event instanceof LearningRecord row && row.attempt().repair().isPresent()
+            && !(row instanceof ModelResultEvent) && !currentRepairPermission(row.attempt())) return false;
+        if (event instanceof NativeStepEvent step && step.step() instanceof LearnedTrialJournal.Arm
+            && step.execution() instanceof Learning.Trial trial && trial.attempt().repair().isPresent()
+            && !currentRepairPermission(trial.attempt())) return false;
         if (event instanceof CallEvent call && call.call().format() != format
             || event instanceof ModelResultEvent result && result.result().call().format() != format) return false;
         if ((event instanceof WorkEvent || event instanceof ArtifactEvent || event instanceof DefectEvent)

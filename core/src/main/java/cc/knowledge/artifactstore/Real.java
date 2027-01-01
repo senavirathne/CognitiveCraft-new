@@ -68,10 +68,10 @@ public final class Real implements LearnedCatalog {
         return Optional.ofNullable(published.apply(request.key()));
     }
     public Optional<LearnedArtifact> learned(Request request){
-        return state(request).filter(s -> s.defect().isEmpty()).map(State::original);
+        return state(request).filter(s -> !s.quarantined()).map(State::current);
     }
     public Optional<LearnedArtifact.Defect> defect(Request request){
-        return state(request).flatMap(State::defect);
+        return state(request).filter(State::quarantined).flatMap(State::defect);
     }
     private Page learnedPage(Request request){
         var key=request.key();
@@ -79,14 +79,14 @@ public final class Real implements LearnedCatalog {
         long revision=state==null?0:state.revision();
         if(!empty)return Page.failed(key,revision,Reason.STORAGE_UNAVAILABLE);
         if(state==null)return new Page(key,0,0,List.of(),Map.of(),Reason.NONE);
-        var method=state.original();
+        var method=state.current();
         var entries=new HashMap<String,Entry>();
         for(var body:method.closure()){
             var pin=Cells.digest(body);
             entries.put(pin,new Entry(pin,body,method.firstTrial(),1,false,true,true,true));
         }
         var root=new Entry(method.pin(),method.body(),method.firstTrial(),revision,
-            state.defect().isPresent(),true,true,true);
+            state.quarantined(),true,true,true);
         entries.put(root.hash(),root);
         return new Page(key,revision,1,List.of(root),entries,Reason.NONE);
     }

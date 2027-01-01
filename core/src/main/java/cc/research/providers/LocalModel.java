@@ -93,7 +93,12 @@ public final class LocalModel {
 
     public synchronized CompletableFuture<Reply> generate(Slot slot, Learning.Call intent,
                                                             Ack acknowledgement, long turn, byte[] input) {
-        if (!holds(slot) || !slot.attempt.equals(intent.attempt().run()) || intent.number() != slot.calls + 1
+        return generate(slot, intent, acknowledgement, turn, input, () -> intent.attempt().repair().isEmpty());
+    }
+
+    public synchronized CompletableFuture<Reply> generate(Slot slot, Learning.Call intent,
+            Ack acknowledgement, long turn, byte[] input, java.util.function.BooleanSupplier stillPermitted) {
+        if (!holds(slot) || !slot.attempt.equals(intent.attempt().run()) || intent.number() != slot.calls + 1 + intent.attempt().initial().calls()
             || !intent.permits(acknowledgement, turn, input)) {
             return CompletableFuture.completedFuture(new Reply(State.UNAVAILABLE, ""));
         }
@@ -102,7 +107,7 @@ public final class LocalModel {
         slot.calls++;
         slot.running = true;
         Thread.ofVirtual().name("CognitiveCraft model").start(() -> {
-            var reply = invoke(slot, request);
+            var reply = invoke(slot, request, stillPermitted);
             synchronized (this) {
                 slot.exchange = null;
                 slot.running = false;
@@ -114,13 +119,14 @@ public final class LocalModel {
         return completion;
     }
 
-    private Reply invoke(Slot slot, byte[] input) {
+    private Reply invoke(Slot slot, byte[] input, java.util.function.BooleanSupplier stillPermitted) {
         boolean sent = false;
         try {
             var request = object(json(decode(input)));
             if (!TAG.equals(request.get("model")) || !Boolean.FALSE.equals(request.get("stream")) || !verifiedModel(slot)) {
                 return new Reply(State.UNAVAILABLE, "");
             }
+            if (!stillPermitted.getAsBoolean()) return new Reply(State.UNAVAILABLE, "");
             var pending = startExchange(slot, Resource.CHAT, input);
             sent = true;
             var response = pending.get();

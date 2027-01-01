@@ -681,7 +681,7 @@ final class Root implements App {
         }
         var route=switch(operation){
             case "work","organize" -> List.of(Domain,Knowledge,Resolver,Coordination,Execution);
-            case "teach" -> List.of(Domain,Knowledge,Resolver,Research,Execution);
+            case "teach","repair" -> List.of(Domain,Knowledge,Resolver,Research,Execution);
             case "address" -> List.of(Understanding,Domain,Knowledge,Resolver,Coordination,Execution);
             case "identity" -> List.of(Domain);
             case "catalog" -> List.of(Domain,Knowledge);
@@ -691,6 +691,11 @@ final class Root implements App {
             default -> throw new IllegalArgumentException();
         };
         var structured=new Intent(Form.COMMAND,operation,key,args,false,purpose);
+        // The frozen task contract inspects existing work. Only the original command can initiate repair.
+        if ("repair".equals(operation)) {
+            var inspect = new Intent(Form.COMMAND, "work", key, args, false);
+            return new Request(route, inspect, operation, structured);
+        }
         return new Request(route,route.getFirst()==Understanding?envelope:structured,operation,structured);
     }
     private CompletionStage<Submission> reject(PrincipalSource source,Reason why){
@@ -706,6 +711,9 @@ final class Root implements App {
         Request request;
         if(input==null)return reject(source,Reason.REQUEST_INVALID);
         try{request=parse(input);}catch(IllegalArgumentException|IndexOutOfBoundsException ex){return reject(source,Reason.REQUEST_INVALID);}
+        if ("repair".equals(request.operation()) && (host != Host.SERVER || mode != Mode.PRODUCTION
+            || !graph.handles(request.input(),store)))
+            return reject(source, Reason.AUTHORITY_DENIED);
         if(protectedSlots()>=HOT_LIMIT)return reject(source,Reason.STORAGE_LIMIT_REACHED);
         Run run=new Run(source,request);
         if(!scheduler.admit(source.principal(),run))return reject(source,Reason.BUDGET_EXHAUSTED);
@@ -890,6 +898,7 @@ final class Root implements App {
         final List<Component> route;
         final String operation;
         final Intent command;
+        final Intent repairIntent;
         Cells.Claim claim;
         BoundedDelivery bounded;
         cc.execution.harvest.Contract.Ticket crop;
@@ -935,6 +944,7 @@ final class Root implements App {
             this.source=source;scope=scope(source,mode);
             route=request.route();value=request.input();operation=request.operation();
             command=graph.handles(value,store)?(Intent)value:null;
+            repairIntent="repair".equals(operation) ? request.structured() : null;
             inspection=mode==Mode.SIMULATION && request.structured()!=null
                 ?new Composition.Inspection(id,generation,scope,request.structured()):null;
             if (inspection != null) inspection.begin(value, trace, source.epoch());
@@ -1679,12 +1689,12 @@ final class Root implements App {
                 && nativeWorld.supportsDelivery(grant);
         }
 
-        private boolean startLearning(Lookup.Decision decision) {
+        private boolean startLearning(Lookup.Decision decision, Optional<Learning.Repair> origin) {
             if (model == null || start > Long.MAX_VALUE - 24_400 || admission == null || !accepted) return false;
             var slot = model.reserve(id).orElse(null);
             if (slot == null) return false;
             try {
-                learning = new LearningRun((FileStore) store, decision.input().view(), model, slot);
+                learning = new LearningRun((FileStore) store, decision.input().view(), model, slot, origin);
                 learning.prepare(Learning.Stage.WAIT_FOR_MODEL, stages.getLast().output(), deadline - 121);
                 return true;
             } catch (RuntimeException failure) {
@@ -1881,7 +1891,10 @@ final class Root implements App {
             private byte[] packet;
             private boolean released;
 
-            LearningRun(FileStore files, Lookup.View lookup, LocalModel model, LocalModel.Slot slot) {
+            private final CompletableFuture<cc.research.generationrequest.Contract.Evaluation> priorCheck;
+
+            LearningRun(FileStore files, Lookup.View lookup, LocalModel model, LocalModel.Slot slot,
+                        Optional<Learning.Repair> origin) {
                 this.files = files;
                 this.lookup = lookup;
                 this.model = model;
@@ -1889,12 +1902,21 @@ final class Root implements App {
                 var request = lookup.request().authorized();
                 var limits = new Learning.Limits(start, 12_000, 12_000, 400, start + 24_400);
                 attempt = new Learning.Attempt(scope, id, trace, source.epoch(), generation, admission.revision(),
-                    request.grant(), request.quantity(), limits);
+                    request.grant(), request.quantity(), limits, origin);
                 format = files.learningFormat(attempt.grant()).orElseThrow();
+                inputBytes = attempt.initial().inputBytes();
+                outputBytes = attempt.initial().outputBytes();
+                priorCheck = origin.map(link -> {
+                    var original = files.catalog().read(lookup.request()).roots().getFirst();
+                    if (!original.quarantined() || !original.hash().equals(link.pin())
+                        || !original.decision().equals(link.admission())) throw new IllegalStateException("stale predecessor");
+                    return CompletableFuture.supplyAsync(() ->
+                        generationRequest.check(original.body().program(), attempt.quantity(), format));
+                }).orElse(null);
             }
 
             void prepare(Learning.Stage stage, UUID proof, long cutoff) {
-                var charges = stage == Learning.Stage.DELIVER ? result.charges() : new Learning.Charges(0, 0, 0, 4);
+                var charges = stage == Learning.Stage.DELIVER ? result.charges() : attempt.initial();
                 prepared = new Learning.Preparation(attempt, stage, proof, tick, cutoff, charges);
                 beginSave(LearningStep.PREPARING, files.prepareLearning(prepared));
             }
@@ -1913,6 +1935,9 @@ final class Root implements App {
                     || files.learningFormat(attempt.grant()).filter(format::equals).isEmpty()
                     || format != Format.SEQUENTIAL && !files.permitsLearningTrial(attempt.request(), format)
                     || !catalog.authorized(lookup.request())) return Reason.AUTHORITY_DENIED;
+                if (attempt.repair().isPresent() && (!attempt.repair().equals(files.repairFor(lookup.request(), id, repairIntent))
+                    || uncertainMotion.contains(attempt.grant().actor()) || settledTransfers.containsKey(attempt.grant().actor())))
+                    return Reason.AUTHORITY_DENIED;
                 return catalog.revision(lookup.request()) == lookup.revision() && catalog.learned(lookup.request()).isEmpty()
                     ? Reason.NONE : Reason.STALE_OBSERVATION;
             }
@@ -1965,16 +1990,24 @@ final class Root implements App {
                             reply(source, currentStatus());
                         } else if (live.preparation().stage() == Learning.Stage.DELIVER) {
                             beginTrial(confirmed);
+                        } else if (priorCheck != null) {
+                            if (priorCheck.isCompletedExceptionally()
+                                || !(priorCheck.join() instanceof cc.research.generationrequest.Contract.Failure rejected)
+                                || !repairReady()) { stop(Reason.STALE_OBSERVATION); return; }
+                            dispatchIntent(Optional.of(rejected), attempt.repair().map(Learning.Repair::prior));
                         } else dispatchIntent(Optional.empty(), Optional.empty());
                     }
                     case QUEUED -> {
-                        if (model.holds(slot)) prepare(Learning.Stage.LEARN, slot.proof(), live.cutoff());
+                        if (model.holds(slot) && (priorCheck == null || priorCheck.isDone()))
+                            prepare(Learning.Stage.LEARN, slot.proof(), live.cutoff());
                     }
                     case CALL_INTENT -> {
                         var confirmed = confirmation(call.position());
                         if (confirmed == null) return;
                         lastProof = call.id();
-                        response = model.generate(slot, call, confirmed, tick, packet).thenApplyAsync(answer -> {
+                        if (priorCheck != null && !repairReady()) { stop(Reason.STALE_OBSERVATION); return; }
+                        response = model.generate(slot, call, confirmed, tick, packet,
+                            () -> attempt.repair().isEmpty() || files.currentRepairPermission(attempt)).thenApplyAsync(answer -> {
                             var evaluation = answer.state() == LocalModel.State.ANSWERED
                                 ? generationRequest.check(answer.content(), attempt.quantity(), format) : null;
                             return new ModelAnswer(answer, evaluation);
@@ -2067,7 +2100,20 @@ final class Root implements App {
                 } else stop(Reason.UNSUPPORTED_PRIMITIVE);
             }
 
+            private boolean repairReady() {
+                if (!(player instanceof World world) || tick >= live.cutoff()) return false;
+                var first = lookup.request().authorized().context();
+                var fresh = new Context(scope, source.epoch(), id, generation, live.cutoff(),
+                    new Budget(live.entry(), live.cutoff(), 0), first.sequence(), first.predecessor(), tick, false);
+                var query = new Tasks.Read(fresh, source, command, attempt.grant());
+                var observed = world.observe(query);
+                return learning == this && phase == Phase.ACTIVE && valid(source) && fresh.tick() == tick
+                    && observed instanceof Tasks.Facts facts && facts.request() == query
+                    && facts.mature() >= attempt.quantity() && facts.space() >= attempt.quantity() && facts.carrying() > 0;
+            }
+
             private void beginTrial(Ack confirmation) {
+                if (priorCheck != null && !repairReady()) { stop(Reason.STALE_OBSERVATION); return; }
                 var owned = graph.learnedLeases.claim(live, result, confirmation, tick).orElse(null);
                 if (owned == null) {
                     stop(Reason.AUTHORITY_DENIED);
@@ -3224,7 +3270,9 @@ final class Root implements App {
                     purpose==Action.REQUEST && decision.input()==value){
                 var input=decision.input();
                 var request=input.view().request();
-                if(input.observation().orElse(null) instanceof Tasks.Clearance access){
+                if(repairIntent != null && input.observation().orElse(null) instanceof Tasks.Clearance){
+                    reply = new CommandReply(Answer.LOOKUP_INCOMPATIBLE);
+                }else if(input.observation().orElse(null) instanceof Tasks.Clearance access){
                     var policy=access.policy();
                     var revision=input.view().revision();
                     if(decision.route()==Route.RESOLVED){
@@ -3252,8 +3300,18 @@ final class Root implements App {
                 } else if (decision.route() == Route.MISSING_IMPLEMENTATION && operation.equals("teach")
                     && input.observation().orElse(null) instanceof Tasks.Facts facts
                     && permitsLearning((FileStore) store, facts.request().grant())) {
-                    if (startLearning(decision)) return;
+                    if (startLearning(decision, Optional.empty())) return;
                     reply = new CommandReply(Answer.CELL_NO_MODEL);
+                } else if (operation.equals("repair") && decision.route() == Route.BLOCKED
+                    && decision.reason() == Reason.ARTIFACT_QUARANTINED
+                    && input.observation().orElse(null) instanceof Tasks.Facts facts
+                    && permitsLearning((FileStore) store, facts.request().grant())) {
+                    var actor = facts.request().grant().actor();
+                    var origin = ((FileStore) store).repairFor(input.view().request(), id, repairIntent);
+                    if (origin.isEmpty() || uncertainMotion.contains(actor) || settledTransfers.containsKey(actor)
+                        || tick >= deadline - Learning.SETTLEMENT_RESERVE) reply = resolved(decision);
+                    else if (startLearning(decision, origin)) return;
+                    else reply = new CommandReply(Answer.CELL_NO_MODEL);
                 } else reply=resolved(decision);
             }else if(stages.size()==4 && value instanceof Cells.Plan plan && output instanceof Optional<?> lease){
                 if(lease.orElse(null) instanceof Cells.Claim owned && owned.plan()==plan && graph.leases.held(owned)){

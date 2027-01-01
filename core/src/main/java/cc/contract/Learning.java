@@ -51,12 +51,44 @@ public final class Learning {
 
     public enum Stage { WAIT_FOR_MODEL, LEARN, DELIVER }
 
+    /** A later behavioral rejection links to a checked result. The old result stays checked. */
+    public record Repair(UUID admission, UUID proof, UUID failure, String pin, long revision,
+                         Rejection prior, int priorInput) {
+        public Repair {
+            Objects.requireNonNull(admission);
+            Objects.requireNonNull(proof);
+            Objects.requireNonNull(failure);
+            Objects.requireNonNull(prior);
+            if (!pin.matches("[0-9a-f]{64}") || revision != 2 || priorInput <= 0 || priorInput > 8192
+                || admission.equals(failure)) throw new IllegalArgumentException("invalid repair origin");
+        }
+
+        public Charges charges() { return new Charges(1, priorInput, prior.bytes(), 4); }
+
+        /** Operator authorization also binds the particular target and quantity. */
+        public String permission(Tasks.Grant g, int quantity) {
+            return String.join(" ", "v1", g.world().toString(), g.principal().toString(), g.actor().toString(),
+                g.key(), g.source(), g.destination(), Integer.toString(quantity), admission.toString(),
+                proof.toString(), failure.toString(), pin, Long.toString(revision));
+        }
+    }
+
     public record Attempt(Scope scope, UUID run, UUID trace, long epoch, long generation,
-                          long revision, Tasks.Grant grant, int quantity, Limits limits) {
+                          long revision, Tasks.Grant grant, int quantity, Limits limits, Optional<Repair> repair) {
+        public Attempt(Scope scope, UUID run, UUID trace, long epoch, long generation,
+                       long revision, Tasks.Grant grant, int quantity, Limits limits) {
+            this(scope, run, trace, epoch, generation, revision, grant, quantity, limits, Optional.empty());
+        }
+        public Charges initial() {
+            return repair.map(Repair::charges).orElseGet(() -> new Charges(0, 0, 0, 4));
+        }
+
         public Attempt {
             Objects.requireNonNull(run);
             Objects.requireNonNull(trace);
             Objects.requireNonNull(limits);
+            if (repair.filter(r -> run.equals(r.admission()) || run.equals(r.failure())).isPresent())
+                throw new IllegalArgumentException("repair requires fresh run");
             if (scope.mode() != Mode.PRODUCTION || !scope.world().equals(grant.world())
                 || !scope.principal().equals(grant.principal()) || epoch < 0 || generation < 1 || revision != 1
                 || quantity < 1 || quantity > 8 || quantity > grant.width() * grant.depth()) {
@@ -109,7 +141,7 @@ public final class Learning {
                 long workCutoff = attempt.limits().arrival() + ORDINARY_TICKS - SETTLEMENT_RESERVE;
                 return stage == Stage.WAIT_FOR_MODEL && previousCutoff == Math.min(workCutoff - 1,
                     Math.min(attempt.limits().hardDeadline(), attempt.limits().ancestorCutoff()))
-                    && charges.equals(new Charges(0, 0, 0, 4));
+                    && charges.equals(attempt.initial());
             }
             var prior = previous.preparation();
             return attempt.equals(prior.attempt()) && stage.ordinal() == prior.stage().ordinal() + 1
@@ -203,6 +235,9 @@ public final class Learning {
         public Call {
             Objects.requireNonNull(id);
             Objects.requireNonNull(rejected);
+            var origin = window.preparation().attempt().repair();
+            if (origin.isPresent() && (number != 2 || format != Format.SEQUENTIAL
+                || !rejected.equals(origin.map(Repair::prior)))) throw new IllegalArgumentException("unbound repair call");
             Objects.requireNonNull(format);
             if (window.preparation().stage() != Stage.LEARN || (number != 1 && number != 2)
                 || observed < window.entry() || observed > window.cutoff() || inputBytes < 1 || inputBytes > 8_192
