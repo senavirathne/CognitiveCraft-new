@@ -3,6 +3,7 @@ package cc;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import java.nio.charset.StandardCharsets;
 import cc.contract.Types.*;
 import cc.execution.movement.Contract;
@@ -760,6 +761,61 @@ final class Root implements App {
         return List.copyOf(ids);
     }
 
+    static final class AdmissionConfirmation {
+        enum Outcome { ADMITTED, BLOCKED, UNCONFIRMED }
+
+        private final LearnedArtifact.Offer offer;
+        private final long cutoff;
+        private final CompletableFuture<Ack> write;
+        private final Supplier<CompletionStage<Ack>> verify;
+        private CompletableFuture<Ack> readback;
+        private long readAfter;
+
+        AdmissionConfirmation(LearnedArtifact.Offer offer, long cutoff,
+                              Supplier<CompletionStage<Ack>> publish,
+                              Supplier<CompletionStage<Ack>> verify) {
+            this.offer = offer;
+            this.cutoff = cutoff;
+            this.verify = verify;
+            write = submit(publish);
+            readAfter = offer.observed();
+        }
+
+        Optional<Outcome> observe(long now) {
+            if (now < offer.observed() || now > cutoff) return Optional.of(Outcome.UNCONFIRMED);
+            var response = completed(write);
+            var read = completed(readback);
+            boolean matchingWrite = FileStore.matchesLearnedAdmission(offer, response);
+            if ((matchingWrite && response.committed())
+                    || (FileStore.matchesLearnedAdmission(offer, read) && read.committed())) {
+                return Optional.of(Outcome.ADMITTED);
+            }
+            if (matchingWrite && (response.state() == WriteState.CONFLICT || response.state() == WriteState.FAILED)) {
+                return Optional.of(Outcome.BLOCKED);
+            }
+            if (now == cutoff) return Optional.of(Outcome.UNCONFIRMED);
+            if (now >= readAfter && (readback == null || readback.isDone())
+                    && (write.isDone() || now - offer.observed() >= READ_RETRY)) {
+                readback = submit(verify);
+                readAfter = now + READ_RETRY;
+            }
+            return Optional.empty();
+        }
+
+        private static CompletableFuture<Ack> submit(Supplier<CompletionStage<Ack>> task) {
+            try {
+                return task.get().toCompletableFuture();
+            } catch (RuntimeException failure) {
+                return CompletableFuture.failedFuture(failure);
+            }
+        }
+
+        private static Ack completed(CompletableFuture<Ack> future) {
+            return future != null && future.isDone() && !future.isCompletedExceptionally()
+                ? future.join() : null;
+        }
+    }
+
     private final class Run {
         final PrincipalSource source;
         final Scope scope;
@@ -769,6 +825,8 @@ final class Root implements App {
         private LearningRun learning;
         private NativeRun nativeRun;
         private PendingWork pendingWork;
+        private AdmissionConfirmation pendingAdmission;
+        private Status admissionDelivery;
         private int handoffs;
         private long lastProgress=-1,lastExpiry=-1;
         private void expired(TimeoutLimit limit,TimeoutActivity activity,long cutoff){
@@ -842,6 +900,7 @@ final class Root implements App {
                 ?new Composition.Inspection(id,generation,scope,request.structured()):null;
         }
         Status current(){
+            if (admissionDelivery != null) return visible(admissionDelivery);
             if(phase==Phase.FENCED)return fenced(id,trace,stages,closingDeadline-tick,fence,deposited);
             if (learning != null && phase == Phase.ACTIVE && learning.live != null) {
                 long remaining = Math.max(0, learning.live.cutoff() - tick);
@@ -1125,10 +1184,26 @@ final class Root implements App {
             seal(new Terminal(shell,Optional.empty(),stopReason,Optional.of(waiting.owner()),Binding.SIMULATED,effects));
         }
         void publish(Status status){
-            if (nativeRun != null) {
-                nativeRun.admit(status);
-                nativeRun.release();
+            if (nativeRun == null || !nativeRun.canAdmit(status)) {
+                publishResult(status, null);
+                return;
             }
+            long cutoff = Math.min(publication, nativeRun.claim.executionWindow().cutoff());
+            if (phase == Phase.FENCED || clockFenced || !valid(source) || tick >= cutoff) {
+                publishResult(status, AdmissionConfirmation.Outcome.BLOCKED);
+                return;
+            }
+            pendingAdmission = nativeRun.confirmAdmission(cutoff);
+            admissionDelivery = status;
+        }
+        private void completedAdmission(AdmissionConfirmation.Outcome outcome) {
+            var delivery = admissionDelivery;
+            pendingAdmission = null;
+            admissionDelivery = null;
+            publishResult(delivery, outcome);
+        }
+        private void publishResult(Status status, AdmissionConfirmation.Outcome admission){
+            if (nativeRun != null) nativeRun.release();
             if(claim!=null && ((ticket==null && crop==null) || !uncertainMotion.contains(claim.plan().request().key().actor()))){
                 graph.leases.release(claim);claim=null;
             }
@@ -1145,8 +1220,20 @@ final class Root implements App {
                 else if(!notified)events.fenced(Fence.UNCERTAIN);
             }
             reply(source,result.message());
+            if (admission != null) {
+                var message = switch (admission) {
+                    case ADMITTED -> "Skill admitted for run ";
+                    case BLOCKED -> "Skill admission blocked for run ";
+                    case UNCONFIRMED -> "Skill admission unconfirmed for run ";
+                };
+                reply(source, message + id);
+            }
         }
         void clockFault(){
+            if (pendingAdmission != null) {
+                completedAdmission(AdmissionConfirmation.Outcome.UNCONFIRMED);
+                return;
+            }
             if (nativeRun != null && phase == Phase.ACTIVE) {
                 nativeRun.stop(Reason.INTERRUPTED);
                 return;
@@ -2499,12 +2586,17 @@ final class Root implements App {
                     () -> files.learnedResult(claim, outcome, true));
             }
 
-            void admit(Status status) {
-                if (!(claim instanceof Learning.Trial trial) || candidate.format() != Format.SEQUENTIAL
-                    || tick > claim.executionWindow().cutoff() || !order.delivered() || status.delivery().filter(value -> value.remaining() == 0).isEmpty()) return;
+            boolean canAdmit(Status status) {
+                return claim instanceof Learning.Trial && candidate.format() == Format.SEQUENTIAL
+                    && order.delivered() && status.delivery().filter(value -> value.remaining() == 0).isPresent();
+            }
+
+            AdmissionConfirmation confirmAdmission(long cutoff) {
+                var trial = (Learning.Trial) claim;
                 var artifact = LearnedArtifact.from(trial, candidate);
                 var offer = new LearnedArtifact.Offer(trial, artifact.pin(), tick);
-                files.admitLearned(offer);
+                return new AdmissionConfirmation(offer, cutoff, () -> files.admitLearned(offer),
+                    () -> files.readLearnedAdmission(offer));
             }
 
             private void finish(Reason reason) {
@@ -3070,6 +3162,10 @@ final class Root implements App {
         void advance(){
             boolean executionAttempted=false;
             try{
+                if (pendingAdmission != null) {
+                    pendingAdmission.observe(tick).ifPresent(this::completedAdmission);
+                    return;
+                }
                 if(phase==Phase.CLEANUP){if(moving!=null)navigate();else clean();return;}
                 if(phase==Phase.RECONCILING){
                     if(!readBack()&&tick>=closingDeadline){

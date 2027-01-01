@@ -2779,6 +2779,11 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return learning(new ArtifactEvent(offer), true);
     }
 
+    public static boolean matchesLearnedAdmission(LearnedArtifact.Offer offer, Ack acknowledgement) {
+        return acknowledgement != null
+            && acknowledgement.equals(learningAck(new ArtifactEvent(offer), acknowledgement.state()));
+    }
+
     private Map<cc.contract.Lookup.Key,LearnedArtifact> learnedMethods() {
         var view = published;
         return view == null ? Map.of() : view.learnedMethods();
