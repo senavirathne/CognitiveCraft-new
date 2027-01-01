@@ -2063,7 +2063,7 @@ final class Root implements App {
         }
 
         private final class NativeRun {
-            private enum Saving { CLAIM, PAIR, ROUTE, ACTION, RESULT, CONDITION, INVENTORY_TRANSFER }
+            private enum Saving { CLAIM, PAIR, ROUTE, ACTION, RESULT, CONDITION, INVENTORY_TRANSFER, CROP_HARVEST, CONTACT_PICKUP }
 
             private final FileStore files;
             private final Lookup.View lookup;
@@ -2284,8 +2284,11 @@ final class Root implements App {
                         order.bind(returnRoute);
                         returnRoute = null;
                     }
-                    case ACTION, INVENTORY_TRANSFER -> {
-                        if (step == Saving.INVENTORY_TRANSFER) {
+                    case ACTION, INVENTORY_TRANSFER, CROP_HARVEST, CONTACT_PICKUP -> {
+                        if (step == Saving.CONTACT_PICKUP) {
+                            order.observe(condition);
+                            condition = null;
+                        } else if (step == Saving.INVENTORY_TRANSFER || step == Saving.CROP_HARVEST) {
                             order.accept(outcome);
                             outcome = null;
                         }
@@ -2412,6 +2415,18 @@ final class Root implements App {
                         }
                         condition = new LearnedTrial.Condition(predicate.ordinal(), predicate.guard().condition(),
                             tick, room, contactedDrop);
+                        if (order.singleReturn() && contactedDrop.isPresent() && working()) {
+                            var pickup = order.adjacentPickup(condition, UUID.randomUUID());
+                            if (pickup.isPresent()) {
+                                var contact = condition;
+                                var intent = pickup.orElseThrow();
+                                action = intent;
+                                offer(Saving.CONTACT_PICKUP, intent.position(),
+                                    files.learnedContactPickup(claim, contact, intent, false),
+                                    () -> files.learnedContactPickup(claim, contact, intent, true));
+                                return;
+                            }
+                        }
                         offer(Saving.CONDITION, condition.position(), files.learnedCondition(claim, condition, false),
                             () -> files.learnedCondition(claim, condition, true));
                     }
@@ -2652,6 +2667,19 @@ final class Root implements App {
                     boolean uncertain = !batched()
                         || action.operation() != Operation.OBSERVE && action.operation() != Operation.INVENTORY;
                     outcome = new LearnedTrial.Result(action, tick, new LearnedTrial.Stopped(Reason.ACTION_FAILED, uncertain));
+                }
+                if (outcome.foldsReadGuard() && evidence instanceof LearnedTrial.Crop
+                    && working() && sharedPickupWindowOpen()) {
+                    var harvest = order.adjacentHarvest(outcome, UUID.randomUUID());
+                    if (harvest.isPresent()) {
+                        var crop = outcome;
+                        var intent = harvest.orElseThrow();
+                        action = intent;
+                        offer(Saving.CROP_HARVEST, intent.position(),
+                            files.learnedCropHarvest(claim, crop, intent, false),
+                            () -> files.learnedCropHarvest(claim, crop, intent, true));
+                        return;
+                    }
                 }
                 if (outcome.foldsReadGuard() && evidence instanceof LearnedTrial.Inventory && working()) {
                     var transfer = order.adjacentTransfer(outcome, UUID.randomUUID());

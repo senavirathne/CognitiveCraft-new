@@ -385,6 +385,26 @@ public final class LearnedTrial {
             result.observed(), Optional.empty()));
     }
 
+    /** Only propose the first authorized effect. Its receipt remains a separate operation. */
+    public Optional<Action> adjacentHarvest(Result result, UUID identity) {
+        if (!singleReturn() || !result.foldsReadGuard() || !(result.evidence() instanceof Crop crop)
+            || !permits(result) || reachedSource == null || reachedDestination || harvested != null
+            || harvestedCells.contains(crop.source().point()) || attempts >= MAX_ACTIONS || identities.contains(identity)
+            || !cursor.guardStartsWith(Fact.MATURE, Operation.HARVEST)) return Optional.empty();
+        return Optional.of(new Action(result.action().ordinal() + 2, Operation.HARVEST, identity,
+            result.observed(), Optional.empty()));
+    }
+
+    public Optional<Action> adjacentPickup(Condition contact, UUID identity) {
+        if (!singleReturn() || contact.fact() != Fact.PICKUP_APPROACH_REQUIRED || !permits(contact)
+            || reachedSource == null || reachedDestination || attempts >= MAX_ACTIONS || identities.contains(identity)
+            || contact.ordinal() >= 256) return Optional.empty();
+        var body = ((OrderedCursor.Condition) next()).guard().body();
+        if (body.isEmpty() || body.getFirst() != Operation.PICKUP) return Optional.empty();
+        return Optional.of(new Action(contact.ordinal() + 1, Operation.PICKUP, identity,
+            contact.observed(), Optional.empty()));
+    }
+
     public boolean permits(Result result) {
         if (pending == null || !pending.equals(result.action()) || result.observed() < latest
             || result.observed() > execution.executionWindow().cutoff()

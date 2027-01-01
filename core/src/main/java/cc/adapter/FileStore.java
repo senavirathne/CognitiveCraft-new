@@ -2950,17 +2950,45 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
         return learning(intent, readOnly, report);
     }
 
+    public CompletionStage<Ack> learnedCropHarvest(LearnedExecution execution, LearnedTrial.Result crop,
+                                                    LearnedTrial.Action harvest, boolean readOnly) {
+        var intent = new NativeStepEvent(execution, new LearnedTrialJournal.Arm(harvest));
+        if (!crop.foldsReadGuard() || crop.action().operation() != Operation.OBSERVE
+            || !(crop.evidence() instanceof LearnedTrial.Crop) || harvest.operation() != Operation.HARVEST
+            || harvest.ordinal() != crop.action().ordinal() + 2 || harvest.observed() != crop.observed()) {
+            return CompletableFuture.completedFuture(learningAck(intent, WriteState.CONFLICT));
+        }
+        return learning(intent, readOnly, new NativeStepEvent(execution, new LearnedTrialJournal.Report(crop)));
+    }
+
+    public CompletionStage<Ack> learnedContactPickup(LearnedExecution execution, LearnedTrial.Condition contact,
+                                                      LearnedTrial.Action pickup, boolean readOnly) {
+        var intent = new NativeStepEvent(execution, new LearnedTrialJournal.Arm(pickup));
+        if (contact.contactedDrop().isEmpty() || pickup.operation() != Operation.PICKUP
+            || pickup.ordinal() != contact.ordinal() + 1 || pickup.observed() != contact.observed()) {
+            return CompletableFuture.completedFuture(learningAck(intent, WriteState.CONFLICT));
+        }
+        return learning(intent, readOnly, new NativeStepEvent(execution, new LearnedTrialJournal.Condition(contact)));
+    }
+
     private CompletionStage<Ack> learning(ExecutionRecord event, boolean readOnly) {
         return learning(event, readOnly, null);
     }
 
-    private boolean permitsInventoryTransfer(NativeStepEvent report, ExecutionRecord event) {
-        if (!(report.step() instanceof LearnedTrialJournal.Report observation)
-            || !(event instanceof NativeStepEvent step) || !(step.step() instanceof LearnedTrialJournal.Arm arm)
+    private boolean permitsAdjacentArm(NativeStepEvent report, ExecutionRecord event) {
+        if (!(event instanceof NativeStepEvent step) || !(step.step() instanceof LearnedTrialJournal.Arm arm)
             || !report.execution().equals(step.execution()) || !permitsLearningRecord(report)
             || !book.allowsLearning(report) || step.reservations().stream().anyMatch(book::reserved)) return false;
         var trial = book.learnedProgress.get(report.request().run());
-        return trial.adjacentTransfer(observation.value(), arm.value().identity()).filter(arm.value()::equals).isPresent();
+        var action = arm.value();
+        if (report.step() instanceof LearnedTrialJournal.Condition contact) {
+            return trial.adjacentPickup(contact.value(), action.identity()).filter(action::equals).isPresent();
+        }
+        if (!(report.step() instanceof LearnedTrialJournal.Report observation)) return false;
+        var proposed = action.operation() == Operation.HARVEST
+            ? trial.adjacentHarvest(observation.value(), action.identity())
+            : trial.adjacentTransfer(observation.value(), action.identity());
+        return proposed.filter(action::equals).isPresent();
     }
 
     private synchronized CompletionStage<Ack> learning(ExecutionRecord event, boolean readOnly, NativeStepEvent report) {
@@ -2986,7 +3014,7 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 }
                 if (readOnly || !book.published || !permitsLearningRecord(event)
                     || !eligible(attempt.scope(), attempt.grant().actor())
-                    || !(report == null ? book.allowsLearning(event) : permitsInventoryTransfer(report, event))) {
+                    || !(report == null ? book.allowsLearning(event) : permitsAdjacentArm(report, event))) {
                     return learningAck(event, WriteState.CONFLICT);
                 }
                 var change = new Change(event.kind(), event.encode(), null);
