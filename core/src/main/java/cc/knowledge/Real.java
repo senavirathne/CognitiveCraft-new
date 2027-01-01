@@ -20,12 +20,31 @@ public final class Real extends cc.Composition.Immediate implements Knowledge.V2
         }
     }
 
-    public static final class RecordReview extends cc.Composition.Immediate {
+    public static final class RecordReview extends cc.Preview.Parent {
         private final Repository repository;
 
         public RecordReview(Mode mode) {
-            super(Component.Knowledge, mode == Mode.SIMULATION ? Binding.SIMULATED : Binding.UNAVAILABLE);
+            super(Component.Knowledge, mode);
             repository = mode == Mode.SIMULATION ? new Repository() : null;
+        }
+
+        protected Step<Inventory> inspect(Context now, Object input, Intent original) {
+            var subject = (Scoped) input;
+            var intent = cc.Preview.check(now, subject, original);
+            if (supports(intent)) return lookup(now, subject);
+            String op = intent.operation();
+            boolean addressed = op.equals("address") || op.equals("strategy");
+            cc.Preview.require(!now.preview() && now.sequence() == (addressed ? 3 : 2));
+            boolean selection = switch (op) {
+                case "work", "organize", "teach", "plan", "address", "strategy" -> true;
+                case "catalog" -> false;
+                default -> throw new IllegalArgumentException("unsupported inspection");
+            };
+            // Completeness here covers only the submitted dry candidate set.
+            // Record views and metadata never establish a supported miss.
+            String category = selection ? "dry:selection" : intent.purpose() == Action.INFERENCE
+                ? "metadata:inference" : "metadata:catalog";
+            return answer(now, new Inventory(subject, selection, category, List.of(), false, false, true));
         }
 
         public static boolean supports(Intent intent) {

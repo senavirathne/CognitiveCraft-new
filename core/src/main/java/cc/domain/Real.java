@@ -18,6 +18,46 @@ public final class Real extends cc.Composition.Immediate implements Domain {
         }
     }
 
+    private static final class CitizenPolicy {
+        cc.Preview.Review scopeCitizen(Context now, Intent request) {
+            String category = request.purpose() instanceof Naming ? "naming"
+                : request.purpose() instanceof Enrollment ? "enrollment" : "identity";
+            return new cc.Preview.Review(cc.Preview.Operation.POLICY, now, request, category);
+        }
+    }
+
+    public static final class Inspection extends cc.Preview.Parent {
+        private final CitizenPolicy policy;
+        private final RecordScope records;
+        public Inspection(Mode mode) {
+            super(Component.Domain, mode);
+            records = mode == Mode.SIMULATION ? new RecordScope() : null;
+            policy = mode == Mode.SIMULATION ? new CitizenPolicy() : null;
+        }
+        protected Step<Scoped> inspect(Context now, Object input, Intent original) {
+            return scope(now, (Intent) input, original);
+        }
+        private Step<Scoped> scope(Context now, Intent input, Intent original) {
+            boolean addressed = input.operation().equals("address") || input.operation().equals("strategy");
+            cc.Preview.require(!now.preview() && input.form() == Form.COMMAND
+                && now.sequence() == (addressed ? 2 : 1) && input.simulated() == addressed);
+            var request = addressed ? input : cc.Preview.dry(input);
+            cc.Preview.require(original == null || original.equals(request));
+            if ("history".equals(request.operation()) || "share".equals(request.operation()))
+                return records.inspect(now, input);
+            if ("identity".equals(request.operation())) {
+                var category = policy.scopeCitizen(now, request).checked(cc.Preview.Operation.POLICY, now, request);
+                cc.Preview.require(switch (category) {
+                    case "enrollment" -> request.purpose() instanceof Enrollment;
+                    case "naming" -> request.purpose() instanceof Naming;
+                    case "identity" -> request.purpose() == Action.REQUEST || request.purpose() == Action.CITIZENS;
+                    default -> false;
+                });
+            }
+            return answer(now, new Scoped(request, now.scope().domain(), null, false, 0, true));
+        }
+    }
+
     private final cc.domain.sessionscope.Contract session=new cc.domain.sessionscope.Real();
     private final cc.domain.disclosure.Contract disclosure=new cc.domain.disclosure.Real();
     private final cc.domain.actorenrollment.Contract enrollment;

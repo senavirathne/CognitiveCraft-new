@@ -639,6 +639,17 @@ def task_registry(root):
         'fabric/src/main/java/cc/FabricPickupReservation.java',
         'fabric/src/main/java/cc/mixin/VillagerPickupMixin.java',
     ))
+    inspection_parent = '7f4efcd17092979872758db7fee0980fe7247ebe'
+    if inventory != json.loads(subprocess.check_output(
+            ['git','show',inspection_parent+':ci/boundaries.json'],cwd=root)):
+        raise ValueError('wrong inspection predecessor inventory')
+    inventory['implementation'].extend((
+        'core/src/main/java/cc/Preview.java',
+        'core/src/main/java/cc/understanding/Real.java',
+        'core/src/main/java/cc/research/Real.java',
+        'core/src/main/java/cc/coordination/Real.java',
+        'core/src/main/java/cc/execution/Real.java',
+    ))
     if spec()!=inventory:
         raise ValueError('task source inventory changed')
     registry=prior('config/registry.json')
@@ -683,11 +694,33 @@ def task_registry(root):
         raise ValueError('wrong custody completion predecessor bindings')
     registry['custody_completion_bindings'] = [
         dict(id='1.7.12', name='CustodyLedger', path=CUSTODY_COMPLETION_SOURCE, operation='completion', binding='REAL')]
+    if registry != json.loads(subprocess.check_output(
+            ['git','show',inspection_parent+':config/registry.json'],cwd=root)):
+        raise ValueError('wrong inspection predecessor bindings')
+    inspections = (
+        ('1.1', 'Domain', 'core/src/main/java/cc/domain/Real.java', 'scope', 'REAL', 'REAL'),
+        ('1.1.3', 'CitizenPolicy', 'core/src/main/java/cc/domain/Real.java', 'scopeCitizen', 'SIMULATED', 'UNAVAILABLE'),
+        ('1.2', 'Understanding', 'core/src/main/java/cc/understanding/Real.java', 'interpret', 'REAL', 'REAL'),
+        ('1.2.3', 'LanguageService', 'core/src/main/java/cc/understanding/Real.java', 'propose', 'SIMULATED', 'UNAVAILABLE'),
+        ('1.3', 'Knowledge', 'core/src/main/java/cc/knowledge/Real.java', 'lookup', 'REAL', 'REAL'),
+        ('1.3.3', 'Repository', 'core/src/main/java/cc/knowledge/Real.java', 'lookup', 'SIMULATED', 'UNAVAILABLE'),
+        ('1.3.3', 'Repository', 'core/src/main/java/cc/knowledge/Real.java', 'publish', 'SIMULATED', 'UNAVAILABLE'),
+        ('1.4', 'Resolver', 'core/src/main/java/cc/resolver/Real.java', 'resolve', 'REAL', 'REAL'),
+        ('1.5', 'Research', 'core/src/main/java/cc/research/Real.java', 'evaluate', 'REAL', 'REAL'),
+        ('1.5.3', 'Experiments', 'core/src/main/java/cc/research/Real.java', 'study', 'SIMULATED', 'UNAVAILABLE'),
+        ('1.6', 'Coordination', 'core/src/main/java/cc/coordination/Real.java', 'assign', 'REAL', 'REAL'),
+        ('1.6.3', 'JobService', 'core/src/main/java/cc/coordination/Real.java', 'coordinate', 'SIMULATED', 'UNAVAILABLE'),
+        ('1.7', 'Execution', 'core/src/main/java/cc/execution/Real.java', 'execute', 'REAL', 'REAL'),
+        ('1.7.3', 'Runtime', 'core/src/main/java/cc/execution/Real.java', 'perform', 'SIMULATED', 'UNAVAILABLE'),
+    )
+    registry['inspection_bindings'] = [
+        dict(id=i, name=n, path=p, operation=op, binding=sim, production=live)
+        for i,n,p,op,sim,live in inspections]
     if read('config/registry.json')!=registry:
         raise ValueError('task binding changed')
     groups=('task_bindings','lookup_bindings','observation_bindings','source_bindings',
             'motion_bindings','harvest_bindings','pickup_bindings','inventory_read_bindings','deposit_bindings',
-            'custody_completion_bindings')
+            'custody_completion_bindings','inspection_bindings')
     for entry in (entry for group in groups for entry in registry[group]):
         path=root/entry['path']
         if path.is_symlink() or not path.is_file() or not re.search(r'\b'+entry['operation']+r'\s*\(',path.read_text()):

@@ -902,9 +902,9 @@ final class Root implements App {
             this.source=source;scope=scope(source,mode);
             route=request.route();value=request.input();operation=request.operation();
             command=graph.handles(value,store)?(Intent)value:null;
-            inspection=mode==Mode.SIMULATION && request.structured()!=null &&
-                (route.contains(Research) || route.getLast()==Coordination)
+            inspection=mode==Mode.SIMULATION && request.structured()!=null
                 ?new Composition.Inspection(id,generation,scope,request.structured()):null;
+            if (inspection != null) inspection.begin(value, trace, source.epoch());
         }
         Status current(){
             if (admissionDelivery != null) return visible(admissionDelivery);
@@ -3355,6 +3355,7 @@ final class Root implements App {
                     new Budget(start,deadline,120),i+1,link,tick,preview);
                 long started=events==null?0:System.nanoTime();
                 if(command!=null && !valid(source)){cancel(Reason.AUTHORITY_DENIED);return;}
+                if (inspection != null && waiting == null) inspection.check(context, value);
                 if (graph.records(inspection)) {
                     if (owner == Knowledge) inspection.verifyRecord(context, (Scoped) value);
                     if (owner == Coordination) inspection.verifyRecord(context, ((Inventory) value).scope());
@@ -3367,7 +3368,7 @@ final class Root implements App {
                 executionAttempted=owner==Execution && graph.needsIntent();
                 if(command!=null && owner==Resolver && value instanceof Lookup.View view)value=current(context,view);
                 Step<?> step=command!=null ? graph.command(owner,context,value,source,player,store,host)
-                    : waiting==null ? graph.invoke(owner,context,value)
+                    : waiting==null ? graph.invoke(owner,context,value,inspection)
                     : graph.continuation(waiting).pollWork(context,waiting);
                 long elapsed=events==null?0:System.nanoTime()-started;
                 Stage s=step.stage();
@@ -3413,6 +3414,7 @@ final class Root implements App {
                     receiveCommand(ready.value(),context);
                 }else if(step instanceof Ready<?> ready&&mode==Mode.SIMULATION&&ready.value() instanceof Value sample&&sample.simulated()){
                     handoffs++;lastProgress=tick;
+                    if (inspection != null) inspection.advance(s, sample);
                     value=sample;due=tick+delay;
                     if(stages.size()==route.size())finish(Shell.PREVIEW_COMPLETE,Reason.NONE);
                 }else finish(Shell.FAILED,Reason.ARTIFACT_INVALID);

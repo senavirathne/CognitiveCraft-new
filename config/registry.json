@@ -773,5 +773,119 @@
       "operation": "completion",
       "binding": "REAL"
     }
+  ],
+  "inspection_bindings": [
+    {
+      "id": "1.1",
+      "name": "Domain",
+      "path": "core/src/main/java/cc/domain/Real.java",
+      "operation": "scope",
+      "binding": "REAL",
+      "production": "REAL"
+    },
+    {
+      "id": "1.1.3",
+      "name": "CitizenPolicy",
+      "path": "core/src/main/java/cc/domain/Real.java",
+      "operation": "scopeCitizen",
+      "binding": "SIMULATED",
+      "production": "UNAVAILABLE"
+    },
+    {
+      "id": "1.2",
+      "name": "Understanding",
+      "path": "core/src/main/java/cc/understanding/Real.java",
+      "operation": "interpret",
+      "binding": "REAL",
+      "production": "REAL"
+    },
+    {
+      "id": "1.2.3",
+      "name": "LanguageService",
+      "path": "core/src/main/java/cc/understanding/Real.java",
+      "operation": "propose",
+      "binding": "SIMULATED",
+      "production": "UNAVAILABLE"
+    },
+    {
+      "id": "1.3",
+      "name": "Knowledge",
+      "path": "core/src/main/java/cc/knowledge/Real.java",
+      "operation": "lookup",
+      "binding": "REAL",
+      "production": "REAL"
+    },
+    {
+      "id": "1.3.3",
+      "name": "Repository",
+      "path": "core/src/main/java/cc/knowledge/Real.java",
+      "operation": "lookup",
+      "binding": "SIMULATED",
+      "production": "UNAVAILABLE"
+    },
+    {
+      "id": "1.3.3",
+      "name": "Repository",
+      "path": "core/src/main/java/cc/knowledge/Real.java",
+      "operation": "publish",
+      "binding": "SIMULATED",
+      "production": "UNAVAILABLE"
+    },
+    {
+      "id": "1.4",
+      "name": "Resolver",
+      "path": "core/src/main/java/cc/resolver/Real.java",
+      "operation": "resolve",
+      "binding": "REAL",
+      "production": "REAL"
+    },
+    {
+      "id": "1.5",
+      "name": "Research",
+      "path": "core/src/main/java/cc/research/Real.java",
+      "operation": "evaluate",
+      "binding": "REAL",
+      "production": "REAL"
+    },
+    {
+      "id": "1.5.3",
+      "name": "Experiments",
+      "path": "core/src/main/java/cc/research/Real.java",
+      "operation": "study",
+      "binding": "SIMULATED",
+      "production": "UNAVAILABLE"
+    },
+    {
+      "id": "1.6",
+      "name": "Coordination",
+      "path": "core/src/main/java/cc/coordination/Real.java",
+      "operation": "assign",
+      "binding": "REAL",
+      "production": "REAL"
+    },
+    {
+      "id": "1.6.3",
+      "name": "JobService",
+      "path": "core/src/main/java/cc/coordination/Real.java",
+      "operation": "coordinate",
+      "binding": "SIMULATED",
+      "production": "UNAVAILABLE"
+    },
+    {
+      "id": "1.7",
+      "name": "Execution",
+      "path": "core/src/main/java/cc/execution/Real.java",
+      "operation": "execute",
+      "binding": "REAL",
+      "production": "REAL"
+    },
+    {
+      "id": "1.7.3",
+      "name": "Runtime",
+      "path": "core/src/main/java/cc/execution/Real.java",
+      "operation": "perform",
+      "binding": "SIMULATED",
+      "production": "UNAVAILABLE"
+    }
   ]
 }

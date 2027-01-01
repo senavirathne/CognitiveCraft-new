@@ -144,7 +144,12 @@
     "core/src/main/java/cc/execution/deposit/BatchDeposit.java",
     "core/src/main/java/cc/execution/movement/BatchRoute.java",
     "fabric/src/main/java/cc/FabricPickupReservation.java",
-    "fabric/src/main/java/cc/mixin/VillagerPickupMixin.java"
+    "fabric/src/main/java/cc/mixin/VillagerPickupMixin.java",
+    "core/src/main/java/cc/Preview.java",
+    "core/src/main/java/cc/understanding/Real.java",
+    "core/src/main/java/cc/research/Real.java",
+    "core/src/main/java/cc/coordination/Real.java",
+    "core/src/main/java/cc/execution/Real.java"
   ],
   "setup": [
     "AGENTS.md",

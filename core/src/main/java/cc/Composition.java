@@ -176,23 +176,41 @@ public final class Composition {
         public <T> Step<T> stop(CleanupToken t,Handle<T> h){throw new IllegalStateException("unknown handle");}
         public <T> Step<T> pollCleanup(CleanupToken t,Handle<T> h){throw new IllegalStateException("unknown handle");}
     }
-    /**
-     * The bounded driver mocks give constant replies. Their replies can veto an
-     * inspection but cannot supply a request, a real finding or an actor.
-     * Keep the original structured arguments only for this in-memory run.
-     */
+    /** Original typed fields live only in this run. Explicit test ports cannot confer authority. */
     static final class Inspection {
         private final UUID run;
         private final long generation;
         private final Scope scope;
         private final Intent request;
         private Inventory review;
+        private Object expected;
+        private UUID prior;
+        private long sequence, epoch;
+
+        void begin(Object initial, UUID trace, long sourceEpoch) {
+            expected = initial;
+            prior = trace;
+            epoch = sourceEpoch;
+            sequence = 1;
+        }
+
+        void check(Context now, Object incoming) {
+            if (!run.equals(now.run()) || !scope.equals(now.scope()) || now.generation() != generation
+                    || now.epoch() != epoch || now.sequence() != sequence || !prior.equals(now.predecessor())
+                    || expected != incoming) throw new IllegalStateException("unlinked inspection");
+        }
+
+        void advance(Stage stage, Value next) {
+            prior = stage.output();
+            expected = next;
+            sequence++;
+        }
 
         Inspection(UUID run,long generation,Scope scope,Intent input){
             this.run=run;
             this.generation=generation;
             this.scope=scope;
-            this.request=new Intent(input.form(),input.operation(),input.key(),input.arguments(),true,input.purpose());
+            this.request=Preview.dry(input);
         }
 
         void verifyRecord(Context now, Scoped subject) {
@@ -306,16 +324,14 @@ public final class Composition {
         }
         private final EnumMap<Component,Object> ports=new EnumMap<>(Component.class);
         private final boolean simulation;
-        private final cc.domain.Real.RecordScope recordScope;
-        private final cc.knowledge.Real.RecordReview recordReview;
+        private final boolean supplied;
 
         boolean records(Inspection request) {
-            return recordScope != null && request != null && cc.knowledge.Real.RecordReview.supports(request.request);
+            return !supplied && simulation && request != null && cc.knowledge.Real.RecordReview.supports(request.request);
         }
 
         Graph(Map<Component,Object> supplied){
-            recordScope = null;
-            recordReview = null;
+            this.supplied = true;
             simulation=true;
             if(supplied==null || !supplied.keySet().equals(EnumSet.allOf(Component.class)))
                 throw new IllegalArgumentException("incomplete graph");
@@ -336,23 +352,28 @@ public final class Composition {
             }
         }
         Graph(Mode mode){
-            boolean sim=mode==Mode.SIMULATION;
-            simulation=sim;
-            recordScope = sim ? new cc.domain.Real.RecordScope() : null;
-            recordReview = new cc.knowledge.Real.RecordReview(mode);
-            ports.put(Domain,sim?new cc.domain.Simulated():new cc.domain.Unavailable());
-            ports.put(Understanding,sim?new cc.understanding.Simulated():new cc.understanding.Unavailable());
-            ports.put(Knowledge,sim?new cc.knowledge.Simulated():new cc.knowledge.Unavailable());
-            ports.put(Resolver,sim?new cc.resolver.Simulated():new cc.resolver.Unavailable());
-            ports.put(Research,sim?new cc.research.Simulated():new cc.research.Unavailable());
-            ports.put(Coordination,sim?new cc.coordination.Simulated():new cc.coordination.Unavailable());
-            ports.put(Execution,sim?new cc.execution.Simulated():new cc.execution.Unavailable());
-            validate(mode,ports.entrySet().stream().map(e->e.getKey()+":"+((Response)e.getValue()).binding).toList());
+            simulation = mode == Mode.SIMULATION;
+            supplied = false;
+            ports.put(Domain, new cc.domain.Real.Inspection(mode));
+            ports.put(Understanding, new cc.understanding.Real(mode));
+            ports.put(Knowledge, new cc.knowledge.Real.RecordReview(mode));
+            ports.put(Resolver, new cc.resolver.Real.Inspection(mode));
+            ports.put(Research, new cc.research.Real(mode));
+            ports.put(Coordination, new cc.coordination.Real(mode));
+            ports.put(Execution, new cc.execution.Real(mode));
+            for (Component owner : Component.values()) parent(owner, mode);
         }
-        // The two registered L1 bindings have no effect authority. A replaceable execution
-        // boundary needs an acknowledged open intent before it may receive the assignment.
+
+        private Preview.Parent parent(Component role, Mode mode) {
+            if (!(ports.get(role) instanceof Preview.Parent port))
+                throw new IllegalStateException("missing parent " + role);
+            port.verify(role, mode);
+            return port;
+        }
+
+        // Only a replaceable execution boundary needs a persisted intent before inspection.
         boolean needsIntent(){
-            return !(ports.get(Execution) instanceof cc.execution.Simulated)
+            return supplied && !(ports.get(Execution) instanceof cc.execution.Simulated)
                 && !(ports.get(Execution) instanceof cc.execution.Unavailable);
         }
         Continuation<?> continuation(Handle<?> handle){
@@ -363,7 +384,7 @@ public final class Composition {
         }
         Lookup.Support support(){
             // A new executor must independently establish its capability envelope.
-            return ports.get(Execution) instanceof cc.execution.Unavailable
+            return !simulation || ports.get(Execution) instanceof cc.execution.Unavailable
                 ? Lookup.Support.ABSENT : Lookup.Support.UNKNOWN;
         }
         boolean handles(Object input,Storage storage){
@@ -399,20 +420,14 @@ public final class Composition {
             };
         }
         Step<?> invoke(Component component,Context c,Object input){
+            return invoke(component, c, input, null);
+        }
+        Step<?> invoke(Component component, Context c, Object input, Inspection inspection) {
+            if (!supplied) {
+                var selected = parent(component, simulation ? Mode.SIMULATION : Mode.PRODUCTION);
+                return selected.invoke(c, input, inspection == null ? null : inspection.request);
+            }
             Object port=ports.get(component);
-            if(!simulation){
-                if(c.preview())throw new IllegalStateException("invalid preview");
-                if(input instanceof Value value)requireReal(value);
-            }
-            // Explicitly supplied Driver ports remain independent contract controls.
-            if (recordScope != null) {
-                if (component == Domain && input instanceof Intent intent
-                        && cc.knowledge.Real.RecordReview.supports(intent))
-                    return recordScope.inspect(c, intent);
-                if (component == Knowledge && input instanceof Scoped subject
-                        && cc.knowledge.Real.RecordReview.supports(subject.intent()))
-                    return recordReview.lookup(c, subject);
-            }
             return switch(component){
                 case Understanding -> ((cc.understanding.Understanding)port).interpret(c,(Envelope)input);
                 case Domain -> ((cc.domain.Domain)port).scope(c,(Intent)input);
