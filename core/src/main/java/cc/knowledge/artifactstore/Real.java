@@ -18,7 +18,7 @@ public final class Real implements LearnedCatalog {
     private final boolean empty;
     private final java.util.function.Supplier<Cells.Index> current;
     private final java.util.function.Predicate<Tasks.Grant> learns;
-    private final java.util.function.Supplier<Map<Key,LearnedArtifact>> learned;
+    private final java.util.function.Function<Key,State> published;
     public Real(Path directory,UUID world,Tasks.Directory grants,Membership roster){
         this(directory,world,grants,roster,()->new Cells.Index(0,Map.of()));
     }
@@ -30,9 +30,18 @@ public final class Real implements LearnedCatalog {
                 java.util.function.Supplier<Cells.Index> current,
                 java.util.function.Predicate<Tasks.Grant> learns,
                 java.util.function.Supplier<Map<Key,LearnedArtifact>> learned){
+        this(directory, world, grants, roster, current, learns, key -> {
+            var original = learned.get().get(key);
+            return original == null ? null : new State(original, Optional.empty());
+        });
+    }
+    public Real(Path directory, UUID world, Tasks.Directory grants, Membership roster,
+                java.util.function.Supplier<Cells.Index> current,
+                java.util.function.Predicate<Tasks.Grant> learns,
+                java.util.function.Function<Key,State> published) {
         this.current=current;
         this.learns=learns;
-        this.learned=learned;
+        this.published=published;
         this.world=world;this.grants=grants;this.roster=roster;
         empty=Files.notExists(directory.resolve("knowledge.v1"),LinkOption.NOFOLLOW_LINKS);
     }
@@ -48,27 +57,36 @@ public final class Real implements LearnedCatalog {
     public long revision(){return current.get().revision();}
     public long revision(Request request){
         if(!learns.test(request.authorized().grant()))return revision();
-        return learned.get().containsKey(request.key()) ? 1 : 0;
+        var state=published.apply(request.key());
+        return state==null ? 0 : state.revision();
     }
     public int runtime(Request request){
         return learns.test(request.authorized().grant()) ? LearnedArtifact.RUNTIME : 1;
     }
-    public Optional<LearnedArtifact> learned(Request request){
+    private Optional<State> state(Request request) {
         if(!empty || !learns.test(request.authorized().grant()) || !authorized(request))return Optional.empty();
-        return Optional.ofNullable(learned.get().get(request.key()));
+        return Optional.ofNullable(published.apply(request.key()));
+    }
+    public Optional<LearnedArtifact> learned(Request request){
+        return state(request).filter(s -> s.defect().isEmpty()).map(State::original);
+    }
+    public Optional<LearnedArtifact.Defect> defect(Request request){
+        return state(request).flatMap(State::defect);
     }
     private Page learnedPage(Request request){
         var key=request.key();
-        var method=learned.get().get(key);
-        long revision=method==null?0:1;
+        var state=published.apply(key);
+        long revision=state==null?0:state.revision();
         if(!empty)return Page.failed(key,revision,Reason.STORAGE_UNAVAILABLE);
-        if(method==null)return new Page(key,0,0,List.of(),Map.of(),Reason.NONE);
+        if(state==null)return new Page(key,0,0,List.of(),Map.of(),Reason.NONE);
+        var method=state.original();
         var entries=new HashMap<String,Entry>();
         for(var body:method.closure()){
             var pin=Cells.digest(body);
-            entries.put(pin,new Entry(pin,body,method.firstTrial(),revision,false,true,true,true));
+            entries.put(pin,new Entry(pin,body,method.firstTrial(),1,false,true,true,true));
         }
-        var root=new Entry(method.pin(),method.body(),method.firstTrial(),revision,false,true,true,true);
+        var root=new Entry(method.pin(),method.body(),method.firstTrial(),revision,
+            state.defect().isPresent(),true,true,true);
         entries.put(root.hash(),root);
         return new Page(key,revision,1,List.of(root),entries,Reason.NONE);
     }

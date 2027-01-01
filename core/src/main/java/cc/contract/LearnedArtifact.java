@@ -52,8 +52,12 @@ public record LearnedArtifact(Lookup.Key key, UUID firstTrial, UUID checkedProof
 
     public boolean supports(Candidate checked) {
         if (!body.program().equals(checked.response())) return false;
+        return supports(checked.program());
+    }
+
+    public boolean supports(List<Instruction> program) {
         var required = new TreeSet<String>();
-        collect(checked.program(), required);
+        collect(program, required);
         return required.equals(new TreeSet<>(closure.stream().map(Lookup.Body::program).toList()));
     }
 
@@ -72,6 +76,25 @@ public record LearnedArtifact(Lookup.Key key, UUID firstTrial, UUID checkedProof
                     collect(guard.body(), dependencies);
                 }
             }
+        }
+    }
+
+    /** A shortfall on a fresh, fully supplied request. The work identifies the
+     * resolver result and exact body, but grants no right to execute it. */
+    public record Defect(LearnedWork work, UUID checkedProof, long observed, long worldRevision,
+                         int mature, int space, int carrying, int ceiling) {
+        public Defect {
+            Objects.requireNonNull(checkedProof);
+            int demand = work.request().quantity();
+            if (observed < work.observed() || observed >= work.workEnd() || worldRevision < 0
+                || mature < demand || mature > work.request().grant().width() * work.request().grant().depth()
+                || space < demand || carrying < 1 || ceiling < 0 || ceiling >= demand) {
+                throw new IllegalArgumentException("unproven learned shortfall");
+            }
+        }
+
+        public boolean binds(LearnedArtifact original) {
+            return work.binds(original) && checkedProof.equals(original.checkedProof());
         }
     }
 

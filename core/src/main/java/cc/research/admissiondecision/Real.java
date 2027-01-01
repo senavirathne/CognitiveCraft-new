@@ -3,10 +3,43 @@ package cc.research.admissiondecision;
 import cc.contract.Cells.*;
 import cc.contract.Types.*;
 import cc.contract.Lookup;
+import cc.contract.LearnedArtifact;
+import cc.research.generationrequest.Contract.Instruction;
+import cc.research.generationrequest.Contract.Operation;
+import cc.research.generationrequest.Contract.Guard;
+import cc.research.generationrequest.Contract.Repeat;
+import cc.research.generationrequest.Contract.TripRepeat;
 import java.util.*;
 
 /** A proposal, an old read or even a reused sample object is insufficient evidence. */
 public final class Real implements Contract {
+    /** Count even optional transfers. Only an upper bound below demand proves
+     * this defect. A blocked fixture or a failed dependency cannot prove it. */
+    public OptionalInt shortfall(LearnedArtifact artifact, int demand) {
+        if (demand < 1 || demand > 8) return OptionalInt.empty();
+        try {
+            var body = new cc.research.irvalidation.Real().validateLearned(artifact.body().program());
+            if (!artifact.supports(body)) return OptionalInt.empty();
+            int maximum = transfers(body, demand);
+            return maximum < demand ? OptionalInt.of(maximum) : OptionalInt.empty();
+        } catch (IllegalArgumentException unsupported) {
+            return OptionalInt.empty();
+        }
+    }
+
+    private int transfers(List<Instruction> body, int demand) {
+        int count = 0;
+        for (var instruction : body) {
+            count += switch (instruction) {
+                case Operation operation -> operation == Operation.TRANSFER ? 1 : 0;
+                case Repeat repeat -> demand * transfers(repeat.body(), demand);
+                case Guard guard -> transfers(guard.body(), demand);
+                case TripRepeat ignored -> throw new IllegalArgumentException("nonsequential method");
+            };
+        }
+        return count;
+    }
+
     public Optional<Result> assess(Context now,Proof proof){
         var claim=proof.claim();
         var plan=claim.plan();

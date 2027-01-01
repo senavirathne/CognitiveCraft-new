@@ -764,7 +764,8 @@ final class Root implements App {
     static final class AdmissionConfirmation {
         enum Outcome { ADMITTED, BLOCKED, UNCONFIRMED }
 
-        private final LearnedArtifact.Offer offer;
+        private final long observed;
+        private final java.util.function.Predicate<Ack> matches;
         private final long cutoff;
         private final CompletableFuture<Ack> write;
         private final Supplier<CompletionStage<Ack>> verify;
@@ -774,20 +775,26 @@ final class Root implements App {
         AdmissionConfirmation(LearnedArtifact.Offer offer, long cutoff,
                               Supplier<CompletionStage<Ack>> publish,
                               Supplier<CompletionStage<Ack>> verify) {
-            this.offer = offer;
+            this(offer.observed(), cutoff, ack -> FileStore.matchesLearnedAdmission(offer, ack), publish, verify);
+        }
+
+        AdmissionConfirmation(long observed, long cutoff, java.util.function.Predicate<Ack> matches,
+                              Supplier<CompletionStage<Ack>> publish, Supplier<CompletionStage<Ack>> verify) {
+            this.observed = observed;
+            this.matches = matches;
             this.cutoff = cutoff;
             this.verify = verify;
             write = submit(publish);
-            readAfter = offer.observed();
+            readAfter = observed;
         }
 
         Optional<Outcome> observe(long now) {
-            if (now < offer.observed() || now > cutoff) return Optional.of(Outcome.UNCONFIRMED);
+            if (now < observed || now > cutoff) return Optional.of(Outcome.UNCONFIRMED);
             var response = completed(write);
             var read = completed(readback);
-            boolean matchingWrite = FileStore.matchesLearnedAdmission(offer, response);
+            boolean matchingWrite = matches.test(response);
             if ((matchingWrite && response.committed())
-                    || (FileStore.matchesLearnedAdmission(offer, read) && read.committed())) {
+                    || (matches.test(read) && read.committed())) {
                 return Optional.of(Outcome.ADMITTED);
             }
             if (matchingWrite && (response.state() == WriteState.CONFLICT || response.state() == WriteState.FAILED)) {
@@ -795,7 +802,7 @@ final class Root implements App {
             }
             if (now == cutoff) return Optional.of(Outcome.UNCONFIRMED);
             if (now >= readAfter && (readback == null || readback.isDone())
-                    && (write.isDone() || now - offer.observed() >= READ_RETRY)) {
+                    && (write.isDone() || now - observed >= READ_RETRY)) {
                 readback = submit(verify);
                 readAfter = now + READ_RETRY;
             }
@@ -1687,7 +1694,9 @@ final class Root implements App {
             private final LearnedArtifact artifact;
             private final World world;
             private final Learned.NativeWorld nativeWorld;
-            private final CompletableFuture<cc.research.generationrequest.Contract.Evaluation> validated;
+            private record Review(cc.research.generationrequest.Contract.Evaluation result, OptionalInt shortfall) {}
+            private final CompletableFuture<Review> validated;
+            private AdmissionConfirmation confirmation;
 
             PendingWork(FileStore files, Lookup.View lookup, LearnedWork work, LearnedArtifact artifact,
                         World world, Learned.NativeWorld nativeWorld) {
@@ -1697,31 +1706,89 @@ final class Root implements App {
                 this.artifact = artifact;
                 this.world = world;
                 this.nativeWorld = nativeWorld;
-                validated = CompletableFuture.supplyAsync(() ->
-                    new cc.research.generationrequest.Real().check(artifact.body().program(), work.request().quantity()));
+                validated = CompletableFuture.supplyAsync(() -> {
+                    int demand = work.request().quantity();
+                    var result = new cc.research.generationrequest.Real().check(artifact.body().program(), demand);
+                    var shortfall = result instanceof cc.research.generationrequest.Contract.Failure
+                        ? new cc.research.admissiondecision.Real().shortfall(artifact, demand) : OptionalInt.empty();
+                    return new Review(result, shortfall);
+                });
+            }
+
+            private boolean current() {
+                var catalog = files.learnedCatalog();
+                var grant = work.request().grant();
+                return pendingWork == this && phase == Phase.ACTIVE && accepted && valid(source)
+                    && generation == work.request().generation() && tick < work.workEnd()
+                    && !uncertainMotion.contains(grant.actor()) && permitsLearning(files, grant)
+                    && catalog.revision(lookup.request()) == lookup.revision()
+                    && catalog.learned(lookup.request()).filter(artifact::equals).filter(work::binds).isPresent();
+            }
+
+            private void closeWith(Answer answer) {
+                pendingWork = null;
+                phase = Phase.CLOSING;
+                value = null;
+                write(Lifecycle.command(id, trace, stages, deadline - tick, new CommandReply(answer)), 1);
+            }
+
+            private void checkDefect(int ceiling) {
+                // The resolver's earlier reading cannot establish availability after async validation.
+                var first = lookup.request().authorized().context();
+                var fresh = new Context(scope, source.epoch(), id, generation, deadline, first.budget(),
+                    first.sequence(), first.predecessor(), tick, false);
+                var query = new Tasks.Read(fresh, source, command, work.request().grant());
+                var observed = world.observe(query);
+                if (pendingWork != this) return; // a cancellation during the native read won
+                if (!current() || observed.request() != query || fresh.tick() != tick) {
+                    closeWith(Answer.LOOKUP_STALE);
+                    return;
+                }
+                if (observed instanceof Tasks.Blocked blocked) {
+                    closeWith(switch (blocked.blocker()) {
+                        case ACCESS -> Answer.LOOKUP_DENIED;
+                        case ACTOR -> Answer.LOOKUP_ACTOR;
+                        case REACH -> Answer.LOOKUP_REACH;
+                        case TARGET -> Answer.LOOKUP_TARGET;
+                    });
+                    return;
+                }
+                if (!(observed instanceof Tasks.Facts facts)) { closeWith(Answer.LOOKUP_STALE); return; }
+                if (facts.mature() < query.quantity()) { closeWith(Answer.LOOKUP_SUPPLY); return; }
+                if (facts.space() < query.quantity()) { closeWith(Answer.LOOKUP_SPACE); return; }
+                if (facts.carrying() < 1) { closeWith(Answer.LOOKUP_CARRY); return; }
+                var defect = new LearnedArtifact.Defect(work, artifact.checkedProof(), tick, facts.revision(),
+                    facts.mature(), facts.space(), facts.carrying(), ceiling);
+                confirmation = new AdmissionConfirmation(tick, work.workEnd(),
+                    ack -> FileStore.matchesLearnedDefect(defect, ack) && (!ack.committed()
+                        || files.learnedCatalog().defect(lookup.request()).filter(defect::equals).isPresent()),
+                    () -> files.learnedDefect(defect, false), () -> files.learnedDefect(defect, true));
             }
 
             void advance() {
+                if (confirmation != null) {
+                    confirmation.observe(tick).ifPresent(result -> closeWith(
+                        result == AdmissionConfirmation.Outcome.ADMITTED ? Answer.LOOKUP_QUARANTINED
+                            : Answer.LOOKUP_UNAVAILABLE));
+                    return;
+                }
                 if (tick >= work.workEnd()) {
                     cancel(Reason.BUDGET_EXHAUSTED);
                     return;
                 }
                 if (!validated.isDone()) return;
-                pendingWork = null;
-                var catalog = files.learnedCatalog();
-                if (!valid(source) || generation != work.request().generation()
-                    || uncertainMotion.contains(work.request().grant().actor())
-                    || !files.permitsLearning(work.request().grant())
-                    || catalog.revision(lookup.request()) != lookup.revision()
-                    || catalog.learned(lookup.request()).filter(work::binds).isEmpty()
-                    || !(validated.getNow(null) instanceof cc.research.generationrequest.Contract.Candidate candidate)
-                    || !artifact.supports(candidate)) {
-                    phase = Phase.CLOSING;
-                    value = null;
-                    write(Lifecycle.command(id, trace, stages, deadline - tick,
-                        new CommandReply(Answer.LOOKUP_INCOMPATIBLE)), 1);
+                if (!current()) { closeWith(Answer.LOOKUP_STALE); return; }
+                var review = validated.join();
+                if (review.shortfall().isPresent()) {
+                    checkDefect(review.shortfall().getAsInt());
                     return;
                 }
+                if (!(review.result() instanceof cc.research.generationrequest.Contract.Candidate candidate)
+                    || !artifact.supports(candidate)) {
+                    closeWith(Answer.LOOKUP_INCOMPATIBLE);
+                    return;
+                }
+                pendingWork = null;
                 if (!graph.learnedLeases.claim(work)) {
                     phase = Phase.CLOSING;
                     value = null;
