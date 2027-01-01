@@ -107,6 +107,9 @@ final class DeliveryJournal {
     }
 
     static Recovered readRecovered(DataInputStream in,boolean live)throws IOException{
+        return readRecovered(in,live,false);
+    }
+    static Recovered readRecovered(DataInputStream in,boolean live,boolean learnedRecovery)throws IOException{
         var actor=FileStore.uuid(in);
         long deadline=in.readLong();
         int requested=in.readInt(),confirmed=in.readInt(),length=in.readInt();
@@ -114,7 +117,7 @@ final class DeliveryJournal {
         var items=new ArrayList<UUID>(length);
         for(int i=0;i<length;i++)items.add(FileStore.uuid(in));
         var boundary=live?Optional.of(new LiveBoundary(in.readLong(),in.readLong())):Optional.<LiveBoundary>empty();
-        return new Recovered(actor,deadline,requested,confirmed,items,boundary);
+        return new Recovered(actor,deadline,requested,confirmed,items,boundary,learnedRecovery);
     }
 
     static UUID run(byte[] payload) throws IOException {

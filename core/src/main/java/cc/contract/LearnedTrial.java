@@ -271,6 +271,15 @@ public final class LearnedTrial {
                 && settled < execution.workEnd()) {
             throw new IllegalArgumentException("unbound learned settlement");
         }
+        return delivery(Optional.of(new DeliveryProgress.LiveBoundary(activeObservation, settled)));
+    }
+
+    /** A restart preserves only attributable transfers, without creating a live time window. */
+    public DeliveryProgress.Recovered recovered() {
+        return delivery(Optional.empty());
+    }
+
+    private DeliveryProgress.Recovered delivery(Optional<DeliveryProgress.LiveBoundary> boundary) {
         var receipts = new ArrayList<UUID>();
         for (var transfer : creditedTransfers) {
             var pickup = transfer.pickup().ticket();
@@ -278,9 +287,8 @@ public final class LearnedTrial {
             receipts.add(pickup.operation());
             receipts.add(transfer.operation());
         }
-        var clock = new DeliveryProgress.LiveBoundary(activeObservation, settled);
         return new DeliveryProgress.Recovered(execution.request().grant().actor(), execution.executionWindow().cutoff(),
-            execution.request().quantity(), creditedTransfers.size(), receipts, Optional.of(clock));
+            execution.request().quantity(), creditedTransfers.size(), receipts, boundary, boundary.isEmpty());
     }
 
     private boolean ready(long observed) {

@@ -128,6 +128,9 @@ def frozen_contracts(root, head, contracts, *, commands=False):
         learned_live_terminal_contract(git, frozen)
         pin = LEARNED_LIVE_TERMINAL_HANDOFF
         git('merge-base','--is-ancestor',pin,head)
+        learned_recovery_contract(git, frozen)
+        pin = LEARNED_RECOVERY_HANDOFF
+        git('merge-base','--is-ancestor',pin,head)
     if frozen != set(contracts) or len(contracts) != len(frozen):
         raise ValueError('contract manifest changed')
     if git('diff', '--no-ext-diff', '--name-only', pin, head, '--', *contracts):
@@ -526,6 +529,21 @@ def learned_live_terminal_contract(git, base):
     changed = set(git('diff', '--name-only', parent, LEARNED_LIVE_TERMINAL_HANDOFF).decode().splitlines())
     if changed != approved or not changed <= base:
         raise ValueError('unexpected learned live terminal contract change')
+
+
+LEARNED_RECOVERY_PARENT = '628881a99c852c103c7a361d9e8ceb32058db993'
+LEARNED_RECOVERY_HANDOFF = '22f4d42352dcf9a507e4444a408176c004540205'
+
+def learned_recovery_contract(git, base):
+    parent = git('show', '-s', '--format=%P', LEARNED_RECOVERY_HANDOFF).decode().strip()
+    if parent != LEARNED_RECOVERY_PARENT:
+        raise ValueError('wrong learned recovery contract parent')
+    git('merge-base', '--is-ancestor', LEARNED_LIVE_TERMINAL_HANDOFF, parent)
+    if git('diff', '--name-only', LEARNED_LIVE_TERMINAL_HANDOFF, parent, '--', *sorted(base)):
+        raise ValueError('previous learned live terminal contract changed')
+    changed = set(git('diff', '--name-only', parent, LEARNED_RECOVERY_HANDOFF).decode().splitlines())
+    if changed != {DELIVERY_PREFIX_CONTRACT} or not changed <= base:
+        raise ValueError('unexpected learned recovery contract change')
 
 
 def task_registry(root):
