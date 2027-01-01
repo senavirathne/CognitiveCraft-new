@@ -376,6 +376,15 @@ public final class LearnedTrial {
         return evidence instanceof Inventory read && read.scoped() && cursor.guardFollows(Fact.HOLDING);
     }
 
+    /** Propose an intent only. The confirmed pair still passes through accept and arm in order. */
+    public Optional<Action> adjacentTransfer(Result result, UUID identity) {
+        if (!singleReturn() || !result.foldsReadGuard() || !(result.evidence() instanceof Inventory)
+            || !permits(result) || batch.held() <= 0 || attempts >= MAX_ACTIONS || identities.contains(identity)
+            || !cursor.guardStartsWith(Fact.HOLDING, Operation.TRANSFER)) return Optional.empty();
+        return Optional.of(new Action(result.action().ordinal() + 2, Operation.TRANSFER, identity,
+            result.observed(), Optional.empty()));
+    }
+
     public boolean permits(Result result) {
         if (pending == null || !pending.equals(result.action()) || result.observed() < latest
             || result.observed() > execution.executionWindow().cutoff()

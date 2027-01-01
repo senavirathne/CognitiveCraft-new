@@ -1,6 +1,7 @@
 package cc.adapter;
 
 import cc.research.generationrequest.Contract.Format;
+import cc.research.generationrequest.Contract.Operation;
 
 import cc.platform.Lifecycle.AdmissionStore;
 import cc.platform.Recorder;
@@ -2935,7 +2936,34 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
             && permitsLearningTrial(request, format);
     }
 
-    private synchronized CompletionStage<Ack> learning(ExecutionRecord event, boolean readOnly) {
+    public CompletionStage<Ack> learnedInventoryTransfer(LearnedExecution execution, LearnedTrial.Result inventory,
+                                                          LearnedTrial.Action transfer, boolean readOnly) {
+        var intent = new NativeStepEvent(execution, new LearnedTrialJournal.Arm(transfer));
+        // A later, independently confirmed transfer must never satisfy a joint readback.
+        if (!inventory.foldsReadGuard() || inventory.action().operation() != Operation.INVENTORY
+            || !(inventory.evidence() instanceof LearnedTrial.Inventory read) || !read.scoped()
+            || transfer.operation() != Operation.TRANSFER || transfer.ordinal() != inventory.action().ordinal() + 2
+            || transfer.observed() != inventory.observed()) {
+            return CompletableFuture.completedFuture(learningAck(intent, WriteState.CONFLICT));
+        }
+        var report = new NativeStepEvent(execution, new LearnedTrialJournal.Report(inventory));
+        return learning(intent, readOnly, report);
+    }
+
+    private CompletionStage<Ack> learning(ExecutionRecord event, boolean readOnly) {
+        return learning(event, readOnly, null);
+    }
+
+    private boolean permitsInventoryTransfer(NativeStepEvent report, ExecutionRecord event) {
+        if (!(report.step() instanceof LearnedTrialJournal.Report observation)
+            || !(event instanceof NativeStepEvent step) || !(step.step() instanceof LearnedTrialJournal.Arm arm)
+            || !report.execution().equals(step.execution()) || !permitsLearningRecord(report)
+            || !book.allowsLearning(report) || step.reservations().stream().anyMatch(book::reserved)) return false;
+        var trial = book.learnedProgress.get(report.request().run());
+        return trial.adjacentTransfer(observation.value(), arm.value().identity()).filter(arm.value()::equals).isPresent();
+    }
+
+    private synchronized CompletionStage<Ack> learning(ExecutionRecord event, boolean readOnly, NativeStepEvent report) {
         pending = null;
         var attempt = event.request();
         return submit(() -> {
@@ -2953,20 +2981,26 @@ public final class FileStore implements AdmissionStore,cc.contract.Ports.Members
                 }
                 var saved = book.learningReadback(event);
                 if (saved != null) {
-                    return learningAck(event, saved.equals(event) ? WriteState.COMMITTED : WriteState.CONFLICT);
+                    boolean exact = saved.equals(event) && (report == null || report.equals(book.learningReadback(report)));
+                    return learningAck(event, exact ? WriteState.COMMITTED : WriteState.CONFLICT);
                 }
                 if (readOnly || !book.published || !permitsLearningRecord(event)
-                    || !eligible(attempt.scope(), attempt.grant().actor()) || !book.allowsLearning(event)) {
+                    || !eligible(attempt.scope(), attempt.grant().actor())
+                    || !(report == null ? book.allowsLearning(event) : permitsInventoryTransfer(report, event))) {
                     return learningAck(event, WriteState.CONFLICT);
                 }
-                var bytes = event.encode();
-                if (book.size + 5L + bytes.length > LOG_LIMIT) return learningAck(event, WriteState.FAILED);
-                var change = new Change(event.kind(), bytes, null);
+                var change = new Change(event.kind(), event.encode(), null);
+                var changes = report == null ? List.of(change)
+                    : List.of(new Change(report.kind(), report.encode(), null), change);
                 long prior = book.size;
+                long end = prior;
+                for (var frame : changes) end += 5L + frame.payload().length;
+                if (end > LOG_LIMIT) return learningAck(event, WriteState.FAILED);
                 invalidate(channel);
                 committing = true;
-                book.fold(change);
-                commit(List.of(change), prior);
+                // Replay validates each original frame in sequence. The published head covers the pair together.
+                for (var frame : changes) book.fold(frame);
+                commit(changes, prior);
                 book.streamVersion = streamVersion();
                 generation = revision(channel);
                 cursors.values().removeIf(cursor -> cursor.scope().isEmpty()

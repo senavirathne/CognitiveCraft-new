@@ -2063,7 +2063,7 @@ final class Root implements App {
         }
 
         private final class NativeRun {
-            private enum Saving { CLAIM, PAIR, ROUTE, ACTION, RESULT, CONDITION }
+            private enum Saving { CLAIM, PAIR, ROUTE, ACTION, RESULT, CONDITION, INVENTORY_TRANSFER }
 
             private final FileStore files;
             private final Lookup.View lookup;
@@ -2284,7 +2284,11 @@ final class Root implements App {
                         order.bind(returnRoute);
                         returnRoute = null;
                     }
-                    case ACTION -> {
+                    case ACTION, INVENTORY_TRANSFER -> {
+                        if (step == Saving.INVENTORY_TRANSFER) {
+                            order.accept(outcome);
+                            outcome = null;
+                        }
                         order.arm(action);
                         if (working()) dispatch(confirmation);
                         else store(new LearnedTrial.Stopped(stopping == null ? Reason.BUDGET_EXHAUSTED : stopping, false));
@@ -2648,6 +2652,19 @@ final class Root implements App {
                     boolean uncertain = !batched()
                         || action.operation() != Operation.OBSERVE && action.operation() != Operation.INVENTORY;
                     outcome = new LearnedTrial.Result(action, tick, new LearnedTrial.Stopped(Reason.ACTION_FAILED, uncertain));
+                }
+                if (outcome.foldsReadGuard() && evidence instanceof LearnedTrial.Inventory && working()) {
+                    var transfer = order.adjacentTransfer(outcome, UUID.randomUUID());
+                    if (transfer.isPresent()) {
+                        // Both original frames share one publication. Only its confirmation releases the debit.
+                        var readResult = outcome;
+                        var intent = transfer.orElseThrow();
+                        action = intent;
+                        offer(Saving.INVENTORY_TRANSFER, intent.position(),
+                            files.learnedInventoryTransfer(claim, readResult, intent, false),
+                            () -> files.learnedInventoryTransfer(claim, readResult, intent, true));
+                        return;
+                    }
                 }
                 offer(Saving.RESULT, outcome.position(), files.learnedResult(claim, outcome, false),
                     () -> files.learnedResult(claim, outcome, true));

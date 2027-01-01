@@ -134,6 +134,14 @@ public final class OrderedCursor {
             && guard.condition() == fact;
     }
 
+    /** Look through just the immediate true branch without advancing the program. */
+    public boolean guardStartsWith(Fact fact, Operation operation) {
+        if (!guardFollows(fact) || ordinal + 2 > MAX_INSTRUCTIONS) return false;
+        var frame = frames.peek();
+        var guard = (Guard) frame.body.get(frame.position);
+        return !guard.body().isEmpty() && guard.body().getFirst() == operation;
+    }
+
     public void complete(Command command) {
         consume(command);
     }
