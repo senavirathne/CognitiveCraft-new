@@ -189,19 +189,63 @@ def inspect(event, approved, raw):
     }
 
 
-def main(env):
-    event = inherited.guard(env)
-    raw = local_manifest()
+def evaluate(event, env, raw):
     if manifest(raw)['phase'] == 'prepared':
         state, report = 'prepared', None
     else:
         state, report = inspect(event, env['GITHUB_SHA'], raw)
     with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
         output.write(f'state={state}\n')
-    if report is not None:
-        (Path(env['RUNNER_TEMP']) / 'level2-hosted-evidence.json').write_bytes(inherited.canonical(report))
+        if report is not None:
+            report['verdict_run'] = inherited.verdict_run(env)
+            payload = base64.b64encode(inherited.canonical(report)).decode('ascii')
+            output.write(f'content={payload}\n')
     print(state)
 
 
+def endorse(event, env, raw):
+    """Bind the keyless job's hosted-suite report to this trusted signing attempt."""
+    data = manifest(raw)
+    require(data['phase'] == 'qualification', 'Level 2 route is still in preparation')
+    content = inherited.parse(base64.b64decode(env['CONTENT'], validate=True))
+    candidate = data['candidate']
+    observed = event['workflow_run']
+    expected = {
+        'version': VERSION, 'verifier': env['GITHUB_SHA'], 'ref': candidate['ref'],
+        'candidate': candidate['commit'], 'tree': candidate['tree'],
+        'contract_handoff': data['contract_handoff'], 'jar_sha256': data['jar_sha256'],
+        'manifest_sha256': hashlib.sha256(raw).hexdigest(), 'verdict_run': inherited.verdict_run(env),
+    }
+    require(type(content) is dict and set(content) == set(expected) | {'suites'} and
+            all(content[key] == value for key, value in expected.items()), 'wrong hosted evidence scope')
+    require(type(content['suites']) is dict and set(content['suites']) == set(inherited.EVIDENCE),
+            'incomplete hosted evidence from the verify job')
+    require(observed['head_branch'] == candidate['ref'] and observed['head_sha'] == candidate['commit'],
+            'signing event points at a different candidate')
+    require(inherited.get('git/ref/heads/main')['object']['sha'] == env['GITHUB_SHA'] and
+            inherited.get('git/ref/heads/' + candidate['ref'])['object']['sha'] == candidate['commit'] and
+            inherited.get('git/commits/' + candidate['commit'])['tree']['sha'] == candidate['tree'],
+            'trusted setup or candidate moved before signing')
+    public = inherited.pinned()
+    key = env.get('VERDICT_KEY', '').encode()
+    require(public is not None and key, 'protected verdict key unavailable')
+    payload, signature = inherited.seal(content, key, public)
+    folder = Path(env['RUNNER_TEMP']) / 'level2-hosted-verdict'
+    folder.mkdir()
+    (folder / 'verdict.json').write_bytes(inherited.canonical(payload))
+    (folder / 'verdict.sig').write_text(base64.b64encode(signature).decode('ascii') + '\n', encoding='ascii')
+    print('signed hosted verification', candidate['commit'])
+
+
+def main(args, env):
+    event = inherited.guard(env)
+    raw = local_manifest()
+    if args == ['--sign']:
+        endorse(event, env, raw)
+    else:
+        require(not args, 'unknown Level 2 verifier command')
+        evaluate(event, env, raw)
+
+
 if __name__ == '__main__':
-    main(dict(os.environ))
+    main(sys.argv[1:], dict(os.environ))

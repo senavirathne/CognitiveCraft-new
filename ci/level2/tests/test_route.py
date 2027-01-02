@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -204,34 +205,63 @@ class Route(unittest.TestCase):
             with patch.object(route, 'local_manifest', return_value=service.raw), \
                     patch.object(verify, 'guard', return_value=service.event()), \
                     patch.object(verify, 'get', side_effect=AssertionError('network access')):
-                route.main(env)
+                route.main([], env)
             self.assertEqual((Path(tmp) / 'output').read_text(), 'state=prepared\n')
             self.assertEqual(sorted(item.name for item in Path(tmp).iterdir()), ['output'])
 
 
-    def test_qualification_workflow_emits_only_hosted_provenance(self):
+    def test_qualification_workflow_separates_verification_from_signing(self):
         service = self.service
         service.policy['phase'] = 'qualification'
         service.install()
         with tempfile.TemporaryDirectory() as tmp:
-            event = Path(tmp) / 'event.json'
-            output = Path(tmp) / 'output'
+            folder = Path(tmp)
+            event = folder / 'event.json'
+            output = folder / 'output'
             event.write_bytes(verify.canonical(service.event()))
             env = dict(GITHUB_EVENT_NAME='workflow_run', GITHUB_REF='refs/heads/main',
                        GITHUB_REPOSITORY_ID=str(verify.REPO), GITHUB_WORKFLOW_SHA=service.approved,
                        GITHUB_SHA=service.approved, GITHUB_EVENT_PATH=str(event),
-                       GITHUB_OUTPUT=str(output), RUNNER_TEMP=tmp)
+                       GITHUB_OUTPUT=str(output), RUNNER_TEMP=tmp, GITHUB_RUN_ID='700', GITHUB_RUN_ATTEMPT='1')
             with patch.object(route, 'local_manifest', return_value=service.raw), \
                     patch.object(verify, 'get', service.get), patch.object(verify, 'download', service.download):
-                route.main(env)
-            self.assertEqual(output.read_text(), 'state=inherited-suites-verified\n')
-            generated = json.loads((Path(tmp) / 'level2-hosted-evidence.json').read_bytes())
+                route.main([], env)
+            result = dict(line.split('=', 1) for line in output.read_text().splitlines())
+            self.assertEqual(result['state'], 'inherited-suites-verified')
+            generated = verify.parse(base64.b64decode(result['content']))
             self.assertEqual(generated['candidate'], service.sha)
             self.assertEqual(set(generated['suites']), set(verify.EVIDENCE))
             for suite in generated['suites'].values():
                 self.assertEqual(set(suite), {'run', 'event', 'failures', 'evidence'})
-            self.assertEqual(sorted(item.name for item in Path(tmp).iterdir()),
-                             ['event.json', 'level2-hosted-evidence.json', 'output'])
+            self.assertEqual(sorted(item.name for item in folder.iterdir()), ['event.json', 'output'])
+
+            private = folder / 'synthetic-signer.pem'
+            subprocess.run(['openssl', 'genpkey', '-algorithm', 'ed25519', '-out', private], check=True)
+            public = subprocess.check_output(['openssl', 'pkey', '-in', private, '-pubout', '-outform', 'DER'])
+            signing = dict(env, CONTENT=result['content'], VERDICT_KEY=private.read_text())
+            allowed = {'git/ref/heads/main', 'git/ref/heads/' + service.branch, 'git/commits/' + service.sha}
+
+            def signing_api(path):
+                self.assertIn(path, allowed)
+                return service.get(path)
+
+            with patch.object(route, 'local_manifest', return_value=service.raw), \
+                    patch.object(verify, 'get', signing_api), patch.object(verify, 'pinned', return_value=public), \
+                    patch.object(verify, 'download', side_effect=AssertionError('signing downloaded evidence')):
+                with self.assertRaisesRegex(ValueError, 'wrong hosted evidence scope'):
+                    route.main(['--sign'], dict(signing, GITHUB_RUN_ATTEMPT='2'))
+                route.main(['--sign'], signing)
+            verdict = folder / 'level2-hosted-verdict'
+            signed = verify.parse((verdict / 'verdict.json').read_bytes())
+            self.assertEqual(dict(generated, key=hashlib.sha256(public).hexdigest()), signed)
+            verify.check(signed, base64.b64decode((verdict / 'verdict.sig').read_bytes()), public)
+
+    def test_prepared_route_refuses_signing(self):
+        with patch.object(route, 'local_manifest', return_value=self.service.raw), \
+                patch.object(verify, 'guard', return_value=self.service.event()), \
+                patch.object(verify, 'get', side_effect=AssertionError('network access')):
+            with self.assertRaisesRegex(ValueError, 'still in preparation'):
+                route.main(['--sign'], {})
 
 
 if __name__ == '__main__':
