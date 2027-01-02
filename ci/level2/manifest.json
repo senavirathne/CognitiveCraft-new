@@ -1,6 +1,6 @@
 {
   "version": "cc-level2-route-1",
-  "phase": "prepared",
+  "phase": "qualification",
   "repository": 1500854954,
   "setup_base": "b3cef6f8fce84adb979445e649606ba5eef4eae3",
   "setup_overrides": {
