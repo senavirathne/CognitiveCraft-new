@@ -182,6 +182,9 @@ def numbered(name):
     need(sorted(numbers)==list(range(1,listed['total_count']+1)))
 def suite(name,sha,jobs,seen):
     route,_=approved_route()
+    return suite_on_route(route,name,sha,jobs,seen)
+
+def suite_on_route(route,name,sha,jobs,seen):
     path='.github/workflows/%s.yml'%name
     numbered(name)
     listed=get('actions/workflows/%s.yml/runs?branch=%s&head_sha=%s&per_page=100'%(name,urllib.parse.quote(route,safe=''),sha))
@@ -231,6 +234,10 @@ def candidate(sha,approved):
     need(get('compare/%s...%s?per_page=1'%(handoff,sha))['status'] in ('ahead','identical'))
     spec=json_file('ci/boundaries.json')
     _,main=tree(approved)
+    if 'ci/level2/manifest.json' in main:
+        sys.path.insert(0,str(ROOT))
+        from ci.level2 import route as level2
+        main=level2.level1_setup(approved,main,get,tree)
     _,frozen=tree(handoff)
     root,files=tree(sha)
     need(set(files)==set(spec['setup']+spec['contracts']+spec['implementation']+['readme.md']))
@@ -251,7 +258,7 @@ def candidate(sha,approved):
                 blobs={p:files[p][1] for p in sorted(files) if p.split('/')[0] in ('.github','ci','e2e')},
                 jar=jars.pop(),cohort={k:suites[k] for k in ('caseHash','count','modes','repetition','seed','version')},
                 suites=results,limits=LIMITS)
-def inspect(event,approved):
+def triggering_run(event):
     run=event['workflow_run']
     need(event['repository']['id']==REPO and run['repository']['id']==REPO and run['head_repository']['id']==REPO)
     need(run['conclusion']=='success' and run['status']=='completed')
@@ -267,11 +274,15 @@ def inspect(event,approved):
     jobs=get('actions/runs/%d/attempts/%d/jobs'%(data['id'],data['run_attempt']))
     need(jobs['total_count']==len(expected) and sorted(j['name'] for j in jobs['jobs'])==sorted(expected))
     need(all(j['conclusion']=='success' and j['head_sha']==sha for j in jobs['jobs']))
+    return data
+
+def inspect(event,approved):
+    data=triggering_run(event)
     route,_=approved_route()
     if data['head_branch']!=route:
         return 'bootstrap',None
     need(get('git/ref/heads/main')['object']['sha']==approved)
-    content=candidate(sha,approved)
+    content=candidate(data['head_sha'],approved)
     return ('pending',None) if content is None else ('ready',content)
 
 def pinned():
