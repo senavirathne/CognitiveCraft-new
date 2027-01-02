@@ -39,7 +39,13 @@ def frozen_contracts(root, head, contracts):
 def check():
     actual=set(subprocess.check_output(['git','ls-files'],text=True,cwd=ROOT).splitlines())
     state='implementation' if any(p in actual for p in spec()['implementation']) else 'contracts' if any(p in actual for p in spec()['contracts']) else 'setup'
-    paths(actual,state)
+    if state == 'setup' and 'ci/level2/manifest.json' in actual:
+        from ci.level2.route import ADDED_SETUP
+        if not ADDED_SETUP <= actual:
+            raise ValueError('incomplete Level 2 setup')
+        paths(actual - ADDED_SETUP, state)
+    else:
+        paths(actual,state)
     if state == 'implementation':
         frozen_contracts(ROOT, 'HEAD', spec()['contracts'])
     for path in actual:

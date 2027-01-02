@@ -1,0 +1,35 @@
+name: verdict-level2
+on:
+  workflow_run:
+    workflows: [fast, native, e2e, gameplay]
+    types: [completed]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: verdict-level2-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: |
+            ci
+            e2e
+            config
+      - id: check
+        run: python3 -I ci/level2/route.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - if: steps.check.outputs.state == 'inherited-suites-verified'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: level2-hosted-evidence-${{ github.event.workflow_run.head_sha }}
+          path: ${{ runner.temp }}/level2-hosted-evidence.json
+          if-no-files-found: error
