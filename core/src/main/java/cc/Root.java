@@ -1966,6 +1966,10 @@ final class Root implements App {
                     case PREPARING -> {
                         var confirmed = confirmation(prepared.position());
                         if (confirmed == null) return;
+                        if (prepared.stage() == Learning.Stage.LEARN && !model.holds(slot)) {
+                            stop(Reason.MODEL_UNAVAILABLE);
+                            return;
+                        }
                         lastProof = prepared.proof();
                         offered = prepared.confirm(confirmed, tick).orElse(null);
                         if (offered == null) {
@@ -2056,6 +2060,10 @@ final class Root implements App {
 
             private void dispatchIntent(Optional<cc.research.generationrequest.Contract.Failure> feedback,
                                         Optional<Learning.Rejection> rejection) {
+                if (!model.holds(slot)) {
+                    stop(Reason.MODEL_UNAVAILABLE);
+                    return;
+                }
                 packet = generationRequest.encode(attempt.quantity(), feedback, format);
                 call = new Learning.Call(live, UUID.randomUUID(), rejection.isPresent() ? 2 : 1,
                     tick, packet.length, Learning.digest(packet), rejection, format);
